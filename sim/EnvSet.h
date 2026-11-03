@@ -6,6 +6,7 @@
 #include "obs/ObsBuilder.h"
 #include "actions/ActionParser.h"
 #include "mutators/StateMutator.h"
+#include "rocketsim/BallPredTracker.h"
 #include "util/ThreadPool.h"
 
 namespace RLGC {
@@ -22,14 +23,21 @@ namespace RLGC {
 	};
 	typedef std::function<EnvCreateResult(int index)> EnvCreateFn;
 
-	struct EnvSetConfig {
-		EnvCreateFn envCreateFn;
-		int numArenas;
-		int tickSkip;
-		int actionDelay;
-		bool saveRewards;
-		bool shuffleRewardSampling = true;
-	};
+struct EnvSetConfig {
+	EnvCreateFn envCreateFn;
+	int numArenas;
+	int tickSkip;
+	int actionDelay;
+	bool saveRewards;
+	bool shuffleRewardSampling = true;
+	// Ticks of ball prediction per shared tracker (GameState::ballPred + EnvSet::getBallPred)
+	// Fully lazy: nothing is predicted per-step, trackers only update when read
+	// (getBallPred() or a reward calling UpdatePredFromArena itself). 0 disables entirely.
+	int ballPredTicks = 0;
+	// Capture per-reward per-player raw values during StepSecondHalf for the reward
+	// visualizer. Costs one small copy per reward per step, nothing when false.
+	bool vizRewards = false;
+};
 
 	struct EnvState {
 		int numPlayers;
@@ -68,6 +76,7 @@ namespace RLGC {
 
 		std::vector<Arena*> arenas;
 		std::vector<GameEventTracker*> eventTrackers;
+		std::vector<BallPredTracker*> ballPredTrackers;
 
 		std::vector<CallbackUserInfo*> eventCallbackInfos;
 		std::vector<void*> userInfos;
@@ -83,6 +92,11 @@ namespace RLGC {
 		std::vector<ActionParser*> actionParsers;
 		std::vector<StateMutator*> stateMutators;
 
+		// Raw (unweighted) reward of every player for every reward, captured from the
+		// normal evaluation in StepSecondHalf. [arena][rewardIdx * numArenaPlayers + player]
+		// Only filled when config.vizRewards is true.
+		std::vector<std::vector<float>> vizRewardValues;
+
 		EnvState state = {};
 
 		EnvSet(const EnvSetConfig& config);
@@ -97,6 +111,8 @@ namespace RLGC {
 				delete eventTracker;
 			for (auto& eventCallbackInfo : eventCallbackInfos)
 				delete eventCallbackInfo;
+			for (auto& ballPredTracker : ballPredTrackers)
+				delete ballPredTracker;
 		}
 
 		////////////////////

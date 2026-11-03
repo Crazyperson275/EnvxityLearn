@@ -3,6 +3,10 @@
 #include "../util/CommonValues.h"
 #include "Action.h"
 
+namespace RocketSim {
+	struct BallPredTracker;
+}
+
 namespace RLGC {
 	struct ScoreLine {
 		int teamGoals[2] = { 0,0 };
@@ -36,6 +40,10 @@ namespace RLGC {
 		// Can be used to determine current arena from within reward function, for example
 		// NOTE: Could be null
 		Arena* lastArena = NULL;
+
+		// Ball prediction for this arena, updated once per env step
+		// Owned by EnvSet (enabled with ballPredTicks, null when disabled)
+		BallPredTracker* ballPred = NULL;
 
 		// Last tick count when updated
 		uint64_t lastTickCount = 0;

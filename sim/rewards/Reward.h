@@ -1,6 +1,7 @@
 #pragma once
 #include "../state/GameState.h"
 #include "../state/Action.h"
+#include <utility>
 
 // https://github.com/AechPro/rocket-league-gym-sim/blob/main/rlgym_sim/utils/reward_functions/reward_function.py
 namespace RLGC {
@@ -54,6 +55,12 @@ namespace RLGC {
 			_cachedName = rewardName;
 			return rewardName;
 		}
+
+		// Optional: append (name, value) debug pairs for the reward visualizer.
+		// Only called by the visualization path, never during reward aggregation,
+		// so this must not affect reward computation and should only read state
+		// that GetReward()/PreStep() already computed.
+		virtual void GetDebugInfo(std::vector<std::pair<std::string, float>>& out) {}
 
 		virtual ~Reward() {};
 	};

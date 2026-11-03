@@ -203,6 +203,14 @@ struct BallState : public PhysState {
 	BallState() : PhysState() {
 		pos.z = RLConst::BALL_REST_Z;
 	}
+
+	// Returns true if the two states are close enough to be considered the same
+	bool Matches(const BallState& other, float marginPos = 0.8f, float marginVel = 0.4f, float marginAngVel = 0.02f) const {
+		return
+			pos.DistSq(other.pos) < marginPos * marginPos &&
+			vel.DistSq(other.vel) < marginVel * marginVel &&
+			angVel.DistSq(other.angVel) < marginAngVel * marginAngVel;
+	}
 };
 
 struct BoostPadConfig {

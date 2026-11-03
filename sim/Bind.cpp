@@ -209,6 +209,74 @@ Array<float> GetLastRewards(PyEnvSet& e) {
 	return ToArray(std::move(result), { e.arenas.size(), numRewards });
 }
 
+// Per-reward per-player raw values captured during the last StepSecondHalf,
+// for the reward visualizer. Requires the EnvSet to be made with vizRewards=true.
+nb::dict GetRewardViz(PyEnvSet& e, int gameIdx) {
+	if (gameIdx < 0 || gameIdx >= e.arenas.size())
+		RG_ERR_CLOSE("getRewardViz(): no game " << gameIdx);
+	if (!e.config.vizRewards)
+		RG_ERR_CLOSE("getRewardViz(): reward viz is disabled, make the EnvSet with vizRewards=true");
+
+	auto& weightedRewards = e.rewards[gameIdx];
+	auto& values = e.vizRewardValues[gameIdx];
+	size_t numPlayers = e.arenas[gameIdx]->_cars.size();
+
+	nb::list names, weights, debug;
+	for (auto& weighted : weightedRewards) {
+		names.append(weighted.reward->GetName());
+		weights.append(weighted.weight);
+
+		nb::list pairs;
+		std::vector<std::pair<std::string, float>> info;
+		weighted.reward->GetDebugInfo(info);
+		for (auto& pair : info) {
+			nb::list pyPair;
+			pyPair.append(pair.first);
+			pyPair.append(pair.second);
+			pairs.append(pyPair);
+		}
+		debug.append(pairs);
+	}
+
+	std::vector<float> valuesCopy = values;
+	nb::dict d;
+	d["names"] = names;
+	d["weights"] = weights;
+	d["values"] = ToArray(std::move(valuesCopy), { weightedRewards.size(), numPlayers });
+	d["debug"] = debug;
+	return d;
+}
+
+// Predicted ball path of one game, index 0 is the current ball state
+nb::dict GetBallPred(PyEnvSet& e, int gameIdx) {
+	if (gameIdx < 0 || gameIdx >= e.arenas.size())
+		RG_ERR_CLOSE("getBallPred(): no game " << gameIdx);
+	auto* tracker = e.ballPredTrackers[gameIdx];
+	if (!tracker)
+		RG_ERR_CLOSE("getBallPred(): ball prediction is disabled, make the EnvSet with ballPredTicks > 0");
+
+	// Prediction is lazy, refresh from the live ball now (reuse path makes this cheap if fresh)
+	tracker->UpdatePredFromArena(e.arenas[gameIdx]);
+
+	size_t numTicks = tracker->predData.size();
+	std::vector<float> pos(numTicks * 3), vel(numTicks * 3);
+	for (size_t i = 0; i < numTicks; i++) {
+		auto& predState = tracker->predData[i];
+		for (int k = 0; k < 3; k++) {
+			pos[i * 3 + k] = predState.pos[k];
+			vel[i * 3 + k] = predState.vel[k];
+		}
+	}
+
+	nb::dict d;
+	d["pos"] = ToArray(std::move(pos), { numTicks, 3 });
+	d["vel"] = ToArray(std::move(vel), { numTicks, 3 });
+	d["tickTime"] = tracker->ballPredArena->tickTime;
+	d["numFullRepreds"] = tracker->numFullRepreds;
+	d["numReuseUpdates"] = tracker->numReuseUpdates;
+	return d;
+}
+
 template <typename T>
 T* GetObj(nb::handle env, const char* name) {
 	nb::object obj = env.attr(name);
@@ -217,7 +285,7 @@ T* GetObj(nb::handle env, const char* name) {
 	return nb::cast<T*>(obj);
 }
 
-PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveRewards) {
+PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveRewards, int ballPredTicks, bool vizRewards) {
 	std::vector<nb::object> envs;
 	std::vector<EnvCreateResult> results;
 	std::unordered_set<void*> used; // Each game needs its own objects, they keep state
@@ -266,6 +334,8 @@ PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveR
 	config.tickSkip = tickSkip;
 	config.actionDelay = actionDelay;
 	config.saveRewards = saveRewards;
+	config.ballPredTicks = ballPredTicks;
+	config.vizRewards = vizRewards;
 
 	PyEnvSet* envSet;
 	{
@@ -286,7 +356,7 @@ NB_MODULE(_sim, m) {
 		.value("snowday", GameMode::SNOWDAY);
 
 	nb::class_<PyEnvSet>(m, "EnvSet")
-		.def(nb::new_(&MakeEnvSet), "envs"_a, "tickSkip"_a = 8, "actionDelay"_a = 7, "saveRewards"_a = true)
+		.def(nb::new_(&MakeEnvSet), "envs"_a, "tickSkip"_a = 8, "actionDelay"_a = 7, "saveRewards"_a = true, "ballPredTicks"_a = 0, "vizRewards"_a = false)
 		.def_prop_ro("tickSkip", [](PyEnvSet& e) { return e.config.tickSkip; })
 		.def_prop_ro("actionDelay", [](PyEnvSet& e) { return e.config.actionDelay; })
 		.def("reset", &EnvSet::Reset, nb::call_guard<nb::gil_scoped_release>())
@@ -324,7 +394,9 @@ NB_MODULE(_sim, m) {
 		}, nb::rv_policy::reference_internal)
 		.def("getStats", &GetStats)
 		.def("getLastRewards", &GetLastRewards)
+		.def("getRewardViz", &GetRewardViz, "gameIdx"_a = 0)
 		.def("getRenderState", &GetRenderState, "gameIdx"_a = 0)
+		.def("getBallPred", &GetBallPred, "gameIdx"_a = 0)
 		.def_prop_ro("rewardNames", [](PyEnvSet& e) {
 			std::vector<std::string> names;
 			for (auto& weighted : e.rewards[0])
@@ -391,6 +463,9 @@ NB_MODULE(_sim, m) {
 	REWARD(DemoedPenalty);
 	REWARD(VelocityPlayerToBallReward);
 	REWARD(FaceBallReward);
+	REWARD(EnergyReward);
+	REWARD(AirTouchReward);
+	REWARD(KickoffProximityReward);
 	REWARD(TouchBallReward);
 	REWARD(SpeedReward);
 	REWARD(WavedashReward);
@@ -404,6 +479,7 @@ NB_MODULE(_sim, m) {
 	nb::class_<SaveBoostReward, Reward>(m, "SaveBoostReward").def(nb::init<float>(), "exponent"_a = 0.5f);
 	nb::class_<StrongTouchReward, Reward>(m, "StrongTouchReward")
 		.def(nb::init<float, float>(), "minSpeedKPH"_a = 20, "maxSpeedKPH"_a = 130);
+	nb::class_<PossessionReward, Reward>(m, "PossessionReward").def(nb::init<float>(), "kickoffScale"_a = 10.f);
 	nb::class_<PyZeroSumReward, Reward>(m, "ZeroSumReward")
 		.def(nb::init<Reward*, float, float>(), "child"_a, "teamSpirit"_a, "opponentScale"_a = 1, nb::keep_alive<1, 2>());
 }

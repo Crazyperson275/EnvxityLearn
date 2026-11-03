@@ -6,26 +6,40 @@ import sim
 from learn import Learner, LearnerConfig
 
 
-numGames = 500  # More games use more RAM
+numGames = 700  # More games use more RAM
 
 
 # Makes one game, gets called once for every game
 def makeEnv(idx):
     env = sim.Env(sim.GameMode.soccar, playersPerTeam=1)
     env.rewards = [
-        # Main
-        (sim.AirReward(), 0.085),
-        (sim.FaceBallReward(), 0.05),
-        (sim.VelocityPlayerToBallReward(), 1),
-        (sim.TouchBallReward(), 5),
-        #(sim.VelocityBallToGoalReward(), 5 ),
-        #(sim.GoalReward(), 150),
+        # bs
+        #(sim.AirReward(), 0.085),
+        #(sim.FaceBallReward(), 0.05),
+
+        #Ball
+        (sim.VelocityPlayerToBallReward(), 0.5),
+        (sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
+        (sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
+        (sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 100),
+
+        #Movement
+        (sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
+        (sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 2),
+        (sim.KickoffProximityReward(), 10),
+
+        #Goal
+        (sim.VelocityBallToGoalReward(), 4 ),
+        (sim.GoalReward(), 180),
     ]
 
-    env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition()]
+    env.terminals = [sim.NoTouchCondition(10), sim.GoalScoreCondition()]
     env.obsBuilder = sim.AdvancedObs()
     env.actionParser = sim.LookupTableAction()
-    env.mutator = sim.KickoffMutator()
+    env.mutator = sim.CombinedMutator([
+        (sim.KickoffMutator(), 0.75),
+        (sim.RandomMutator(True, True, False), 0.25)
+    ])
     return env
 
 
@@ -60,23 +74,25 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    cfg.ppo.timestepsPerIteration = 50_000
-    cfg.ppo.batchSize = 50_000
+    ts_itr = 400_000
+
+    cfg.ppo.timestepsPerIteration = ts_itr
+    cfg.ppo.batchSize = ts_itr
     cfg.ppo.miniBatchSize = cfg.ppo.timestepsPerIteration // 2  # Lower this if too much VRAM is used
     cfg.ppo.epochs = 1
 
     # This is the scale for normalized entropy, it doesn't need changing if you add more actions
     cfg.ppo.entropyScale = 0.035
-    cfg.ppo.gaeGamma = 0.99
-    cfg.ppo.policyLR = 2e-4
-    cfg.ppo.criticLR = 2e-4
+    cfg.ppo.gaeGamma = 0.997
+    cfg.ppo.policyLR = 0.8e-4
+    cfg.ppo.criticLR = 0.8e-4
 
     cfg.ppo.sharedHead.layerSizes = [512, 512, 512]  # Must leave blank if attention
-    cfg.ppo.policy.layerSizes = [512, 512, 512]
-    cfg.ppo.critic.layerSizes = [512, 512, 512]
+    cfg.ppo.policy.layerSizes = [256, 256, 256]
+    cfg.ppo.critic.layerSizes = [256, 256, 256]
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = "render" in sys.argv
+    cfg.renderMode = False
     cfg.ppo.deterministic = cfg.renderMode
 
     learner = Learner(makeEnv, cfg)

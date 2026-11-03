@@ -75,6 +75,12 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 				eventTrackers.push_back(NULL);
 			}
 
+			if (config.ballPredTicks > 0) {
+				ballPredTrackers.push_back(new BallPredTracker(arena, config.ballPredTicks));
+			} else {
+				ballPredTrackers.push_back(NULL);
+			}
+
 			userInfos.push_back(createResult.userInfo);
 
 			rewards.push_back(createResult.rewards);
@@ -90,7 +96,14 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 		fnCreateArenas(i);
 
 	state.Resize(arenas);
-	
+
+	// Allocate reward viz capture buffers
+	if (config.vizRewards) {
+		vizRewardValues.resize(arenas.size());
+		for (int i = 0; i < arenas.size(); i++)
+			vizRewardValues[i].assign(rewards[i].size() * arenas[i]->_cars.size(), 0);
+	}
+
 	// Determine obs size and action amount, initialize arrays accordingly
 	{
 		stateMutators[0]->ResetArena(arenas[0]);
@@ -194,14 +207,19 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 				weighted.reward->PreStep(gs);
 		}
 
-		// Update rewards
-		{
-			FList allRewards = FList(gs.players.size(), 0);
-			for (int rewardIdx = 0; rewardIdx < rewards[arenaIdx].size(); rewardIdx++) {
-				auto& weightedReward = rewards[arenaIdx][rewardIdx];
-				FList output = weightedReward.reward->GetAllRewards(gs, terminalType);
-				for (int i = 0; i < gs.players.size(); i++)
-					allRewards[i] += output[i] * weightedReward.weight;
+			// Update rewards
+			{
+				FList allRewards = FList(gs.players.size(), 0);
+				for (int rewardIdx = 0; rewardIdx < rewards[arenaIdx].size(); rewardIdx++) {
+					auto& weightedReward = rewards[arenaIdx][rewardIdx];
+					FList output = weightedReward.reward->GetAllRewards(gs, terminalType);
+
+					// Capture the values we just computed for the reward visualizer
+					if (config.vizRewards)
+						std::copy(output.begin(), output.end(), vizRewardValues[arenaIdx].begin() + rewardIdx * gs.players.size());
+
+					for (int i = 0; i < gs.players.size(); i++)
+						allRewards[i] += output[i] * weightedReward.weight;
 
 				// Save the reward
 				if (config.saveRewards) {
@@ -265,12 +283,22 @@ void RLGC::EnvSet::ResetArena(int index) {
 	if (eventTrackers[index])
 		eventTrackers[index]->ResetPersistentInfo();
 
+	// Make the shared ball pred tracker reachable from gamestates
+	// NOTE: Not updated here, prediction is lazy — data refreshes on the next
+	// UpdatePredFromArena() call (mismatch vs the reset ball forces a full repred)
+	if (ballPredTrackers[index])
+		state.gameStates[index].ballPred = ballPredTrackers[index];
+
 	// Reset all the other stuff
 	obsBuilders[index]->Reset(newState);
 	for (auto& cond : terminalConditions[index])
 		cond->Reset(newState);
 	for (auto& weightedReward : rewards[index])
 		weightedReward.reward->Reset(newState);
+
+	// Stale values from before the reset shouldn't show up in the visualizer
+	if (config.vizRewards)
+		std::fill(vizRewardValues[index].begin(), vizRewardValues[index].end(), 0);
 
 	int playerStartIdx = state.arenaPlayerStartIdx[index];
 	for (int i = 0; i < newState.players.size(); i++) {

@@ -1,6 +1,8 @@
 #pragma once
 #include "Reward.h"
 #include "../util/Math.h"
+#include "../rocketsim/BallPredTracker.h"
+#include <memory>
 
 namespace RLGC {
 
@@ -199,6 +201,309 @@ namespace RLGC {
 			} else {
 				return 0;
 			}
+		}
+	};
+
+	class EnergyReward : public Reward {
+	public:
+
+		// Rocket League car mass in uu/kg, no constant for this exists in CommonValues
+		constexpr static float CAR_MASS = 180;
+		constexpr static float PER_BOOST_POTENTIAL = (0.5f * CAR_MASS * (3000 * 3000)) / 100;
+		constexpr static float JUMP_VEL = 292;
+		constexpr static float JUMP_POTENTIAL = 0.5f * CAR_MASS * ((JUMP_VEL * 2) * (JUMP_VEL * 2));
+		constexpr static float MAX_ENERGY =
+			100 * PER_BOOST_POTENTIAL
+			+ JUMP_POTENTIAL
+			+ (CAR_MASS * -CommonValues::GRAVITY_Z * (CommonValues::CEILING_Z - 17))
+			+ (0.5f * CAR_MASS * (CommonValues::CAR_MAX_SPEED * CommonValues::CAR_MAX_SPEED));
+
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
+			float velocity = player.vel.Length();
+			float energy = 0;
+
+			// Potential energy (the 1.1 accounts for the car's center of mass sitting above its position origin)
+			energy += 1.1f * CAR_MASS * -CommonValues::GRAVITY_Z * player.pos.z;
+
+			// Kinetic energy
+			energy += 0.5f * CAR_MASS * velocity * velocity;
+
+			// Energy from having boost
+			energy += PER_BOOST_POTENTIAL * player.boost;
+
+			// Energy from having a jump available
+			if (!player.hasJumped)
+				energy += JUMP_POTENTIAL;
+
+			// Energy from having a flip available (cheat a bit to encourage dodge usage)
+			bool hasFlip = player.isOnGround || (player.hasJumped && !player.hasFlipped);
+			if (hasFlip) {
+				float dodgeImpulse = (velocity <= 1700) ? (500 + velocity / 17) : (600 - (velocity - 1700));
+				dodgeImpulse = RS_MAX(dodgeImpulse - 25, 0);
+				energy += 0.9f * 0.5f * CAR_MASS * dodgeImpulse * dodgeImpulse;
+			}
+
+			float normEnergy = energy / MAX_ENERGY;
+			if (player.isDemoed)
+				normEnergy = 0;
+
+			return normEnergy;
+		}
+	};
+
+	class KickoffProximityReward : public Reward {
+	public:
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
+			if (state.ball.vel.IsZero()) {
+				std::vector<float> allyDistances;
+				for (auto& _player : state.players) {
+					if (_player.team == player.team) {
+						float allyDistance = _player.pos.Dist(state.ball.pos);
+						allyDistances.push_back(allyDistance);
+					};
+				};
+				std::vector<float> opponentDistances;
+				for (auto& _player : state.players) {
+					if (_player.team != player.team) {
+						float opponentDistance = _player.pos.Dist(state.ball.pos);
+						opponentDistances.push_back(opponentDistance);
+					};
+				};
+
+				float allyDist = *std::min_element(allyDistances.begin(), allyDistances.end());
+				float opponentDist = *std::min_element(opponentDistances.begin(), opponentDistances.end());
+
+				if (allyDist < opponentDist && allyDist > 1450) {
+					return 1;
+				}
+				else if (allyDist < 1450) {
+					return 0;
+				}
+				else {
+					return -1;
+				}
+			}
+			return 0;
+		}
+	};
+
+	float timeToPos(float dist, float vel, float rotTime, int boost) {
+		constexpr float STEP_INTERVAL = 1 / 60.f;
+		constexpr int DIST_REACH_THRESH = 80;
+		constexpr int FLIP_FORCE = 495;
+		constexpr int BREAK_ACCEL = 3500;
+		constexpr int DRIVE_ACCEL = 800;
+		constexpr float BOOST_ACCEL = 991.667f;
+		constexpr int MAX_DRIVE_SPEED = 1410;
+		constexpr int MAX_TOTAL_SPEED = 2300;
+		constexpr float BOOST_PER_SEC = 33.3333f;
+		float t = 0;
+
+		for (float curDist = dist, curVel = vel, curBoost = boost;
+			curDist > DIST_REACH_THRESH;
+			t += STEP_INTERVAL, curDist -= curVel * STEP_INTERVAL) {
+
+			bool hasRotated = t >= rotTime;
+
+			if (curVel < MAX_TOTAL_SPEED && t == 0) {
+				curVel += FLIP_FORCE;
+			}
+
+			if (curVel < 0) {
+				curVel += (BREAK_ACCEL + ((curBoost > 0) ? (BOOST_ACCEL * hasRotated) : 0)) * STEP_INTERVAL;
+			}
+			else if (curVel < MAX_DRIVE_SPEED) {
+				curVel += (DRIVE_ACCEL + ((curBoost > 0) ? (BOOST_ACCEL * hasRotated) : 0)) * STEP_INTERVAL;
+			}
+			else if (curVel < MAX_TOTAL_SPEED) {
+				curVel += ((curBoost > 0) ? (BOOST_ACCEL * hasRotated) : 0) * STEP_INTERVAL;
+			}
+			else {
+				return t + (curDist / curVel);
+			}
+
+			curBoost += 15 * STEP_INTERVAL;
+
+			if (curBoost > 0 && hasRotated) {
+				curBoost -= BOOST_PER_SEC * STEP_INTERVAL;
+				if (curBoost < 0) curBoost = 0;
+			}
+		}
+
+		return t;
+	}
+
+	struct DataPoint {
+		double velocity;
+		double curvature;
+	};
+
+	std::vector<DataPoint> data = {
+	{0, 0.0069},
+	{500, 0.00398},
+	{1000, 0.00235},
+	{1500, 0.001375},
+	{1750, 0.0011},
+	{2300, 0.00088}
+	};
+
+	float interpolateCurvature(float v) {
+		// If velocity is out of bounds, clamp to min/max values
+		if (v <= data.front().velocity) return data.front().curvature;
+		if (v >= data.back().velocity) return data.back().curvature;
+
+		// Find two surrounding points for interpolation
+		for (size_t i = 0; i < data.size() - 1; i++) {
+			if (v >= data[i].velocity && v <= data[i + 1].velocity) {
+				float v1 = data[i].velocity, v2 = data[i + 1].velocity;
+				float k1 = data[i].curvature, k2 = data[i + 1].curvature;
+				// Linear interpolation formula
+				return k1 + (k2 - k1) * ((v - v1) / (v2 - v1));
+			}
+		}
+		return 0; // Should never reach here
+	}
+
+	// Function to compute turning rate ?
+	float computeTurningRate(float v) {
+		return v * interpolateCurvature(v);
+	}
+
+	class PossessionReward : public Reward {
+	private:
+		// 600 ticks = 5s, the furthest TimeToBall ever samples
+		std::unique_ptr<BallPredTracker> bpt;
+		float minBlue = 9999.f;
+		float minOrange = 9999.f;
+		bool kickoff = false;
+		bool touched = false;
+		float timeSinceTouch = 1.f;
+		float kickoffScale = 10.f;
+		std::vector<float> orangeTimes, blueTimes; // Reused scratch buffers, cleared every PreStep
+
+		// Computes the time for a player to reach the predicted ball position
+		float TimeToBall(const Player& player) {
+			const float tickInterval = 30;
+			const float secondsPerTick = 1.0f / 120.0f;
+			constexpr int maxTicks = 600; // Limit prediction time to 5 seconds
+
+			float ticks = 0;
+			float t = 9999;
+			while (t > ticks * secondsPerTick && ticks < maxTicks) {
+				BallState ballPredState = bpt->GetBallStateForTime(ticks * secondsPerTick);
+				Vec dirToBall = (ballPredState.pos - player.pos).Normalized();
+				float dist = player.pos.Dist(ballPredState.pos);
+				float vel = player.vel.Dot(dirToBall);
+				float turnRate = computeTurningRate(player.vel.Length());
+				float radTurn = player.rotMat.forward.Dot(dirToBall);
+				float rotTime = std::abs(std::acos(std::clamp(radTurn, -1.0f, 1.0f))) / turnRate;
+				t = timeToPos(dist, vel, rotTime, player.boost);
+
+				ticks += tickInterval;
+			}
+
+			return t;
+		}
+
+		public:
+			PossessionReward(float kickoff_scale = 10.f) : kickoffScale(kickoff_scale) {};
+			virtual void Reset(const GameState& state) override {
+				if (bpt) return;
+				bpt = std::make_unique<BallPredTracker>(state.lastArena, 600);
+			}
+
+			// Reads only state computed by PreStep/GetReward, no extra work
+			virtual void GetDebugInfo(std::vector<std::pair<std::string, float>>& out) override {
+				out.push_back({ "MinTimeToBall Blue", minBlue });
+				out.push_back({ "MinTimeToBall Orange", minOrange });
+				out.push_back({ "Kickoff Active", kickoff ? 1.f : 0.f });
+				out.push_back({ "TimeSinceTouch", timeSinceTouch });
+			}
+
+		virtual void PreStep(const GameState& state) override {
+			bpt->UpdatePredFromArena(state.lastArena);
+
+			if (state.ball.vel.IsZero() && state.ball.pos.y == 0 && !touched)
+				kickoff = true;
+
+			if (touched)
+				timeSinceTouch -= state.deltaTime;
+
+			orangeTimes.clear();
+			blueTimes.clear();
+			for (const Player& player : state.players) {
+				if (kickoff && player.ballTouchedStep) {
+					touched = true;
+					kickoff = false;
+					timeSinceTouch = 1.f;
+				}
+				float time = TimeToBall(player);
+				(player.team == Team::ORANGE ? orangeTimes : blueTimes).push_back(time);
+			}
+			minOrange = orangeTimes.empty() ? 9999.f : *min_element(orangeTimes.begin(), orangeTimes.end());
+			minBlue = blueTimes.empty() ? 9999.f : *min_element(blueTimes.begin(), blueTimes.end());
+		}
+
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
+			if (state.ball.vel.IsZero() || state.ball.pos.z == 0) {
+				return 0;
+			}
+
+			float reward = 0;
+
+			if (player.team == Team::ORANGE) {
+				reward = minOrange < minBlue ? 1 : 0;
+			}
+			else {
+				reward = minBlue < minOrange ? 1 : 0;
+			}
+
+			if (timeSinceTouch <= 0) {
+				//std::cout << "Time since touch: " << timeSinceTouch << " end of kickoff\n";
+				reward *= kickoffScale;
+				timeSinceTouch = 1.f;
+				kickoff = false;
+				touched = false;
+			}
+
+			return reward;
+		}
+	};
+
+	class AirTouchReward : public Reward {
+	private:
+		std::vector<float> cd;
+	public:
+		AirTouchReward()
+			: cd({ 0, 0 }) {
+		};
+
+		virtual void PreStep(const GameState& state) {
+			for (float i : cd) {
+				i -= state.deltaTime;
+			}
+		}
+
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
+			bool t = player.team == Team::BLUE;
+			if (player.ballTouchedStep) {
+				if (player.pos.z >= 150) {
+					cd[t] = 1.f;
+					const float MAX_TIME_IN_AIR = 1.75;
+					float air_time_frac = RS_MIN(player.airTime, MAX_TIME_IN_AIR) / MAX_TIME_IN_AIR;
+					float height_frac = (state.ball.pos.z / (CommonValues::CEILING_Z - CommonValues::BALL_RADIUS));
+					float reward = RS_MIN(air_time_frac, height_frac);
+					//std::cout << reward << "\n";
+					//std::cout << height_frac << ", " << air_time_frac << "\n";
+					if (player.hasDoubleJumped) {
+						//std::cout << "double jump" << "\n";
+						return reward * 2;
+					}
+					return reward;
+				}
+			}
+
+			return 0;
 		}
 	};
 }
