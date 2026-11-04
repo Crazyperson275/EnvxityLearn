@@ -296,8 +296,6 @@ namespace RLGC {
 		std::unique_ptr<BallPredTracker> bpt;
 		float minBlue = 9999.f;
 		float minOrange = 9999.f;
-		bool kickoff = false;
-		bool touched = false;
 		float timeSinceTouch = 1.f;
 		float kickoffScale = 10.f;
 		std::vector<float> orangeTimes, blueTimes; // Reused scratch buffers, cleared every PreStep
@@ -341,27 +339,14 @@ namespace RLGC {
 			virtual void GetDebugInfo(std::vector<std::pair<std::string, float>>& out) override {
 				out.push_back({ "MinTimeToBall Blue", minBlue });
 				out.push_back({ "MinTimeToBall Orange", minOrange });
-				out.push_back({ "Kickoff Active", kickoff ? 1.f : 0.f });
-				out.push_back({ "TimeSinceTouch", timeSinceTouch });
 			}
 
 		virtual void PreStep(const GameState& state) override {
 			bpt->UpdatePredFromArena(state.lastArena);
 
-			if (state.ball.vel.IsZero() && state.ball.pos.y == 0 && !touched)
-				kickoff = true;
-
-			if (touched)
-				timeSinceTouch -= state.deltaTime;
-
 			orangeTimes.clear();
 			blueTimes.clear();
 			for (const Player& player : state.players) {
-				if (kickoff && player.ballTouchedStep) {
-					touched = true;
-					kickoff = false;
-					timeSinceTouch = 1.f;
-				}
 				float time = TimeToBall(player);
 				(player.team == Team::ORANGE ? orangeTimes : blueTimes).push_back(time);
 			}
@@ -381,14 +366,6 @@ namespace RLGC {
 			}
 			else {
 				reward = minBlue < minOrange ? 1 : 0;
-			}
-
-			if (timeSinceTouch <= 0) {
-				//std::cout << "Time since touch: " << timeSinceTouch << " end of kickoff\n";
-				reward *= kickoffScale;
-				timeSinceTouch = 1.f;
-				kickoff = false;
-				touched = false;
 			}
 
 			return reward;

@@ -6,7 +6,7 @@ import sim
 from learn import Learner, LearnerConfig
 
 
-numGames = 500  # More games use more RAM
+numGames = 1000  # More games use more RAM
 
 
 # Makes one game, gets called once for every game
@@ -21,18 +21,18 @@ def makeEnv(idx):
         #(sim.VelocityPlayerToBallReward(), 0.25),
         (sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         (sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 40),
-        (sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 120),
+        (sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 200),
         (sim.ZeroSumReward(sim.PossessionReward(), 1, 1), 2),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
-        (sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.75),
+        (sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         (sim.KickoffProximityReward(), 3),
         (sim.WavedashReward(), 100),
 
         #Goal
         (sim.VelocityBallToGoalReward(), 3.5 ),
-        (sim.GoalReward(), 200),
+        (sim.GoalReward(), 250),
     ]
 
     env.terminals = [sim.NoTouchCondition(10), sim.GoalScoreCondition()]
@@ -94,7 +94,7 @@ def main():
     cfg.ppo.critic.layerSizes = [256, 256, 256]
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = False
+    cfg.renderMode = True
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

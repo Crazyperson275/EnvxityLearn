@@ -56,6 +56,10 @@ class PPOConfig:
     gaeGamma: float = 0.99
     rewardClipRange: float = 10  # Clip range for normalized rewards, 0 to disable
 
+    # Uses TF32 tensor cores for matmuls on Ampere+ GPUs (RTX 30xx and up).
+    # Noticeably faster learn steps, slightly lower matmul precision, off by default
+    useTF32: bool = False
+
 
 def makeModel(numInputs, cfg, numOutputs=None):
     layers = []
@@ -147,6 +151,9 @@ class PPO:
         self.obsSize = obsSize
         self.numActions = numActions
         self.querySize, self.tokenSize = querySize, tokenSize
+        if cfg.useTF32 and device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            print("PPO: TF32 matmuls enabled (set ppo.useTF32 = False for full FP32 precision)")
         if not cfg.miniBatchSize:
             cfg.miniBatchSize = cfg.batchSize
         assert cfg.batchSize % cfg.miniBatchSize == 0, "batchSize must be a multiple of miniBatchSize"
@@ -173,7 +180,11 @@ class PPO:
         self.optims = {}
         for name, model in self.models.items():
             model.to(device)
-            self.optims[name] = optims[modelCfgs[name].optim](model.parameters())
+            optimType = optims[modelCfgs[name].optim]
+            kwargs = {}
+            if device.type == "cuda" and optimType in (torch.optim.Adam, torch.optim.AdamW):
+                kwargs["fused"] = True  # Same optimizer math in one kernel
+            self.optims[name] = optimType(model.parameters(), **kwargs)
         self.setLearningRates(cfg.policyLR, cfg.criticLR)
 
         print("Model parameter counts:")
@@ -224,14 +235,6 @@ class PPO:
             return torch.zeros(0, device=self.device)
         return torch.cat([self.values(part) for part in obs.split(self.cfg.miniBatchSize)])
 
-    def entropy(self, probs, masks):
-        entropy = -(probs.log() * probs).sum(-1)
-        if self.cfg.maskEntropy:
-            entropy = entropy / masks.sum(-1).float().log()
-        else:
-            entropy = entropy / math.log(masks.shape[-1])
-        return entropy.mean()
-
     # exp: dict of device tensors (obs, masks, actions, logProbs, advantages, targetValues)
     def learn(self, exp, report):
         cfg = self.cfg
@@ -256,14 +259,28 @@ class PPO:
                     oldLogProbs = exp["logProbs"][mb]
                     sizeRatio = len(mb) / len(batch)
 
-                    probs = self.policyProbs(obs, masks)
-                    logProbs = probs.log().gather(-1, exp["actions"][mb].unsqueeze(-1)).flatten()
-                    entropy = self.entropy(probs, masks)
+                    # Same math as policyProbs() + values(), but the shared head only runs once
+                    # (it used to be computed twice, once for each head)
+                    headObs = self.head(obs)
+                    logits = self.models["policy"](headObs) / cfg.policyTemperature
+                    probs = torch.softmax(logits + actionDisabledLogit * (~masks), -1).clamp(actionMinProb, 1)
+                    logProbsAll = probs.log()  # Reused for the gathered log probs and entropy
+
+                    logProbs = logProbsAll.gather(-1, exp["actions"][mb].unsqueeze(-1)).flatten()
+
+                    entropy = -(logProbsAll * probs).sum(-1)
+                    if cfg.maskEntropy:
+                        entropy = entropy / masks.sum(-1).float().log()
+                    else:
+                        entropy = entropy / math.log(masks.shape[-1])
+                    entropy = entropy.mean()
 
                     ratio = torch.exp(logProbs - oldLogProbs)
                     clipped = ratio.clamp(1 - cfg.clipRange, 1 + cfg.clipRange)
                     policyLoss = -torch.min(ratio * advantages, clipped * advantages).mean()
-                    criticLoss = nn.functional.mse_loss(self.values(obs), exp["targetValues"][mb])
+
+                    values = self.models["critic"](headObs).flatten()
+                    criticLoss = nn.functional.mse_loss(values, exp["targetValues"][mb])
 
                     loss = (policyLoss - entropy * cfg.entropyScale + criticLoss) * sizeRatio
                     loss.backward()
