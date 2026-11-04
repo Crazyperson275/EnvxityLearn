@@ -290,42 +290,6 @@ namespace RLGC {
 
 	// Moved to TimeToPos.h (validated against real RocketSim rollouts)
 
-	struct DataPoint {
-		double velocity;
-		double curvature;
-	};
-
-	std::vector<DataPoint> data = {
-	{0, 0.0069},
-	{500, 0.00398},
-	{1000, 0.00235},
-	{1500, 0.001375},
-	{1750, 0.0011},
-	{2300, 0.00088}
-	};
-
-	float interpolateCurvature(float v) {
-		// If velocity is out of bounds, clamp to min/max values
-		if (v <= data.front().velocity) return data.front().curvature;
-		if (v >= data.back().velocity) return data.back().curvature;
-
-		// Find two surrounding points for interpolation
-		for (size_t i = 0; i < data.size() - 1; i++) {
-			if (v >= data[i].velocity && v <= data[i + 1].velocity) {
-				float v1 = data[i].velocity, v2 = data[i + 1].velocity;
-				float k1 = data[i].curvature, k2 = data[i + 1].curvature;
-				// Linear interpolation formula
-				return k1 + (k2 - k1) * ((v - v1) / (v2 - v1));
-			}
-		}
-		return 0; // Should never reach here
-	}
-
-	// Function to compute turning rate ?
-	float computeTurningRate(float v) {
-		return v * interpolateCurvature(v);
-	}
-
 	class PossessionReward : public Reward {
 	private:
 		// 600 ticks = 5s, the furthest TimeToBall ever samples
@@ -343,18 +307,22 @@ namespace RLGC {
 			const float tickInterval = 30;
 			const float secondsPerTick = 1.0f / 120.0f;
 			constexpr int maxTicks = 600; // Limit prediction time to 5 seconds
+			// Ball radius + car nose: contact happens at roughly this center distance
+			constexpr float BALL_TOUCH_REACH = 150;
 
 			float ticks = 0;
 			float t = 9999;
 			while (t > ticks * secondsPerTick && ticks < maxTicks) {
 				BallState ballPredState = bpt->GetBallStateForTime(ticks * secondsPerTick);
-				Vec dirToBall = (ballPredState.pos - player.pos).Normalized();
-				float dist = player.pos.Dist(ballPredState.pos);
-				float vel = player.vel.Dot(dirToBall);
-				float turnRate = computeTurningRate(player.vel.Length());
-				float radTurn = player.rotMat.forward.Dot(dirToBall);
-				float rotTime = std::abs(std::acos(std::clamp(radTurn, -1.0f, 1.0f))) / turnRate;
-				t = timeToPos(dist, vel, rotTime, player.boost);
+
+				EstimateCar car;
+				car.pos = player.pos;
+				car.vel = player.vel;
+				car.forward = player.rotMat.forward;
+				car.boost = player.boost;
+				car.airborne = !player.isOnGround;
+				car.canDoubleJump = player.HasFlipOrJump();
+				t = timeToPos3D(car, ballPredState.pos, BALL_TOUCH_REACH);
 
 				ticks += tickInterval;
 			}

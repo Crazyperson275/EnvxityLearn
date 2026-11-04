@@ -6,6 +6,7 @@
 // Run   (from repo root): out\time_to_pos_test.exe
 
 #include <cstdio>
+#include <chrono>
 #include <cmath>
 #include <vector>
 #include <string>
@@ -133,6 +134,171 @@ struct Result {
 	float oldPred;
 	float newPred;
 };
+
+// ---------------------------------------------------------------------------
+// 3D/aerial harness: drives or aerials to a point (d, targetZ) up the +Y axis
+// ---------------------------------------------------------------------------
+
+struct Case3D {
+	float dist, targetZ, vel;
+	int boost;
+};
+
+// Ball-radius + car-nose contact distance, same as TimeToBall uses
+constexpr float BALL_TOUCH_REACH = 150;
+
+// Shared input policy constants (mirror DriveEstimator)
+constexpr int AERIAL_JUMP_DELAY = 10;
+constexpr int JUMP_SUSTAIN_TICKS = 20;
+constexpr float DOUBLE_JUMP_MIN_HEIGHT = 200;
+
+// Aerial cases get extra runway past the target: the scripted controller can
+// overshoot horizontally, and a far wall would turn the truth into a wall climb
+static float SpawnYFor3D(float dist) {
+	return std::clamp(5120.f - dist - 2500.f, -4608.f, 3000.f);
+}
+
+// Runs a straight aerial: drive toward the target, jump after a short run,
+// pitch/yaw feedback to keep the nose on it, boost while aligned, double jump
+// when still far below. Returns the interpolated tick the car first comes
+// within BALL_TOUCH_REACH of the target, or -1 if it never does.
+static float Rollout3D(const Case3D& c, bool aerial, bool trace = false) {
+	Arena* arena = Arena::Create(GameMode::SOCCAR);
+	BallState ballState;
+	ballState.pos = { 0, -20000, 2000 };
+	arena->ball->SetState(ballState);
+	for (BoostPad* pad : arena->GetBoostPads()) {
+		BoostPadState s;
+		s.isActive = false;
+		s.cooldown = 1;
+		pad->SetState(s);
+	}
+
+	const float SPAWN_Y = SpawnYFor3D(c.dist);
+	Car* car = arena->AddCar(Team::BLUE);
+	CarState st;
+	st.pos = { 0, SPAWN_Y, RLConst::CAR_SPAWN_REST_Z };
+	st.rotMat = RotMat::LookAt({ 0, 1, 0 }, { 0, 0, 1 });
+	st.vel = { 0, c.vel, 0 };
+	st.boost = (float)c.boost;
+	st.isOnGround = true;
+	car->SetState(st);
+
+	const Vec TARGET{ 0, SPAWN_Y + c.dist, c.targetZ };
+	const float TICK = 1 / 120.f;
+	const int MAX_TICKS = 60 * 120;
+
+	bool jumpStarted = false;
+	int jumpHoldLeft = 0;
+	bool doublePending = false;
+	bool doubleArmed = false;
+	bool doubleUsed = false;
+	float prevL3 = TARGET.Dist(st.pos);
+	float arrival = -1;
+
+	for (int tick = 0; tick < MAX_TICKS; tick++) {
+		for (BoostPad* pad : arena->GetBoostPads()) {
+			if (pad->GetState().isActive) {
+				BoostPadState s;
+				s.isActive = false;
+				s.cooldown = 1;
+				pad->SetState(s);
+			}
+		}
+
+		CarState s = car->GetState();
+		Vec toT = TARGET - s.pos;
+		float l3 = toT.Length();
+		if (l3 <= BALL_TOUCH_REACH && l3 < prevL3) {
+			float frac = (prevL3 - BALL_TOUCH_REACH) / (prevL3 - l3);
+			arrival = tick * TICK - TICK + TICK * frac;
+			break;
+		}
+		prevL3 = l3;
+
+		Vec dir = toT * (1.f / (l3 + FLT_EPSILON));
+		float ly = dir.Dot(s.rotMat.forward);
+		float lx = dir.Dot(s.rotMat.right);
+		float lz = dir.Dot(s.rotMat.up);
+		float pitchErr = std::atan2(lz, std::sqrt(ly * ly + lx * lx) + FLT_EPSILON);
+		float yawErr = std::atan2(lx, ly + FLT_EPSILON);
+
+		CarControls& ctl = car->controls;
+		ctl.throttle = 1;
+		ctl.steer = std::clamp(2.f * yawErr, -1.f, 1.f);
+		ctl.yaw = std::clamp(3.f * yawErr, -1.f, 1.f);
+		ctl.pitch = 0;
+		ctl.jump = false;
+		ctl.boost = false;
+
+		if (!aerial) {
+			// Drive route: just throttle + boost toward the floor projection
+			ctl.boost = s.boost > 0;
+		} else if (!jumpStarted) {
+			// Ground run: full send, jump after the shared delay
+			ctl.boost = s.boost > 0;
+			if (tick == AERIAL_JUMP_DELAY) {
+				jumpStarted = true;
+				jumpHoldLeft = JUMP_SUSTAIN_TICKS;
+			}
+		} else {
+			if (jumpHoldLeft > 0) {
+				ctl.jump = true; // hold the jump sustain
+				jumpHoldLeft--;
+				if (jumpHoldLeft == 0 && !doubleUsed && TARGET.z - s.pos.z > DOUBLE_JUMP_MIN_HEIGHT)
+					doublePending = true;
+			} else if (doublePending) {
+				// Release first: RocketSim needs a jump edge, a held jump just sustains
+				doublePending = false;
+				doubleArmed = true;
+			} else if (doubleArmed) {
+				// Second jump press: no pitch/yaw this tick or it dodges instead
+				ctl.jump = true;
+				doubleArmed = false;
+				doubleUsed = true;
+			} else {
+				// Keep the nose on the target (pitch +1 raises the nose)
+				ctl.pitch = std::clamp(3.f * pitchErr, -1.f, 1.f);
+			}
+			// Same approach control as the estimator: stop boosting when coasting
+			// alone already overshoots the target
+			float vAlong = s.vel.Dot(dir);
+			ctl.boost = ly > 0.85f && s.boost > 0 && vAlong < std::sqrt(2.f * 650.f * l3);
+		}
+
+		arena->Step();
+		if (trace && tick % 12 == 0) {
+			CarState ps = car->GetState();
+			printf("    real  t=%5.3f y=%7.1f z=%7.1f vy=%7.0f vz=%6.0f boost=%5.1f\n",
+				tick * TICK, ps.pos.y - SPAWN_Y, ps.pos.z, ps.vel.y, ps.vel.z, ps.boost);
+		}
+	}
+
+	delete arena;
+	return arrival;
+}
+
+// What the old PossessionReward::TimeToBall computed: ground model over the raw 3D distance
+static float OldTimeToBallEstimate(const CarState& st, const Vec& ballPos) {
+	Vec dirToBall = (ballPos - st.pos).Normalized();
+	float dist = st.pos.Dist(ballPos);
+	float vel = st.vel.Dot(dirToBall);
+	float turnRate = computeTurningRate(st.vel.Length());
+	float radTurn = st.rotMat.forward.Dot(dirToBall);
+	float rotTime = std::abs(std::acos(std::clamp(radTurn, -1.f, 1.f))) / turnRate;
+	return timeToPosOld(dist, vel, rotTime, (int)st.boost);
+}
+
+static float NewTimeToBallEstimate(const CarState& st, const Vec& ballPos) {
+	EstimateCar car;
+	car.pos = st.pos;
+	car.vel = st.vel;
+	car.forward = st.rotMat.forward;
+	car.boost = st.boost;
+	car.airborne = !st.isOnGround;
+	car.canDoubleJump = st.HasFlipOrJump();
+	return timeToPos3D(car, ballPos, BALL_TOUCH_REACH);
+}
 
 // Simulates the car driving toward spawnY + dist and returns the tick-interpolated
 // arrival time. Throttle is held from tick 0 (matching the estimator's semantics);
@@ -455,6 +621,66 @@ int main(int argc, char** argv) {
 		for (size_t i = 0; i < s.oldErrs.size(); i++) full.Add(s.cases[i], s.results[i]);
 	}
 
+	// --- Suite 4: airborne targets (aerial route) ---
+	// Truth = whichever route (drive-only or scripted straight aerial) reaches first.
+	// The "rotTime" column of the worst-case tables here is actually targetZ.
+	{
+		Stats s;
+		int estReachableTruthMiss = 0, bothUnreachable = 0;
+		for (float dist : { 300.f, 800.f, 1500.f, 2500.f })
+			for (float targetZ : { 250.f, 500.f, 900.f, 1400.f })
+				for (float vel : { 0.f, 600.f })
+					for (int boost : { 0, 33, 100 }) {
+						Case3D c3{ dist, targetZ, vel, boost };
+						bool trace = false; // flip to true to dump rollout/model trajectories
+						if (trace) printf("\n  case d=%.0f z=%.0f v=%.0f b=%d ROLLOUT (aerial route):\n", dist, targetZ, vel, boost);
+						float tAerial = Rollout3D(c3, true, trace);
+						if (trace) {
+							printf("  MODEL:\n");
+							aerialTrace = true;
+						}
+						CarState stDbg;
+						float tDrive = Rollout3D(c3, false);
+						float truth = -1;
+						if (tAerial >= 0 && tDrive >= 0) truth = std::min(tAerial, tDrive);
+						else if (tAerial >= 0) truth = tAerial;
+						else truth = tDrive;
+
+						// Predictions, mirroring PossessionReward::TimeToBall's per-ball call
+						CarState st;
+						float spawnY = SpawnYFor3D(dist);
+						(void)stDbg;
+						st.pos = { 0, spawnY, RLConst::CAR_SPAWN_REST_Z };
+						st.rotMat = RotMat::LookAt({ 0, 1, 0 }, { 0, 0, 1 });
+						st.vel = { 0, vel, 0 };
+						st.boost = (float)boost;
+						st.isOnGround = true;
+						Vec ballPos{ 0, spawnY + dist, targetZ };
+						float oldPred = OldTimeToBallEstimate(st, ballPos);
+						float newPred = NewTimeToBallEstimate(st, ballPos);
+
+						Case label{ dist, vel, targetZ, boost, true };
+						if (truth < 0) {
+							// Neither route reached it: the estimator should also say unreachable
+							if (newPred < 9998) {
+								estReachableTruthMiss++;
+								printf("  MISMATCH: unreachable in sim but new pred %.2fs (d=%.0f z=%.0f v=%.0f b=%d)\n",
+									newPred, dist, targetZ, vel, boost);
+							} else {
+								bothUnreachable++;
+							}
+							continue;
+						}
+						Result r{ truth, oldPred, newPred };
+						s.Add(label, r);
+					}
+		printf("\n  reachability agreement: %d cases unreachable in both, %d sim-unreachable but predicted reachable",
+			bothUnreachable, estReachableTruthMiss);
+		s.Report("Suite 4: airborne targets (dist x targetZ x vel x boost)");
+		s.ReportWorst(10);
+		for (size_t i = 0; i < s.oldErrs.size(); i++) full.Add(s.cases[i], s.results[i]);
+	}
+
 	full.Report("TOTAL");
 	full.ReportWorst(15);
 
@@ -466,6 +692,49 @@ int main(int argc, char** argv) {
 	float oldMean = full.Mean(full.oldErrs), newMean = full.Mean(full.newErrs);
 	printf("Mean error: old %.3fs -> new %.3fs (%.0f%% reduction)\n",
 		oldMean, newMean, 100 * (1 - newMean / oldMean));
+
+	// --- Benchmark: realistic PossessionReward::PreStep workload ---
+	// 20 ball-prediction samples per player per step, across the typical target mix:
+	// rolling ground ball, ball lifting away, high lob, far/unreachable lob
+	{
+		using namespace std::chrono;
+		struct Scenario { const char* name; Vec ball0, ballVel; float carSpeed; int boost; };
+		Scenario scenarios[] = {
+			{ "ground ball close", { 0, 1000, 93 }, { 0, -600, 0 }, 1200, 33 },
+			{ "ball lifting away", { 0, 1500, 400 }, { 0, 500, 300 }, 900, 50 },
+			{ "high lob far", { 0, 3000, 1200 }, { 0, -200, 100 }, 600, 10 },
+			{ "unreachable lob", { 0, 4500, 1500 }, { 0, 800, 200 }, 300, 0 },
+		};
+		const int REPS = 3000;
+		const int TICK_INTERVAL = 30;
+		const float SECONDS_PER_TICK = 1 / 120.f;
+		const int MAX_TICKS = 600;
+
+		for (const Scenario& sc : scenarios) {
+			EstimateCar car;
+			car.pos = { 0, 0, RLConst::CAR_SPAWN_REST_Z };
+			car.forward = { 0, 1, 0 };
+			car.vel = { 0, sc.carSpeed, 0 };
+			car.boost = (float)sc.boost;
+			car.airborne = false;
+			car.canDoubleJump = true;
+
+			auto start = steady_clock::now();
+			double checksum = 0;
+			for (int rep = 0; rep < REPS; rep++) {
+				float ticks = 0, t = 9999;
+				while (t > ticks * SECONDS_PER_TICK && ticks < MAX_TICKS) {
+					Vec ballPos = sc.ball0 + sc.ballVel * (ticks * SECONDS_PER_TICK);
+					t = timeToPos3D(car, ballPos, BALL_TOUCH_REACH);
+					ticks += TICK_INTERVAL;
+				}
+				checksum += t;
+			}
+			double ms = duration_cast<microseconds>(steady_clock::now() - start).count() / 1000.0;
+			printf("bench %-18s %8.1f ms / %d TimeToBall calls (%.1f us each) [checksum %.1f]\n",
+				sc.name, ms, REPS, ms * 1000 / REPS, checksum);
+		}
+	}
 
 	return 0;
 }
