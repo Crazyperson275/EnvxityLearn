@@ -1,5 +1,6 @@
 #pragma once
 #include "Reward.h"
+#include "TimeToPos.h"
 #include "../util/Math.h"
 #include "../rocketsim/BallPredTracker.h"
 #include <memory>
@@ -287,51 +288,7 @@ namespace RLGC {
 		}
 	};
 
-	float timeToPos(float dist, float vel, float rotTime, int boost) {
-		constexpr float STEP_INTERVAL = 1 / 60.f;
-		constexpr int DIST_REACH_THRESH = 80;
-		constexpr int FLIP_FORCE = 495;
-		constexpr int BREAK_ACCEL = 3500;
-		constexpr int DRIVE_ACCEL = 800;
-		constexpr float BOOST_ACCEL = 991.667f;
-		constexpr int MAX_DRIVE_SPEED = 1410;
-		constexpr int MAX_TOTAL_SPEED = 2300;
-		constexpr float BOOST_PER_SEC = 33.3333f;
-		float t = 0;
-
-		for (float curDist = dist, curVel = vel, curBoost = boost;
-			curDist > DIST_REACH_THRESH;
-			t += STEP_INTERVAL, curDist -= curVel * STEP_INTERVAL) {
-
-			bool hasRotated = t >= rotTime;
-
-			if (curVel < MAX_TOTAL_SPEED && t == 0) {
-				curVel += FLIP_FORCE;
-			}
-
-			if (curVel < 0) {
-				curVel += (BREAK_ACCEL + ((curBoost > 0) ? (BOOST_ACCEL * hasRotated) : 0)) * STEP_INTERVAL;
-			}
-			else if (curVel < MAX_DRIVE_SPEED) {
-				curVel += (DRIVE_ACCEL + ((curBoost > 0) ? (BOOST_ACCEL * hasRotated) : 0)) * STEP_INTERVAL;
-			}
-			else if (curVel < MAX_TOTAL_SPEED) {
-				curVel += ((curBoost > 0) ? (BOOST_ACCEL * hasRotated) : 0) * STEP_INTERVAL;
-			}
-			else {
-				return t + (curDist / curVel);
-			}
-
-			curBoost += 15 * STEP_INTERVAL;
-
-			if (curBoost > 0 && hasRotated) {
-				curBoost -= BOOST_PER_SEC * STEP_INTERVAL;
-				if (curBoost < 0) curBoost = 0;
-			}
-		}
-
-		return t;
-	}
+	// Moved to TimeToPos.h (validated against real RocketSim rollouts)
 
 	struct DataPoint {
 		double velocity;

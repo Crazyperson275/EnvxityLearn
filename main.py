@@ -94,7 +94,7 @@ def main():
     cfg.ppo.critic.layerSizes = [256, 256, 256]
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = False
+    cfg.renderMode = True
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 
