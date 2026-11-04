@@ -6,7 +6,7 @@ import sim
 from learn import Learner, LearnerConfig
 
 
-numGames = 700  # More games use more RAM
+numGames = 500  # More games use more RAM
 
 
 # Makes one game, gets called once for every game
@@ -18,27 +18,29 @@ def makeEnv(idx):
         #(sim.FaceBallReward(), 0.05),
 
         #Ball
-        (sim.VelocityPlayerToBallReward(), 0.5),
+        #(sim.VelocityPlayerToBallReward(), 0.25),
         (sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
-        (sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
-        (sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 100),
+        (sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 40),
+        (sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 120),
+        (sim.ZeroSumReward(sim.PossessionReward(), 1, 1), 2),
 
         #Movement
-        (sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
-        (sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 2),
-        (sim.KickoffProximityReward(), 10),
+        #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
+        (sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.75),
+        (sim.KickoffProximityReward(), 3),
+        (sim.WavedashReward(), 100),
 
         #Goal
-        (sim.VelocityBallToGoalReward(), 4 ),
-        (sim.GoalReward(), 180),
+        (sim.VelocityBallToGoalReward(), 3.5 ),
+        (sim.GoalReward(), 200),
     ]
 
     env.terminals = [sim.NoTouchCondition(10), sim.GoalScoreCondition()]
     env.obsBuilder = sim.AdvancedObs()
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.75),
-        (sim.RandomMutator(True, True, False), 0.25)
+        (sim.KickoffMutator(), 0.5),
+        (sim.RandomMutator(True, True, False), 0.5)
     ])
     return env
 
@@ -93,6 +95,7 @@ def main():
 
     cfg.sendMetrics = True  # wandb
     cfg.renderMode = False
+    cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 
     learner = Learner(makeEnv, cfg)

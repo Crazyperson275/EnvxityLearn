@@ -22,7 +22,7 @@ use crate::{
     consts::{BT_TO_UU, TICK_TIME, UU_TO_BT, dropshot, heatseeker, snowday},
     get_neighbor_indices_1, get_neighbor_indices_2, get_tile_pos,
     shared::Angle,
-    sim::{UserInfoType, consts},
+    sim::{UserInfoType, consts, ue3},
 };
 
 #[derive(Clone, Copy)]
@@ -81,6 +81,7 @@ impl Ball {
         info.start_world_trans.translation.z = consts::ball::REST_Z * UU_TO_BT;
         info.local_inertia = local_inertia;
         info.linear_damping = mutator_config.ball_drag;
+        info.linear_sleeping_threshold = 0.8;
 
         let coefs = if game_mode == GameMode::Snowday {
             snowday::PUCK_COEFS
@@ -92,7 +93,7 @@ impl Ball {
 
         let mut body = RigidBody::new(info);
         body.user_idx = UserInfoType::Ball;
-        // Keep the ball active so resting contacts remain responsive.
+        body.collision_flags |= CollisionFlags::CanSleep;
         body.collision_flags |= CollisionFlags::CustomMaterialCallback;
         if no_rot && matches!(body.get_collision_shape(), CollisionShapes::Sphere(_)) {
             body.collision_flags |= CollisionFlags::NoAngularMotion;
@@ -126,6 +127,7 @@ impl Ball {
             matrix3: self.state.phys.rot_mat,
             translation: self.state.phys.pos * UU_TO_BT,
         });
+        self.state.phys.rot_mat = rb.get_world_trans().matrix3;
         rb.interp_world_trans = *rb.get_world_trans();
 
         rb.set_lin_vel(self.state.phys.vel * UU_TO_BT);
@@ -133,9 +135,7 @@ impl Ball {
         rb.clear_accum_vels();
         rb.update_inertia_tensor();
 
-        if self.state.phys.vel != Vec3A::ZERO || self.state.phys.ang_vel != Vec3A::ZERO {
-            rb.set_activation_state(ActivationState::Active);
-        }
+        rb.force_activate();
     }
 
     pub(crate) fn pre_tick_update(&mut self, rb: &mut RigidBody, game_mode: GameMode) {
@@ -255,7 +255,7 @@ impl Ball {
         tick_count: u64,
         rb: &mut RigidBody,
     ) {
-        let car_forward = car.state.phys.rot_mat.x_axis;
+        let car_forward = ue3::rotator_forward(car.state.phys.rot_mat.x_axis);
         let rel_pos = self.state.phys.pos - car.state.phys.pos;
         let rel_vel = self.state.phys.vel - car.state.phys.vel;
 

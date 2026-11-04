@@ -406,7 +406,7 @@ namespace RLGC {
 		}
 
 		public:
-			PossessionReward(float kickoff_scale = 10.f) : kickoffScale(kickoff_scale) {};
+			PossessionReward(float kickoff_scale = 0.f) : kickoffScale(kickoff_scale) {};
 			virtual void Reset(const GameState& state) override {
 				if (bpt) return;
 				bpt = std::make_unique<BallPredTracker>(state.lastArena, 600);

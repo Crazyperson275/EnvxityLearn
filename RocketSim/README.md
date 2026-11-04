@@ -1,51 +1,21 @@
-![RocketSim](https://user-images.githubusercontent.com/36944229/219303954-7267bce1-b7c5-4f15-881c-b9545512e65b.png)
+# rocketsim
 
-# RocketSim
+Use `rocketsim` to simulate Rocket League car and ball physics without
+starting the game. It supports bot testing, agent training, and ball-motion
+prediction. Your application controls the simulation and reads its state.
+The library does not open a window.
 
-RocketSim simulates Rocket League car and ball physics in Rust. Use it to
-test bots, train agents, predict ball motion, or run many independent arenas.
-The simulation does not start Rocket League or open a window.
 
-It supports Soccar, Hoops, Dropshot, Snowday, and Heatseeker. `TheVoid` provides
-an arena without a collision-mesh hull for tests. You can change mutators,
-car bodies, boost pads, and random seeds.
+Enable the optional `serde` feature if you need to serialize simulation types.
+The core library does not need a C++ compiler or graphics libraries.
 
-## Choose a crate
-
-| Task | Crate |
-| --- | --- |
-| Run a simulation without a window | [`rocketsim`](rocketsim/README.md) |
-| Connect your simulation to a viewer | [`rocketsim_vis`](rocketsim_vis/README.md) |
-| View an arena or drive a car | [`rocketsim_viewer`](rocketsim_viewer/README.md) |
-
-The viewer is optional. Simulation applications do not need the viewer's
-graphics dependencies.
-
-## Add RocketSim to your application
-
-The core simulation does not need a C++ compiler.
-
-Add this dependency to your `Cargo.toml`:
-
-```toml
-[dependencies]
-rocketsim = "0.3.0"
-```
-
-The optional `serde` feature adds serialization support to simulation types:
-
-```toml
-[dependencies]
-rocketsim = { version = "0.3.0", features = ["serde"] }
-```
-
-Use one dependency entry, not both.
+For an existing application, see the
+[0.2-to-0.3 migration guide](https://github.com/ZealanL/RocketSim/blob/v0.3.0/MIGRATING.md).
 
 ## Prepare the collision meshes
 
-The simulation needs arena collision meshes before you create an arena.
-The crates do not include these files. `init_from_default` reads
-`collision_meshes/` relative to your process's working directory:
+Supply compatible `.cmf` collision meshes before you create an arena. The
+crate does not include these files. Use the following directory layout:
 
 ```text
 collision_meshes/
@@ -54,22 +24,25 @@ collision_meshes/
   dropshot/    2 .cmf files
 ```
 
-Provide the complete mesh set for each mode you need. Snowday and Heatseeker
-use the Soccar mesh set. `TheVoid` does not need collision meshes.
+You only need the mesh sets for the modes you use. Soccar, Snowday, and
+Heatseeker share the Soccar set. `TheVoid` does not need meshes.
+
+`init_from_default` reads `./collision_meshes/` relative to the process's
+working directory. Use `rocketsim::init` for another directory. Use
+`init_from_mem` to supply `.cmf` byte buffers.
+
+Load all required modes on the first successful initialization. Later calls
+do not replace the loaded meshes. You can retry a failed initialization.
+Handle its error before you create an arena. Creating an arena for an
+unloaded mode panics.
 
 Mesh files are external assets. Review their source and license before you
 redistribute them.
 
-For another mesh location, call `rocketsim::init` with that directory instead
-of `init_from_default`. Use `init_from_mem` to load `.cmf` byte buffers.
-Initialization succeeds once per process. You can retry a failed
-initialization. After initialization succeeds, later calls do not replace
-the loaded meshes. Load all required modes on the first successful call.
+## Run a simulation
 
-## Run your first simulation
-
-Put this code in `src/main.rs`. Run the application from the directory that
-contains `collision_meshes/`.
+This complete program creates a car, applies throttle, and runs one simulated
+second. Run it from the directory that contains `collision_meshes/`:
 
 ```rust,no_run
 use rocketsim::{
@@ -94,56 +67,41 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-This prints the car and ball positions after one simulated second. It does
-not open a window. Each `step_tick` advances the simulation by `1/120` second.
-The application controls how many ticks run. Do not add a sleep when you need
-the simulation to run as fast as possible.
+Each `step_tick` advances the simulation by `1/120` second. It does not wait
+for real time. Omit sleeps when you need the simulation to run as fast as
+possible.
 
-Controls remain active until you replace them. Send `CarControls::default()`
-to release all controls. Release `jump` before you press it again for another
-jump or flip. Read collision and boost-pickup events from the slice returned
-by `step_tick`.
+### Apply controls and read results
 
-Positions and linear velocities use Unreal units. There are 50 Unreal units
-per meter. `+Z` points up. Blue defends the `-Y` goal; Orange defends the `+Y`
-goal. Angular velocities use radians per second.
-
-## See the simulation
-
-From a source checkout with collision meshes prepared, run:
-
-```sh
-cargo run --release --example drive
-```
-
-This builds the matching viewer, starts a simulation, and opens the viewer.
-Select a car with `1` through `8` to drive it. Press `Escape` to open settings.
-See the [viewer guide](rocketsim_viewer/README.md) for controls and installation.
-See the [simulation connection guide](rocketsim_vis/README.md) to add viewing
-to your own application.
+- Set inputs with `set_car_controls` before a tick. Controls remain active
+  until you replace them. Send `CarControls::default()` to release all inputs.
+- Release `jump` before you press it again for another jump or flip.
+- Read car and ball state with `get_car_state` and `get_ball_state`.
+- Read collision and boost-pickup events from the slice returned by
+  `step_tick`. Copy events you need to keep before you step again.
+- Check `is_ball_scored` after stepping. Your application must keep the match
+  score and reset play after a goal.
 
 ## Configure an arena
 
-Use `ArenaConfig` to set mutators, memory use, and the random seed before you
-create an arena:
+Use `ArenaConfig` to select a game mode, mutators, memory mode, and random
+seed. After you load the meshes, you can create an arena like this:
 
-```rust
+```rust,no_run
 use rocketsim::{Arena, ArenaConfig, ArenaMemWeightMode, GameMode};
 
 let config = ArenaConfig::new(GameMode::Soccar)
     .with_rng_seed(42)
     .with_mem_weight_mode(ArenaMemWeightMode::Balanced);
-let arena = Arena::new_with_config(config);
+let mut arena = Arena::new_with_config(config);
 ```
 
-Load the collision meshes before this code. Use the same initial state,
-random seed, and inputs when you need repeatable runs.
+Supported modes are Soccar, Hoops, Dropshot, Snowday, Heatseeker, and `TheVoid`.
+Use the same initial state, seed, and inputs for repeatable runs.
 
-### Choose a memory mode
-
-`Balanced` is the default. Use `Light` when memory use is more important than
-simulation speed. `Heavy` uses smaller ray-query cells and reserves more handles
-per cell. It does not guarantee higher speed. Compare modes on your workload.
+`Balanced` is the default memory mode. Use `Light` to reduce memory use.
+`Heavy` uses smaller ray-query cells and reserves more handles per cell.
+It does not guarantee higher speed. Compare modes on your workload.
 
 Memory values are approximate Linux RSS measurements. After `init_from_default()`,
 create 100 Soccar arenas with the listed roster. Run 100 episodes of 10,000 ticks
@@ -161,43 +119,26 @@ Results depend on the platform and workload.
 | `Balanced` | 133 KiB | Baseline | 147 KiB | Baseline |
 | `Light` | 95 KiB | About 1% slower | 108 KiB | About 1% slower |
 
-Use the [benchmark guide](rocketsim_test/README.md#measure-simulation-speed)
-to compare memory modes on your workload.
+Use `MutatorConfig` to change rules and physics settings. `ArenaConfig` also
+accepts a custom boost-pad layout. See the
+[API reference](https://docs.rs/rocketsim) for configuration, state, event,
+and raycast APIs.
 
-## More examples and checks
+## Units and coordinates
 
-Run these examples from the workspace root after you prepare the meshes:
+- Positions and dimensions use Unreal units. There are 50 Unreal units per
+  meter. Linear velocities use Unreal units per second.
+- `+Z` points up. Blue defends the `-Y` goal; Orange defends the `+Y` goal.
+- Angular velocities use radians per second.
 
-| Task | Command |
-| --- | --- |
-| Run a 1v1 simulation and read events | `cargo run -p rocketsim --example basic_match` |
-| Change mutators, pads, and memory mode | `cargo run -p rocketsim --example custom_mutators` |
-| Try the supported game modes | `cargo run -p rocketsim --example game_modes` |
-| Read state and cast rays | `cargo run -p rocketsim --example snapshot_raycast` |
+## View your simulation
 
-- [API reference](https://docs.rs/rocketsim). For this checkout, run `cargo doc -p rocketsim --no-deps --open`.
-- [Migrate from 0.2 to 0.3](MIGRATING.md).
-- [Tests, recording comparisons, and benchmarks](rocketsim_test/README.md).
-- [Viewer screenshot and input review tools](tools/README.md).
-- [GitHub Actions and release instructions](tools/ci/README.md).
-- [Issue tracker](https://github.com/ZealanL/RocketSim/issues).
+Viewing is optional. Add [`rocketsim_vis`](https://crates.io/crates/rocketsim_vis)
+to send frames to the separate
+[`rocketsim_viewer`](https://crates.io/crates/rocketsim_viewer) application.
+Your simulation does not need the viewer's graphics dependencies.
 
-## Troubleshooting
+## License
 
-- **The mesh directory is missing:** Check the process's working directory.
-  Use `rocketsim::init` with an explicit path if necessary.
-- **Initialization rejects a mesh set:** Check for missing, duplicate, or
-  incompatible `.cmf` components. Do not create the arena until initialization
-  returns `Ok(())`.
-- **Arena creation fails after initialization:** Confirm that you loaded the
-  mesh set for that mode. An omitted mode stays unloaded.
-- **No window appears:** This is expected for the core library. Use the viewer
-  example or add `rocketsim_vis` to your application.
-- **An older example does not compile:** Check its crate version. This README
-  uses the 0.3 API. Do not mix 0.2 code with 0.3 dependencies.
-
-The Rust source uses the [MIT license](LICENSE). Viewer assets have separate
-terms and source records. Read the [viewer license record](rocketsim_viewer/LICENSES.md)
-before redistribution. The record identifies unconfirmed texture terms and a
-shader attribution question. The [model terms](rocketsim_viewer/src/models/MODEL_LICENSE_README.md)
-remain unchanged.
+The source uses the [MIT license](LICENSE). Collision meshes are external
+inputs with separate terms. This crate does not include them.

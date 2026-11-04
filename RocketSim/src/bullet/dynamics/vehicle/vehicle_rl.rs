@@ -26,11 +26,34 @@ pub struct VehicleRL {
 }
 
 impl VehicleRL {
-    pub const fn new(chassis_body_idx: usize, wheels: [WheelInfo; NUM_WHEELS]) -> Self {
+    pub const fn new(
+        chassis_body_idx: usize,
+        wheels: [WheelInfo; NUM_WHEELS],
+        min_hit_dist_sq: f32,
+    ) -> Self {
         Self {
-            raycaster: VehicleRaycaster::new(CollisionFilterGroups::DropshotFloor as u8),
+            raycaster: VehicleRaycaster::new(
+                CollisionFilterGroups::DropshotFloor as u8,
+                min_hit_dist_sq,
+            ),
             chassis_body_idx,
             wheels,
+        }
+    }
+
+    pub(crate) fn remove_body(&mut self, body_idx: usize) {
+        debug_assert_ne!(self.chassis_body_idx, body_idx);
+        if self.chassis_body_idx > body_idx {
+            self.chassis_body_idx -= 1;
+        }
+        for wheel in &mut self.wheels {
+            if let Some(info) = &mut wheel.raycast_info {
+                if info.ground_body_idx == body_idx {
+                    wheel.reset_wheel_suspension();
+                } else if info.ground_body_idx > body_idx {
+                    info.ground_body_idx -= 1;
+                }
+            }
         }
     }
 
@@ -160,6 +183,19 @@ impl VehicleRL {
 
     pub const fn get_num_wheels(&self) -> usize {
         self.wheels.len()
+    }
+
+    /// Number of wheels whose last raycast hit a world body.
+    pub(crate) fn num_world_contacts(&self) -> usize {
+        self.wheels
+            .iter()
+            .filter(|wheel| {
+                wheel
+                    .raycast_info
+                    .as_ref()
+                    .is_some_and(|info| info.is_in_contact_with_world)
+            })
+            .count()
     }
 
     /// Apply victim impulses before the next wheel reads the victim velocity.
@@ -312,6 +348,10 @@ impl VehicleRL {
             for wheel in &mut self.wheels {
                 wheel.engine_force /= 4.0;
             }
+        }
+
+        if num_wheels_in_contact == 0 {
+            return;
         }
 
         let chassis = &mut collision_world.bodies_mut()[self.chassis_body_idx];

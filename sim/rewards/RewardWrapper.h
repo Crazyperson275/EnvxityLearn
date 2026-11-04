@@ -32,5 +32,9 @@ namespace RLGC {
 		virtual std::string GetName() {
 			return child->GetName();
 		}
+
+		virtual void GetDebugInfo(std::vector<std::pair<std::string, float>>& out) {
+			child->GetDebugInfo(out);
+		}
 	};
 }

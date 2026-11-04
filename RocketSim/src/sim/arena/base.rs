@@ -1,4 +1,4 @@
-use std::{any::Any, f32::consts::PI, iter::repeat_n, mem};
+use std::{any::Any, f32::consts::PI, iter::repeat_n};
 
 use arrayvec::ArrayVec;
 use fastrand::Rng;
@@ -28,15 +28,17 @@ use crate::{
         },
         dynamics::{
             discrete_dynamics_world::DiscreteDynamicsWorld,
-            rigid_body::{CollisionFlags, RigidBody, RigidBodyConstructionInfo},
+            rigid_body::{
+                CollisionFlags, RigidBody, RigidBodyConstructionInfo, RigidBodyUpdateInfo,
+            },
         },
     },
     consts::{self, BT_TO_UU, TICK_RATE, TICK_TIME, UU_TO_BT},
     make_tile_shapes,
-    shared::{Aabb, quantize},
+    shared::Aabb,
     sim::{
-        ArenaEvent, Ball, BallState, BoostPad, CarHitBallEvent, CarHitCarEvent, CarHitWorldEvent,
-        CarLandedEvent, DemoMode, UserInfoType, arena::ArenaEventList,
+        ArenaEvent, Ball, BallState, BoostPad, CarHitBallEvent, CarHitWorldEvent, CarLandedEvent,
+        UserInfoType, arena::ArenaEventList, quantize,
     },
 };
 
@@ -79,7 +81,7 @@ pub trait Vis: Send + Sync + Any {
 /// ```
 pub struct Arena {
     pub(crate) bullet_world: DiscreteDynamicsWorld,
-    config: ArenaConfig,
+    pub(super) config: ArenaConfig,
 
     pub(crate) ball: Ball,
     pub(crate) cars: Vec<Car>,
@@ -228,7 +230,7 @@ impl Arena {
         }
     }
 
-    /// Borrow the config this arena was built with.
+    /// Borrow the current Arena configuration, including active mutators.
     #[must_use]
     pub const fn get_config(&self) -> &ArenaConfig {
         &self.config
@@ -438,8 +440,9 @@ impl Arena {
 
         let mut kickoff_order_perm = ArrayVec::<usize, 5>::new();
         kickoff_order_perm.extend(0..kickoff_locs.len());
-        if let Some(seed) = rng_seed {
-            Rng::with_seed(seed).shuffle(&mut kickoff_order_perm);
+        let mut seeded_rng = rng_seed.map(Rng::with_seed);
+        if let Some(rng) = seeded_rng.as_mut() {
+            rng.shuffle(&mut kickoff_order_perm);
         } else {
             self.rng.shuffle(&mut kickoff_order_perm);
         }
@@ -528,7 +531,9 @@ impl Arena {
         let mut ball_state = BallState::DEFAULT;
         match self.config.game_mode {
             GameMode::Heatseeker => {
-                let next_rand = self.rng.bool();
+                let next_rand = seeded_rng
+                    .as_mut()
+                    .map_or_else(|| self.rng.bool(), Rng::bool);
                 let y_sign = f32::from(i8::from(next_rand) * 2 - 1);
                 let scale = Vec3A::new(-y_sign, y_sign, 1.0);
                 ball_state.phys.pos = consts::heatseeker::BALL_START_POS * scale;
@@ -554,8 +559,8 @@ impl Arena {
 
     /// Spawns a car, respawns it at a team respawn pad, and returns its index.
     ///
-    /// The index is the car's id for `get_car_*/set_car_*`. Cars can only be
-    /// added, never removed — build a fresh [`Arena`] to reset the lobby.
+    /// Use the index with `get_car_*/set_car_*`. Removing a car with
+    /// [`Arena::remove_car`] decreases the indices of all later cars by one.
     ///
     /// # Panics
     ///
@@ -590,6 +595,138 @@ impl Arena {
         self.cars.push(car);
         self.ball_only = false;
         idx
+    }
+
+    /// Removes a car and its physics body from the arena.
+    ///
+    /// Keeps the order of the remaining cars. Each car after `car_idx` gets
+    /// an index that is one less than its old index. Update any car indices
+    /// stored by your application. Old snapshots and copied events keep their
+    /// old indices; do not use those indices with the changed arena.
+    ///
+    /// Removes the car from boost-pad membership and bump cooldowns. Updates
+    /// stored physics indices and removes contacts with the car. Queries
+    /// exported wheel contacts again if they included a car. Clears the last
+    /// step's events. Does not advance time or reset the remaining bodies.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `car_idx` is out of bounds. The arena stays unchanged.
+    ///
+    /// ```
+    /// use rocketsim::{Arena, CarBodyConfig, GameMode, Team};
+    ///
+    /// let mut arena = Arena::new(GameMode::TheVoid);
+    /// let blue = arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
+    /// let orange = arena.add_car(Team::Orange, CarBodyConfig::DOMINUS);
+    /// arena.remove_car(blue);
+    /// assert_eq!(arena.get_car_info(orange - 1).team, Team::Orange);
+    /// ```
+    pub fn remove_car(&mut self, car_idx: usize) {
+        let body_idx = self.cars[car_idx].rigid_body_idx;
+        self.bullet_world.remove_rigid_body(body_idx);
+        self.cars.remove(car_idx);
+
+        if self.ball.rigid_body_idx > body_idx {
+            self.ball.rigid_body_idx -= 1;
+        }
+        for (idx, car) in self.cars.iter_mut().enumerate() {
+            car.info.idx = idx;
+            if car.rigid_body_idx > body_idx {
+                car.rigid_body_idx -= 1;
+            }
+            self.bullet_world.bodies_mut()[car.rigid_body_idx].user_pointer = idx;
+            car.bullet_vehicle.remove_body(body_idx);
+            if let Some(victim) = &mut car.state.bump_cooldown_victim {
+                if *victim == car_idx {
+                    // None with a positive timer blocks bumps against all cars.
+                    car.state.bump_cooldown_victim = None;
+                    car.state.bump_cooldown_timer = 0.0;
+                } else if *victim > car_idx {
+                    *victim -= 1;
+                }
+            }
+            if let Some(demoer) = car.state.cache.demoer_idx {
+                if demoer == car_idx {
+                    car.state.cache.demoer_idx = None;
+                    car.state.cache.demo_tick = u64::MAX;
+                } else if demoer > car_idx {
+                    car.state.cache.demoer_idx = Some(demoer - 1);
+                }
+            }
+        }
+
+        // Exported wheel hits store the body type, not the body index.
+        // Query these hits again without clearing unrelated suspension history.
+        if self.cars.iter().any(|car| {
+            car.state
+                .wheels_with_contact()
+                .iter()
+                .flatten()
+                .any(|hit| hit.user_info == UserInfoType::Car)
+        }) {
+            self.bullet_world.refresh_aabbs();
+            for car in &mut self.cars {
+                if car
+                    .state
+                    .wheels_with_contact()
+                    .iter()
+                    .flatten()
+                    .any(|hit| hit.user_info == UserInfoType::Car)
+                {
+                    car.refresh_contact_state(&self.bullet_world);
+                }
+            }
+        }
+        if let Some(grid) = &mut self.boost_pad_grid {
+            grid.remove_car(
+                car_idx,
+                &self.cars,
+                self.config.mutators.car_max_boost_amount,
+            );
+        }
+        self.contact_tracker.clear_records();
+        self.events.clear();
+        self.ball_only = self.cars.is_empty() && self.tile_states.is_none();
+    }
+
+    /// Removes all cars and their physics bodies in one batch.
+    ///
+    /// Removes car contacts and boost-pad membership. Clears the last step's
+    /// events, even if there are no cars. Keeps the ball, arena geometry,
+    /// boost-pad cooldowns, tile states, tick count, and random generator state.
+    /// Does not advance time. Retains storage for later cars.
+    ///
+    /// All previous car indices become invalid. The next [`Arena::add_car`]
+    /// returns `0`. Old snapshots and copied events keep their old indices.
+    ///
+    /// ```
+    /// use rocketsim::{Arena, CarBodyConfig, GameMode, Team};
+    ///
+    /// let mut arena = Arena::new(GameMode::TheVoid);
+    /// arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
+    /// arena.add_car(Team::Orange, CarBodyConfig::DOMINUS);
+    /// arena.remove_cars();
+    /// assert_eq!(arena.num_cars(), 0);
+    /// assert_eq!(arena.add_car(Team::Blue, CarBodyConfig::OCTANE), 0);
+    /// ```
+    pub fn remove_cars(&mut self) {
+        if let Some(first_car) = self.cars.first() {
+            // Arena geometry and the ball precede the contiguous car bodies.
+            let body_count = first_car.rigid_body_idx;
+            debug_assert_eq!(
+                self.bullet_world.bodies().len(),
+                body_count + self.cars.len()
+            );
+            self.bullet_world.truncate_rigid_bodies(body_count);
+            self.cars.clear();
+        }
+        if let Some(grid) = &mut self.boost_pad_grid {
+            grid.remove_cars();
+        }
+        self.contact_tracker.clear_records();
+        self.events.clear();
+        self.ball_only = self.tile_states.is_none();
     }
 
     /// Advances the game one tick (`1/120` s) and returns that tick's events.
@@ -728,6 +865,8 @@ impl Arena {
                     _ => {}
                 }
             }
+
+            self.update_world_contact_normal();
         }
 
         self.contact_tracker.clear_records();
@@ -737,19 +876,39 @@ impl Arena {
                 car.post_tick_update(&mut self.bullet_world);
                 let rb = &mut self.bullet_world.bodies_mut()[car.rigid_body_idx];
                 car.finish_physics_tick(rb);
+            }
 
-                if let Some(boost_pad_grid) = self.boost_pad_grid.as_mut() {
-                    let collected_pad_op = boost_pad_grid.maybe_give_car_boost(
-                        &mut car.state,
-                        &self.config.mutators,
-                        self.tick_count,
-                    );
+            if self.config.mutators.boost_pads_enabled
+                && let Some(grid) = self.boost_pad_grid.as_mut()
+            {
+                let any_touching =
+                    grid.update_membership(&self.cars, self.config.mutators.car_max_boost_amount);
 
-                    if let Some(collected_pad_idx) = collected_pad_op {
-                        self.events.push(CarPickupBoost(CarPickupBoostEvent {
-                            car_idx: car.idx,
-                            boost_pad_idx: collected_pad_idx,
-                        }));
+                // A car without pad membership cannot collect boost and
+                // changes no state, so skip the per-car award check.
+                if any_touching {
+                    for car_idx in 0..self.cars.len() {
+                        let collected = {
+                            let car = &mut self.cars[car_idx];
+                            grid.maybe_give_car_boost(
+                                &mut car.state,
+                                &self.config.mutators,
+                                self.tick_count,
+                                car_idx,
+                            )
+                        };
+
+                        if let Some(boost_pad_idx) = collected {
+                            self.events.push(CarPickupBoost(CarPickupBoostEvent {
+                                car_idx,
+                                boost_pad_idx,
+                            }));
+                            grid.refresh_winner(
+                                boost_pad_idx,
+                                &self.cars,
+                                self.config.mutators.car_max_boost_amount,
+                            );
+                        }
                     }
                 }
             }
@@ -788,10 +947,125 @@ impl Arena {
         self.config.game_mode
     }
 
-    /// Active mutators (physics/rules). Set at construction via `ArenaConfig`.
+    /// Current mutators (physics/rules). Initially set by `ArenaConfig`.
     #[inline]
     pub const fn mutator_config(&self) -> &MutatorConfig {
         &self.config.mutators
+    }
+
+    /// Replace active mutators without recreating this Arena.
+    ///
+    /// This keeps positions, velocities, timers, pad cooldown timestamps, and event
+    /// history. It updates gravity, body mass and inertia, ball geometry and drag,
+    /// and pad amount and cooldown values. A ball-radius or body-mass change clears
+    /// persistent contact manifolds because cached geometry or impulses are stale.
+    /// Other changes keep contact manifolds. A car mass change updates and wakes
+    /// cars. A ball mass, radius, or drag change updates and wakes the ball. Gravity
+    /// changes do not wake sleeping bodies. Body updates clear pending accumulators.
+    /// Changing pad cooldown durations keeps each pad's pickup tick and applies the
+    /// new duration to it. Pad membership is retained while disabled and refreshed
+    /// before the first pickup check after re-enabling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either the current or new mass is not finite and strictly
+    /// positive. The Arena remains unchanged when this validation fails.
+    pub fn set_mutator_config(&mut self, mutators: MutatorConfig) {
+        let old = self.config.mutators;
+        assert!(
+            old.car_mass.is_finite() && old.car_mass > 0.0,
+            "runtime updates require an Arena with a finite, positive car mass"
+        );
+        assert!(
+            old.ball_mass.is_finite() && old.ball_mass > 0.0,
+            "runtime updates require an Arena with a finite, positive ball mass"
+        );
+        assert!(
+            mutators.car_mass.is_finite() && mutators.car_mass > 0.0,
+            "runtime car mass must be finite and strictly positive"
+        );
+        assert!(
+            mutators.ball_mass.is_finite() && mutators.ball_mass > 0.0,
+            "runtime ball mass must be finite and strictly positive"
+        );
+
+        let car_mass_changed = old.car_mass != mutators.car_mass;
+        let ball_properties_changed = old.ball_radius != mutators.ball_radius
+            || old.ball_mass != mutators.ball_mass
+            || old.ball_drag != mutators.ball_drag;
+        let geometry_changed = old.ball_radius != mutators.ball_radius
+            || old.ball_mass != mutators.ball_mass
+            || car_mass_changed;
+
+        if old.gravity != mutators.gravity {
+            self.bullet_world.set_gravity(mutators.gravity * UU_TO_BT);
+        }
+
+        if car_mass_changed {
+            for car in &mut self.cars {
+                let config = car.info.config;
+                let child = BoxShape::new(config.hitbox_size * UU_TO_BT * 0.5);
+                let inertia = child.calculate_local_intertia(mutators.car_mass);
+                let offset = Affine3A {
+                    matrix3: Mat3A::IDENTITY,
+                    translation: config.hitbox_pos_offset * UU_TO_BT,
+                };
+                let shape = CollisionShapes::Compound(CompoundShape::new(child, offset));
+                self.bullet_world.update_body_properties(
+                    car.rigid_body_idx,
+                    RigidBodyUpdateInfo {
+                        shape,
+                        mass: mutators.car_mass,
+                        local_inertia: inertia,
+                        friction: crate::sim::consts::car::BASE_COEFS.friction,
+                        restitution: crate::sim::consts::car::BASE_COEFS.restitution,
+                        linear_damping: 0.0,
+                        invalidate_contacts: geometry_changed,
+                    },
+                );
+                car.refresh_mass_dependent_state(mutators.car_mass);
+                car.vel_impulse_cache = Vec3A::ZERO;
+            }
+        }
+
+        if ball_properties_changed {
+            let (ball_shape, ball_inertia) =
+                Ball::make_ball_collision_shape(self.config.game_mode, &mutators);
+            let ball_coefs = if self.config.game_mode == GameMode::Snowday {
+                crate::sim::consts::snowday::PUCK_COEFS
+            } else {
+                crate::sim::consts::ball::COEFS
+            };
+            self.bullet_world.update_body_properties(
+                self.ball.rigid_body_idx,
+                RigidBodyUpdateInfo {
+                    shape: ball_shape,
+                    mass: mutators.ball_mass,
+                    local_inertia: ball_inertia,
+                    friction: ball_coefs.friction,
+                    restitution: ball_coefs.restitution,
+                    linear_damping: mutators.ball_drag,
+                    invalidate_contacts: geometry_changed,
+                },
+            );
+        }
+
+        if let Some(grid) = self.boost_pad_grid.as_mut() {
+            for pad in &mut grid.all_pads {
+                pad.max_cooldown = if pad.config.is_big {
+                    mutators.boost_pad_cooldown_big
+                } else {
+                    mutators.boost_pad_cooldown_small
+                };
+                pad.boost_amount = if pad.config.is_big {
+                    mutators.boost_pad_amount_big
+                } else {
+                    mutators.boost_pad_amount_small
+                };
+            }
+        }
+
+        self.config.mutators = mutators;
     }
 
     /// Teleports the ball (position/velocity/rotation + mode state).
@@ -802,6 +1076,9 @@ impl Arena {
     /// contact breaking threshold; call `clear_persistent_manifolds` first
     /// only if you need bit-identical fresh-arena matching for large
     /// planning jumps.
+    ///
+    /// This operation activates the ball and resets its deactivation timer,
+    /// even when both velocity vectors are zero.
     pub fn set_ball_state(&mut self, ball_state: BallState) {
         self.ball.set_state(
             &mut self.bullet_world.bodies_mut()[self.ball.rigid_body_idx],
@@ -809,7 +1086,22 @@ impl Arena {
         );
     }
 
+    /// Set the ball's linear and angular velocity to zero, then put it to sleep.
+    /// The ball remains asleep until a collision or state update activates it.
+    pub fn sleep_ball(&mut self) {
+        let ball = &mut self.ball;
+        let rb = &mut self.bullet_world.bodies_mut()[ball.rigid_body_idx];
+        ball.state.phys.vel = Vec3A::ZERO;
+        ball.state.phys.ang_vel = Vec3A::ZERO;
+        rb.set_lin_vel(Vec3A::ZERO);
+        rb.set_ang_vel(Vec3A::ZERO);
+        rb.clear_accum_vels();
+        rb.set_activation_state(crate::bullet::dynamics::rigid_body::ActivationState::Sleeping);
+    }
+
     /// Edit ball state in place. Synchronize its body as in [`Arena::set_ball_state`].
+    /// This operation activates the ball and resets its deactivation timer,
+    /// even when both velocity vectors are zero.
     ///
     /// If the callback panics, completed edits remain. The body is synchronized
     /// during unwinding.
@@ -843,13 +1135,14 @@ impl Arena {
         self.bullet_world.num_persistent_manifolds()
     }
 
-    /// All cars in add order; index `i` is the id from [`Arena::add_car`].
+    /// All current cars in add order. Indices match the `get_car_*/set_car_*` APIs.
+    /// Removing a car shifts all later indices down by one.
     #[inline]
     pub const fn cars(&self) -> &Vec<Car> {
         &self.cars
     }
 
-    /// Number of cars added with [`Arena::add_car`].
+    /// Number of cars currently in the arena.
     #[inline]
     pub const fn num_cars(&self) -> usize {
         self.cars.len()
@@ -872,6 +1165,7 @@ impl Arena {
 
     /// Re-syncs the sticky wheel-contact gate after externally teleporting a car.
     ///
+    /// Also updates the cached previous world-wheel count.
     /// Call after [`Arena::set_car_state_full`] when you restore snapshots mid-drive,
     /// otherwise the next tick may apply a one-tick sticking artifact.
     /// Normal `set_car_controls` + `step_tick` loops don't need this.
@@ -881,8 +1175,8 @@ impl Arena {
 
     /// Refresh wheel contacts at the current car pose without advancing time.
     ///
-    /// Updates Bullet wheel contacts, exported wheel hits, grounding, and the
-    /// sticky gate. Clears the stale world-contact normal; wheel queries do not
+    /// Updates Bullet wheel contacts, exported wheel hits, grounding, the cached
+    /// previous world-wheel count, and the sticky gate. Clears the stale world-contact normal; wheel queries do not
     /// reconstruct body contact manifolds. Applies no forces and keeps physics,
     /// tuning, and previous controls unchanged. Demoed cars keep empty contacts.
     /// Place all cars and the ball before refreshing contacts after a reset.
@@ -944,7 +1238,8 @@ impl Arena {
     /// Clamps boost to `0..100` and sets jump/flip flags required by active phases.
     /// Sets previous controls to the supplied controls. Contacts are unknown until
     /// the next tick or [`Arena::refresh_car_contacts`]. Resets wheel contacts,
-    /// cached impulses, and the sticky gate.
+    /// the previous world-wheel count, cached impulses, the sticky gate, and demo
+    /// attribution.
     /// For far teleports, also call [`Arena::clear_persistent_manifolds`].
     /// Use [`Arena::set_car_state_full`] to preserve tuning for replay or cloning.
     pub fn set_car_state(&mut self, car_idx: usize, core: CarCore) {
@@ -955,7 +1250,9 @@ impl Arena {
     /// Restore an exact car snapshot. Use only for replay or cloning.
     ///
     /// Copies core, tuning, and cache without validation or normalization.
-    /// Clears cached body impulses. Hidden wheel contacts and the sticky gate
+    /// The cache includes the previous world-wheel count and demo attribution,
+    /// so a full snapshot restores both gates exactly.
+    /// Clears cached body impulses. Hidden Bullet wheel contacts and the sticky gate
     /// carry over. For replay corrections, call [`Arena::refresh_car_sticky_gate`].
     /// For planning reuse, call [`Arena::reset_car_transient_contacts`] instead.
     /// Also call [`Arena::clear_persistent_manifolds`] for far teleports.
@@ -971,6 +1268,8 @@ impl Arena {
     /// Edit full car state in place. Use only for replay or cloning.
     ///
     /// Keeps unedited fields unchanged. Does not validate or normalize values.
+    /// Cache fields, including the previous world-wheel count and demo
+    /// attribution, stay unchanged.
     /// Body and contact handling match [`Arena::set_car_state_full`].
     /// If the callback panics, completed edits remain. The body is synchronized
     /// during unwinding.
@@ -1055,29 +1354,45 @@ impl Arena {
         self.cars[car_idx].demolish(self.config.mutators.respawn_delay);
     }
 
-    /// Remaining cooldown for a pad in seconds (`0` = active).
+    /// Returns pad cooldown and ordered car members. Membership uses the
+    /// acquisition cylinder and hitbox retention box. A car appears on one pad
+    /// only. The order preserves first entry while membership continues.
     ///
     /// # Panics
     ///
     /// Panics in `TheVoid`/`Dropshot` (no pads) or for an OOB index.
     #[must_use]
     pub fn get_boost_pad_state(&self, idx: usize) -> BoostPadState {
-        let pad = self.boost_pads()[idx];
+        let pad = &self.boost_pads()[idx];
         let cooldown = pad.gave_boost_tick_count.map_or(0.0, |gave_boost_tick| {
             let max_cooldown = pad.max_cooldown;
             let time_since = ((self.tick_count() as i64 - gave_boost_tick) as f32) * TICK_TIME;
             (max_cooldown - time_since).max(0.0)
         });
 
-        BoostPadState { cooldown }
+        BoostPadState {
+            cooldown,
+            touching_car_idxs: pad.touching_car_idxs.clone(),
+        }
     }
 
-    /// Forces a pad cooldown (e.g. restore a snapshot). `cooldown <= 0`
-    /// reactivates the pad.
+    /// Restores pad cooldown and ordered membership. `cooldown <= 0` reactivates the pad.
+    /// Add all cars before restoring this state. Invalid car IDs are discarded, and duplicate
+    /// IDs in this list keep their first position. Do not restore one car on multiple pads.
+    /// If restored data does so, the next tick keeps that car on the lowest-index pad that still
+    /// retains it. Membership changes take effect on the next tick.
     pub fn set_boost_pad_state(&mut self, idx: usize, state: BoostPadState) {
         let boost_pad_grid = self.boost_pad_grid.as_mut().unwrap();
         let tick_count = self.tick_count;
         let pad = &mut boost_pad_grid.all_pads[idx];
+        pad.touching_car_idxs.clear();
+
+        for car_idx in state.touching_car_idxs.iter().copied() {
+            if car_idx < self.cars.len() && !pad.touching_car_idxs.contains(&car_idx) {
+                pad.touching_car_idxs.push(car_idx);
+            }
+        }
+
         if state.cooldown > 0.0 {
             let time_since_pickup = (pad.max_cooldown - state.cooldown).max(0.0);
             let ticks_since_pickup = (time_since_pickup * TICK_RATE).round() as i64;
@@ -1117,7 +1432,7 @@ impl Arena {
             .map_or(0, |grid| grid.all_pads.len())
     }
 
-    /// All pad cooldowns in pad order (snapshot helper).
+    /// All pad cooldowns and ordered memberships in pad order.
     #[must_use]
     pub fn get_all_boost_pad_states(&self) -> Vec<BoostPadState> {
         (0..self.num_boost_pads())
@@ -1125,7 +1440,7 @@ impl Arena {
             .collect()
     }
 
-    /// All pad layouts in pad order (snapshot helper).
+    /// All pad layouts in pad order.
     #[must_use]
     pub fn get_all_boost_pad_configs(&self) -> Vec<BoostPadConfig> {
         (0..self.num_boost_pads())
@@ -1216,7 +1531,8 @@ impl Arena {
 
     /// Events from the last [`Arena::step_tick`] (same slice `step_tick` returned).
     ///
-    /// Cleared at the start of each tick. See [`ArenaEvent`] for variants.
+    /// Cleared at the start of each tick and by [`Arena::remove_car`].
+    /// See [`ArenaEvent`] for variants.
     #[must_use]
     pub fn get_last_step_events(&self) -> &[ArenaEvent] {
         self.events.events()
@@ -1232,7 +1548,10 @@ impl Arena {
     /// Short rays use the broadphase grid; rays longer than one grid cell
     /// (`ArenaConfig::max_aabb_len`, scaled by the memory-weight mode) fall
     /// back to testing every body, so any length works. Coordinates are in
-    /// uu, like the rest of the API.
+    /// uu, like the rest of the API. Sphere rays use conservative advancement
+    /// with a stop distance of 0.05 uu. A ray inside a sphere reports fraction
+    /// zero when it moves inward. It does not report an exit hit. A ray at
+    /// the sphere center has no valid normal and reports no hit.
     ///
     /// A query with `include_dynamics: false` ignores cars and the ball
     /// (a dynamic body hiding a wall reports a miss — split the batch if the
@@ -1438,72 +1757,6 @@ impl ContactAddedCallback for NopContactAddedCallback {
     }
 }
 
-fn is_within_rect_cone(
-    forward: Vec3A,
-    right: Vec3A,
-    up: Vec3A,
-    delta: Vec3A,
-    b_reverse: bool,
-    yaw_limit_deg: f32,
-    pitch_limit_deg: f32,
-) -> bool {
-    debug_assert!(yaw_limit_deg < 90.0 && pitch_limit_deg < 90.0);
-
-    let fwd = if b_reverse { -forward } else { forward };
-    let Some(d) = delta.try_normalize() else {
-        return false;
-    };
-
-    let f = d.dot(fwd);
-    if f <= 0.0 {
-        return false;
-    }
-
-    // angle = atan2(|component|, f) <= limit  <=>  |component| <= f * tan(limit)
-    d.dot(right).abs() <= f * yaw_limit_deg.to_radians().tan()
-        && d.dot(up).abs() <= f * pitch_limit_deg.to_radians().tan()
-}
-
-fn is_within_demo_cone(
-    forward: Vec3A,
-    right: Vec3A,
-    up: Vec3A,
-    delta: Vec3A,
-    b_reverse: bool,
-) -> bool {
-    use consts::car::demo;
-
-    is_within_rect_cone(
-        forward,
-        right,
-        up,
-        delta,
-        b_reverse,
-        demo::YAW_LIMIT_DEG,
-        demo::PITCH_LIMIT_DEG,
-    )
-}
-
-fn is_within_bump_cone(
-    forward: Vec3A,
-    right: Vec3A,
-    up: Vec3A,
-    delta: Vec3A,
-    b_reverse: bool,
-) -> bool {
-    use consts::car::bump;
-
-    is_within_rect_cone(
-        forward,
-        right,
-        up,
-        delta,
-        b_reverse,
-        bump::YAW_LIMIT_DEG,
-        bump::PITCH_LIMIT_DEG,
-    )
-}
-
 impl Arena {
     fn on_ball_tile_collision(&mut self, tile_idx: usize) {
         self.ball.on_dropshot_tile_collision(
@@ -1577,156 +1830,5 @@ impl Arena {
         }));
         self.cars[car_idx].state.cache.world_contact_normal =
             Some(manifold_point.normal_world_on_b);
-    }
-
-    fn on_car_car_collision(
-        &mut self,
-        car_1_idx: usize,
-        car_2_idx: usize,
-        manifold_point: &ManifoldPoint,
-    ) {
-        let Ok(both_cars) = self.cars.get_disjoint_mut([car_1_idx, car_2_idx]) else {
-            panic!(
-                "on_car_car_collision() called with invalid or duplicate car indices: {car_1_idx}, {car_2_idx}"
-            );
-        };
-
-        let (mut attacker, mut victim) = both_cars.into();
-
-        // NOTE: Checking the victim first, because in many use-cases, repeat-demo-victims are more likely
-        if victim.state.is_demoed || attacker.state.is_demoed {
-            return;
-        }
-
-        // Test collision both ways
-        for is_swapped in [false, true] {
-            let mut attacker_idx = car_1_idx;
-            let mut victim_idx = car_2_idx;
-            if is_swapped {
-                mem::swap(&mut attacker, &mut victim);
-                mem::swap(&mut attacker_idx, &mut victim_idx);
-            }
-
-            let attacker_state = &attacker.state;
-            let victim_state = &victim.state;
-
-            if attacker_state.bump_cooldown_timer > 0.0
-                && attacker_state
-                    .bump_cooldown_victim
-                    .is_none_or(|v| v == victim_idx)
-            {
-                // In cooldown for this victim pair (None = all victims)
-                continue;
-            }
-
-            let delta_pos = victim_state.phys.pos - attacker_state.phys.pos;
-            if attacker_state.phys.vel.dot(delta_pos) < 0.0 {
-                // Moving away from the other car
-                continue;
-            }
-
-            let vel_dir = attacker_state.phys.vel.normalize_or_zero();
-            let dir_to_victim = delta_pos.normalize_or_zero();
-
-            let speed_towards_other_car = attacker_state.phys.vel.dot(dir_to_victim);
-            let other_car_away_speed = victim_state.phys.vel.dot(vel_dir);
-            if speed_towards_other_car <= other_car_away_speed {
-                // Going towards other car slower than they're going away
-                continue;
-            }
-
-            let center_in_cone = is_within_bump_cone(
-                attacker_state.phys.get_forward_dir(),
-                attacker_state.phys.get_right_dir(),
-                attacker_state.phys.get_up_dir(),
-                delta_pos,
-                false,
-            );
-
-            // Contact-relative residual
-            let (contact_on_attacker, contact_on_victim) = if is_swapped {
-                (manifold_point.pos_world_on_b, manifold_point.pos_world_on_a)
-            } else {
-                (manifold_point.pos_world_on_a, manifold_point.pos_world_on_b)
-            };
-            let gate_vec = (victim_state.phys.pos - contact_on_victim * BT_TO_UU)
-                - (attacker_state.phys.pos - contact_on_attacker * BT_TO_UU);
-            let residual_in_cone = is_within_bump_cone(
-                attacker_state.phys.get_forward_dir(),
-                attacker_state.phys.get_right_dir(),
-                attacker_state.phys.get_up_dir(),
-                gate_vec,
-                false,
-            );
-
-            if !center_in_cone && !residual_in_cone {
-                continue;
-            }
-
-            let mut is_demo = match self.config.mutators.demo_mode {
-                DemoMode::OnContact => true,
-                DemoMode::Disabled => false,
-                DemoMode::Normal => {
-                    attacker_state.is_supersonic && {
-                        let fwd_speed = attacker_state
-                            .phys
-                            .vel
-                            .dot(attacker_state.phys.get_forward_dir());
-                        fwd_speed.abs() >= consts::car::supersonic::MAINTAIN_MIN_SPEED
-                            && is_within_demo_cone(
-                                attacker_state.phys.get_forward_dir(),
-                                attacker_state.phys.get_right_dir(),
-                                attacker_state.phys.get_up_dir(),
-                                delta_pos,
-                                fwd_speed < 0.0,
-                            )
-                    }
-                }
-            };
-            if is_demo && !self.config.mutators.enable_team_demos {
-                is_demo = attacker.team != victim.team;
-            }
-
-            if is_demo {
-                victim.demolish(self.config.mutators.respawn_delay);
-            } else {
-                let ground_hit = victim_state.cache.is_on_ground;
-                let attacker_speed = attacker_state.phys.vel.length().min(2200.0);
-                if ground_hit {
-                    // Grounded victim: Ground and Z curves on total attacker speed.
-                    let base_scale =
-                        consts::curves::BUMP_VEL_AMOUNT_GROUND.get_output(attacker_speed);
-
-                    let hit_up_dir = victim_state.phys.rot_mat.z_axis;
-
-                    let upward_vel_curve = &consts::curves::BUMP_UPWARD_VEL_AMOUNT;
-                    let upward_force = upward_vel_curve.get_output(attacker_speed)
-                        * self.config.mutators.bump_force_scale;
-                    let bump_impulse = (vel_dir * base_scale) + (hit_up_dir * upward_force);
-                    victim.vel_impulse_cache += bump_impulse * UU_TO_BT;
-                } else {
-                    // Airborne victim: Air curve on total attacker speed; no up term.
-                    let base_scale = consts::curves::BUMP_VEL_AMOUNT_AIR.get_output(attacker_speed);
-                    let bump_impulse = vel_dir * base_scale;
-                    victim.vel_impulse_cache += bump_impulse * UU_TO_BT;
-                }
-            }
-
-            attacker.state.bump_cooldown_timer = self.config.mutators.bump_cooldown_time;
-            attacker.state.bump_cooldown_victim = Some(victim_idx);
-
-            let contact_point = if is_swapped {
-                manifold_point.pos_world_on_b
-            } else {
-                manifold_point.pos_world_on_a
-            } * BT_TO_UU;
-
-            self.events.push(ArenaEvent::CarHitCar(CarHitCarEvent {
-                bumper_car_idx: attacker_idx,
-                victim_car_idx: victim_idx,
-                contact_point,
-                is_demo,
-            }));
-        }
     }
 }

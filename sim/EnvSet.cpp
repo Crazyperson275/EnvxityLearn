@@ -100,8 +100,11 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 	// Allocate reward viz capture buffers
 	if (config.vizRewards) {
 		vizRewardValues.resize(arenas.size());
-		for (int i = 0; i < arenas.size(); i++)
+		vizRawValues.resize(arenas.size());
+		for (int i = 0; i < arenas.size(); i++) {
 			vizRewardValues[i].assign(rewards[i].size() * arenas[i]->_cars.size(), 0);
+			vizRawValues[i].assign(rewards[i].size() * arenas[i]->_cars.size(), 0);
+		}
 	}
 
 	// Determine obs size and action amount, initialize arrays accordingly
@@ -215,8 +218,18 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 					FList output = weightedReward.reward->GetAllRewards(gs, terminalType);
 
 					// Capture the values we just computed for the reward visualizer
-					if (config.vizRewards)
-						std::copy(output.begin(), output.end(), vizRewardValues[arenaIdx].begin() + rewardIdx * gs.players.size());
+					if (config.vizRewards) {
+						float* mixedDst = &vizRewardValues[arenaIdx][rewardIdx * gs.players.size()];
+						float* rawDst = &vizRawValues[arenaIdx][rewardIdx * gs.players.size()];
+						std::copy(output.begin(), output.end(), mixedDst);
+
+						// Also capture the reward's own output before zero-sum mixing,
+						// from the wrapper's logging buffer (no extra evaluation)
+						if (ZeroSumReward* zeroSum = dynamic_cast<ZeroSumReward*>(weightedReward.reward))
+							std::copy(zeroSum->_lastRewards.begin(), zeroSum->_lastRewards.end(), rawDst);
+						else
+							std::copy(output.begin(), output.end(), rawDst);
+					}
 
 					for (int i = 0; i < gs.players.size(); i++)
 						allRewards[i] += output[i] * weightedReward.weight;
@@ -297,8 +310,10 @@ void RLGC::EnvSet::ResetArena(int index) {
 		weightedReward.reward->Reset(newState);
 
 	// Stale values from before the reset shouldn't show up in the visualizer
-	if (config.vizRewards)
+	if (config.vizRewards) {
 		std::fill(vizRewardValues[index].begin(), vizRewardValues[index].end(), 0);
+		std::fill(vizRawValues[index].begin(), vizRawValues[index].end(), 0);
+	}
 
 	int playerStartIdx = state.arenaPlayerStartIdx[index];
 	for (int i = 0; i < newState.players.size(); i++) {

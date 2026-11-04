@@ -1,12 +1,16 @@
-# RocketSim v3 (ZealanL/RocketSim branch v3-rust, commit d186e95, version 0.3.2), workspace fields filled in
+# RocketSim v3 (ZealanL/RocketSim branch v3-rust, version 0.3.5), workspace fields filled in
 [package]
 name = "rocketsim"
-version = "0.3.2"
+version = "0.3.5"
 edition = "2024"
 rust-version = "1.95"
 description = "Simulate Rocket League games at maximum efficiency"
-license = "MIT"
+documentation = "https://docs.rs/rocketsim"
+readme = "README.md"
 repository = "https://github.com/ZealanL/RocketSim"
+license = "MIT"
+keywords = ["physics", "rocket-league", "simulation"]
+categories = ["game-development", "simulation"]
 
 [dependencies]
 arrayvec = "0.7.6"
@@ -21,3 +25,8 @@ serde = { version = "1", features = ["derive"], optional = true }
 [features]
 default = []
 serde = ["dep:serde", "glam/serde"]
+
+[lints.clippy]
+all = "warn"
+# nursery = "warn"
+# pedantic = "warn"

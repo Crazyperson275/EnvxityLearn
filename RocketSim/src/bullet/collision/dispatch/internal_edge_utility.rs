@@ -1,4 +1,7 @@
-use std::{f32::consts::PI, mem};
+use std::{
+    f32::consts::{PI, TAU},
+    mem,
+};
 
 use glam::{Quat, Vec3, Vec3A};
 
@@ -178,6 +181,21 @@ pub fn generate_internal_edge_info(bvh: &Tree, mesh_interface: &TriangleMesh) ->
         bvh.report_aabb_overlapping_node(&mut my_node_callback, &triangle_a.aabb());
     }
 
+    // Treats an edge with no neighbouring triangle as planar by storing angle 0 instead of 2 PI
+    for info in triangle_info_map.iter_mut() {
+        if info.edge_v0_v1_angle == TAU {
+            info.edge_v0_v1_angle = 0.0;
+        }
+
+        if info.edge_v1_v2_angle == TAU {
+            info.edge_v1_v2_angle = 0.0;
+        }
+
+        if info.edge_v2_v0_angle == TAU {
+            info.edge_v2_v0_angle = 0.0;
+        }
+    }
+
     triangle_info_map
 }
 
@@ -274,7 +292,7 @@ pub fn adjust_internal_edge_contacts(
     let local_contact_normal_on_b = tri_mesh_col_obj
         .get_world_trans()
         .matrix3
-        .mul_transpose_vec3a(cp.normal_world_on_b);
+        .transpose_mul_vec3a(cp.normal_world_on_b);
     debug_assert!(local_contact_normal_on_b.is_normalized());
 
     let mut best_edge = BestEdge::None;
@@ -401,7 +419,7 @@ pub fn adjust_internal_edge_contacts(
                 let local_contact_normal_on_b = tri_mesh_col_obj
                     .get_world_trans()
                     .matrix3
-                    .mul_transpose_vec3a(cp.normal_world_on_b);
+                    .transpose_mul_vec3a(cp.normal_world_on_b);
                 debug_assert!(local_contact_normal_on_b.is_normalized());
 
                 if let Some(clamped_local_normal) = clamp_normal(
@@ -456,7 +474,7 @@ pub fn adjust_internal_edge_contacts(
                 let local_contact_normal_on_b = tri_mesh_col_obj
                     .get_world_trans()
                     .matrix3
-                    .mul_transpose_vec3a(cp.normal_world_on_b);
+                    .transpose_mul_vec3a(cp.normal_world_on_b);
                 debug_assert!(local_contact_normal_on_b.is_normalized());
 
                 if let Some(clamped_local_normal) = clamp_normal(

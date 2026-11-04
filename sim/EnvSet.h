@@ -95,7 +95,11 @@ struct EnvSetConfig {
 		// Raw (unweighted) reward of every player for every reward, captured from the
 		// normal evaluation in StepSecondHalf. [arena][rewardIdx * numArenaPlayers + player]
 		// Only filled when config.vizRewards is true.
+		// vizRewardValues: the values used for aggregation (zero-sum mixing applied)
+		// vizRawValues: the reward's own output before any zero-sum mixing (same as
+		//   vizRewardValues for rewards that aren't zero-sum wrappers)
 		std::vector<std::vector<float>> vizRewardValues;
+		std::vector<std::vector<float>> vizRawValues;
 
 		EnvState state = {};
 

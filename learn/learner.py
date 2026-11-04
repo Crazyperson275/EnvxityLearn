@@ -34,6 +34,10 @@ class LearnerConfig:
     renderMode: bool = False
     renderTimeScale: float = 1.2  # 2 = twice real speed
 
+    # Extra per-step reward data for the reward panel in RocketSimVis.
+    # Always on in render mode; this flag turns it on during training too.
+    vizRewards: bool = False
+
     ppo: PPOConfig = field(default_factory=PPOConfig)
 
     # Checkpoints are saved here as timestep-numbered subfolders, empty disables saving
@@ -141,7 +145,9 @@ class Learner:
         print("\tUsing CUDA GPU device..." if self.device.type == "cuda" else "\tUsing CPU device...")
 
         print("\tCreating envs...")
-        self.envSet = sim.EnvSet([makeEnv(i) for i in range(cfg.numGames)], cfg.tickSkip, cfg.actionDelay, cfg.addRewardsToMetrics)
+        self.envSet = sim.EnvSet(
+            [makeEnv(i) for i in range(cfg.numGames)], cfg.tickSkip, cfg.actionDelay, cfg.addRewardsToMetrics,
+            vizRewards=cfg.renderMode or cfg.vizRewards)
 
         print("\tMaking PPO learner...")
         self.ppo = PPO(
@@ -390,6 +396,15 @@ class Learner:
         stepTime = cfg.tickSkip / 120 / cfg.renderTimeScale
         nextStep = time.perf_counter()
         checkSave = True
+        episodeStep = 0
+
+        # Player labels for the reward panel, teams don't change mid-run
+        team = self.envSet.getStats()["team"]
+        counts = [0, 0]
+        playerLabels = []
+        for t in team:
+            counts[t] += 1
+            playerLabels.append(("Blue " if t == 0 else "Orange ") + str(counts[t] - 1))
 
         while True:
             # On start and after each goal or reset
@@ -413,12 +428,29 @@ class Learner:
             actions, _ = self.actor(obs, masks)
             self.envSet.stepSecondHalf(actions)
             checkSave = self.envSet.terminals[0] != 0
-            sock.sendto(json.dumps(self.envSet.getRenderState(0)).encode(), renderAddress)
+
+            packet = self.envSet.getRenderState(0)
+            # Reward panel data: raw values from the last step + ground-truth totals
+            viz = self.envSet.getRewardViz(0)
+            packet["rewards"] = {
+                "names": list(viz["names"]),
+                "weights": [float(w) for w in viz["weights"]],
+                "zeroSum": list(viz["zeroSum"]),  # True where the reward is zero-sum mixed
+                "values": viz["values"].tolist(),  # [reward][player], the reward's own output
+                "valuesMixed": viz["valuesMixed"].tolist(),  # Same but with zero-sum mixing applied
+                "debug": viz["debug"],  # [reward] -> list of [name, value] pairs
+                "totals": self.envSet.rewards[:len(playerLabels)].tolist(),
+                "step": episodeStep,
+                "terminal": bool(checkSave),
+                "players": playerLabels,
+            }
+            sock.sendto(json.dumps(packet).encode(), renderAddress)
 
             while msvcrt.kbhit():
                 if msvcrt.getwch().upper() == "Q":
                     return
 
+            episodeStep = 0 if checkSave else episodeStep + 1
             nextStep += stepTime
             time.sleep(max(0, nextStep - time.perf_counter()))
 

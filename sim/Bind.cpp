@@ -211,6 +211,8 @@ Array<float> GetLastRewards(PyEnvSet& e) {
 
 // Per-reward per-player raw values captured during the last StepSecondHalf,
 // for the reward visualizer. Requires the EnvSet to be made with vizRewards=true.
+// "values" are the reward's own output before zero-sum mixing, "valuesMixed" are
+// what actually got aggregated (they only differ for zero-sum wrapped rewards).
 nb::dict GetRewardViz(PyEnvSet& e, int gameIdx) {
 	if (gameIdx < 0 || gameIdx >= e.arenas.size())
 		RG_ERR_CLOSE("getRewardViz(): no game " << gameIdx);
@@ -218,13 +220,15 @@ nb::dict GetRewardViz(PyEnvSet& e, int gameIdx) {
 		RG_ERR_CLOSE("getRewardViz(): reward viz is disabled, make the EnvSet with vizRewards=true");
 
 	auto& weightedRewards = e.rewards[gameIdx];
-	auto& values = e.vizRewardValues[gameIdx];
+	auto& values = e.vizRawValues[gameIdx];
+	auto& valuesMixed = e.vizRewardValues[gameIdx];
 	size_t numPlayers = e.arenas[gameIdx]->_cars.size();
 
-	nb::list names, weights, debug;
+	nb::list names, weights, zeroSum, debug;
 	for (auto& weighted : weightedRewards) {
 		names.append(weighted.reward->GetName());
 		weights.append(weighted.weight);
+		zeroSum.append(dynamic_cast<const ZeroSumReward*>(weighted.reward) != NULL);
 
 		nb::list pairs;
 		std::vector<std::pair<std::string, float>> info;
@@ -239,10 +243,13 @@ nb::dict GetRewardViz(PyEnvSet& e, int gameIdx) {
 	}
 
 	std::vector<float> valuesCopy = values;
+	std::vector<float> valuesMixedCopy = valuesMixed;
 	nb::dict d;
 	d["names"] = names;
 	d["weights"] = weights;
+	d["zeroSum"] = zeroSum;
 	d["values"] = ToArray(std::move(valuesCopy), { weightedRewards.size(), numPlayers });
+	d["valuesMixed"] = ToArray(std::move(valuesMixedCopy), { weightedRewards.size(), numPlayers });
 	d["debug"] = debug;
 	return d;
 }
@@ -348,6 +355,9 @@ PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveR
 
 NB_MODULE(_sim, m) {
 	m.def("init", [](std::string meshesPath, bool silent) { RocketSim::Init(meshesPath, silent); }, "meshesPath"_a = "collision_meshes", "silent"_a = false);
+
+	// Seeds RocketSim's global RNG (kickoff spawns, RandomMutator), for reproducible tests
+	m.def("seedRng", [](int seed) { RocketSim::Math::GetRandEngine().seed(seed); }, "seed"_a);
 
 	nb::enum_<GameMode>(m, "GameMode")
 		.value("soccar", GameMode::SOCCAR)

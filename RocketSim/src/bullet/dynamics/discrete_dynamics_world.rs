@@ -2,7 +2,7 @@ use glam::Vec3A;
 
 use super::{
     constraint_solver::seq_impulse_constraint_solver::SeqImpulseConstraintSolver,
-    rigid_body::{ActivationState, RigidBody},
+    rigid_body::{ActivationState, RigidBody, RigidBodyUpdateInfo},
     simulation_island_manager::SimulationIslandManager,
 };
 use crate::{
@@ -42,6 +42,76 @@ impl DiscreteDynamicsWorld {
         }
     }
 
+    pub(crate) fn set_gravity(&mut self, gravity: Vec3A) {
+        self.gravity = gravity;
+    }
+
+    pub(crate) fn remove_rigid_body(&mut self, body_idx: usize) {
+        assert!(body_idx < self.collision_world.collision_objs.len());
+
+        let proxy = self.collision_world.collision_objs[body_idx].get_broadphase_handle();
+        self.collision_world
+            .broadphase_pair_cache
+            .remove_proxy(proxy);
+        for body in &mut self.collision_world.collision_objs {
+            body.companion_id = None;
+        }
+
+        self.collision_world.collision_objs.remove(body_idx);
+        for (index, body) in self
+            .collision_world
+            .collision_objs
+            .iter_mut()
+            .enumerate()
+            .skip(body_idx)
+        {
+            body.world_array_idx = index;
+        }
+
+        self.collision_world
+            .broadphase_pair_cache
+            .remap_client_indices(body_idx);
+        self.collision_world.dispatcher1.remove_body(body_idx);
+        self.dynamic_body_idcs.retain(|&index| index != body_idx);
+        for index in &mut self.dynamic_body_idcs {
+            if *index > body_idx {
+                *index -= 1;
+            }
+        }
+
+        self.island_manager = SimulationIslandManager::default();
+        self.solver = SeqImpulseConstraintSolver::default();
+    }
+
+    pub(crate) fn truncate_rigid_bodies(&mut self, len: usize) {
+        let bodies = &mut self.collision_world.collision_objs;
+        assert!(len <= bodies.len());
+        if len == bodies.len() {
+            return;
+        }
+
+        self.collision_world
+            .broadphase_pair_cache
+            .remove_proxies(&bodies[len..]);
+        bodies.truncate(len);
+        for body in bodies {
+            body.companion_id = None;
+        }
+        self.collision_world.dispatcher1.truncate_bodies(len);
+        self.dynamic_body_idcs.retain(|&index| index < len);
+        self.island_manager = SimulationIslandManager::default();
+        self.solver = SeqImpulseConstraintSolver::default();
+    }
+
+    pub(crate) fn update_body_properties(
+        &mut self,
+        body_idx: usize,
+        properties: RigidBodyUpdateInfo,
+    ) {
+        self.collision_world
+            .update_body_properties(body_idx, properties, &self.dynamic_body_idcs);
+    }
+
     #[inline]
     pub fn bodies_mut(&mut self) -> &mut [RigidBody] {
         &mut self.collision_world.collision_objs
@@ -70,7 +140,7 @@ impl DiscreteDynamicsWorld {
     }
 
     pub fn refresh_aabbs(&mut self) {
-        self.collision_world.update_aabbs();
+        self.collision_world.update_aabbs(&self.dynamic_body_idcs);
     }
 
     pub fn ray_test<T: QuadRayResultCallback>(
@@ -149,6 +219,11 @@ impl DiscreteDynamicsWorld {
         self.for_each_dynamic_body(|body| {
             debug_assert!(!body.is_static_obj());
 
+            if body.activation_state() == ActivationState::Sleeping {
+                body.interp_world_trans = *body.get_world_trans();
+                return;
+            }
+
             body.apply_damping(time_step);
             let predicted_trans = body.predict_integration_trans(time_step);
             body.interp_world_trans = predicted_trans;
@@ -215,14 +290,14 @@ impl DiscreteDynamicsWorld {
         self.predict_unconstraint_motion(time_step);
 
         self.collision_world
-            .perform_discrete_collision_detection(contact_added_callback);
+            .perform_discrete_collision_detection(contact_added_callback, &self.dynamic_body_idcs);
 
         let dynamic_pairs = self
             .collision_world
             .broadphase_pair_cache
             .overlapping_dynamic_body_pairs();
         self.island_manager.sort_manifolds(
-            &self.collision_world.collision_objs,
+            &mut self.collision_world.collision_objs,
             &self.dynamic_body_idcs,
             dynamic_pairs,
             &self.collision_world.dispatcher1.persistent_manifolds,

@@ -1,3 +1,5 @@
+use glam::Affine3A;
+
 use super::{
     collision_obj_wrapper::RigidBodyWrapper, compound_collision_alg, convex_concave_collision_alg,
     convex_plane_collision_alg, obb_obb_collision_alg, sphere_concave_collision_alg,
@@ -32,8 +34,49 @@ pub struct CollisionDispatcher {
     /// Zero means that the pair has no retained manifold.
     manifold_table: Vec<u32>,
     manifold_stride: usize,
-    raw_body_aabbs: Vec<Option<Aabb>>,
-    compound_child_aabbs: Vec<Option<Aabb>>,
+    raw_body_aabbs: Vec<Cached<Aabb>>,
+    /// Compound child AABB and world transform for the current dispatch.
+    /// One slot holds both, so a cached pair cannot split.
+    compound_child_bounds: Vec<Cached<CompoundChildBounds>>,
+    bounds_generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CompoundChildBounds {
+    aabb: Aabb,
+    world_trans: Affine3A,
+}
+
+impl Default for CompoundChildBounds {
+    fn default() -> Self {
+        Self {
+            aabb: Aabb::ZERO,
+            world_trans: Affine3A::IDENTITY,
+        }
+    }
+}
+
+/// Generation-stamped cache entry for the current dispatch.
+///
+/// Entries stay in the vector between dispatches. A lookup compares the stamp
+/// with `CollisionDispatcher::bounds_generation`, so no per-tick clear or
+/// rewrite is needed. `INVALID_GENERATION` marks a slot that was never filled;
+/// the generation counter skips that value.
+#[derive(Clone, Copy)]
+struct Cached<T> {
+    generation: u64,
+    value: T,
+}
+
+const INVALID_GENERATION: u64 = u64::MAX;
+
+impl<T: Copy> Cached<T> {
+    const fn invalid(value: T) -> Self {
+        Self {
+            generation: INVALID_GENERATION,
+            value,
+        }
+    }
 }
 
 enum MeshCollision<'a> {
@@ -75,12 +118,58 @@ impl Default for CollisionDispatcher {
             manifold_table: Vec::new(),
             manifold_stride: 0,
             raw_body_aabbs: Vec::new(),
-            compound_child_aabbs: Vec::new(),
+            compound_child_bounds: Vec::new(),
+            bounds_generation: 0,
         }
     }
 }
 
 impl CollisionDispatcher {
+    pub(crate) fn remove_body(&mut self, body_idx: usize) {
+        self.persistent_manifolds.retain_mut(|manifold| {
+            if manifold.body0_idx == body_idx || manifold.body1_idx == body_idx {
+                return false;
+            }
+
+            if manifold.body0_idx > body_idx {
+                manifold.body0_idx -= 1;
+            }
+
+            if manifold.body1_idx > body_idx {
+                manifold.body1_idx -= 1;
+            }
+
+            manifold.pair_key = pair_key(manifold.body0_idx, manifold.body1_idx);
+            true
+        });
+
+        self.rebuild_body_caches();
+    }
+
+    pub(crate) fn truncate_bodies(&mut self, len: usize) {
+        self.persistent_manifolds
+            .retain(|manifold| manifold.body0_idx < len && manifold.body1_idx < len);
+        self.rebuild_body_caches();
+    }
+
+    fn rebuild_body_caches(&mut self) {
+        self.active_manifolds.clear();
+        self.raw_body_aabbs.clear();
+        self.compound_child_bounds.clear();
+        self.manifold_table.clear();
+        self.manifold_stride = 0;
+
+        let needed = self
+            .persistent_manifolds
+            .iter()
+            .map(|m| m.body0_idx.max(m.body1_idx) + 1)
+            .max()
+            .unwrap_or(0);
+        if needed > 0 {
+            self.grow_manifold_table(needed);
+        }
+    }
+
     /// Clear cached contacts after a teleport.
     ///
     /// Reused prediction arenas teleport to varied poses. Drop stale
@@ -205,19 +294,34 @@ impl CollisionDispatcher {
     }
 
     pub(crate) fn prepare_dispatch_bounds(&mut self, body_count: usize) {
-        self.raw_body_aabbs.clear();
-        self.raw_body_aabbs.resize(body_count, None);
-        self.compound_child_aabbs.clear();
-        self.compound_child_aabbs.resize(body_count, None);
+        self.bounds_generation = self.bounds_generation.wrapping_add(1);
+        if self.bounds_generation == INVALID_GENERATION {
+            // Reserved stamp wrapped. Drop every slot so no old entry can
+            // match generation 0.
+            self.raw_body_aabbs.clear();
+            self.compound_child_bounds.clear();
+            self.bounds_generation = 0;
+        }
+
+        // Keep existing entries and invalidate them lazily with the new
+        // generation. Only a changed body count touches the vectors.
+        self.raw_body_aabbs
+            .resize(body_count, Cached::invalid(Aabb::ZERO));
+        self.compound_child_bounds
+            .resize(body_count, Cached::invalid(CompoundChildBounds::default()));
     }
 
     fn cached_raw_body_aabb(&mut self, body_idx: usize, body: &RigidBody) -> Aabb {
-        if let Some(aabb) = self.raw_body_aabbs[body_idx] {
-            return aabb;
+        let cached = self.raw_body_aabbs[body_idx];
+        if cached.generation == self.bounds_generation {
+            return cached.value;
         }
 
         let aabb = body.get_collision_shape().get_aabb(body.get_world_trans());
-        self.raw_body_aabbs[body_idx] = Some(aabb);
+        self.raw_body_aabbs[body_idx] = Cached {
+            generation: self.bounds_generation,
+            value: aabb,
+        };
         aabb
     }
 
@@ -227,18 +331,36 @@ impl CollisionDispatcher {
         compound_obj: &RigidBody,
         compound_shape: &CompoundShape,
         other_idx: usize,
+        other_proxy: &BroadphaseProxy,
         other_obj: &RigidBody,
     ) -> bool {
-        let child_aabb = match self.compound_child_aabbs[compound_idx] {
-            Some(aabb) => aabb,
-            None => {
-                let aabb = compound_collision_alg::child_world_aabb(compound_obj, compound_shape);
-                self.compound_child_aabbs[compound_idx] = Some(aabb);
-                aabb
-            }
+        let cached = self.compound_child_bounds[compound_idx];
+        let child_bounds = if cached.generation == self.bounds_generation {
+            cached.value
+        } else {
+            // The gate needs the child AABB, and the contact pass needs the
+            // child transform. Compute both here so the transform is
+            // composed once per compound per dispatch.
+            let world_trans =
+                compound_collision_alg::child_world_trans(compound_obj, compound_shape);
+            let aabb =
+                compound_collision_alg::child_world_aabb_from_trans(compound_shape, &world_trans);
+            let value = CompoundChildBounds { aabb, world_trans };
+            self.compound_child_bounds[compound_idx] = Cached {
+                generation: self.bounds_generation,
+                value,
+            };
+            value
         };
-        let other_aabb = self.cached_raw_body_aabb(other_idx, other_obj);
-        child_aabb.intersects(&other_aabb)
+
+        // A static proxy keeps the raw shape AABB from insertion
+        let other_aabb = if other_obj.is_static_obj() {
+            other_proxy.aabb
+        } else {
+            self.cached_raw_body_aabb(other_idx, other_obj)
+        };
+
+        child_bounds.aabb.intersects(&other_aabb)
     }
 
     fn empty_manifold_bodies<'a>(
@@ -252,7 +374,7 @@ impl CollisionDispatcher {
             col_obj_b.get_collision_shape(),
         ) {
             (Shape::StaticPlane(_), _) => (col_obj_b, col_obj_a),
-            (Shape::Sphere(_), Shape::Compound(_)) => (col_obj_a, col_obj_b),
+            (Shape::Sphere(_), Shape::Compound(_)) => (col_obj_b, col_obj_a),
             (Shape::Sphere(_), Shape::TriangleMesh(_)) => (col_obj_a, col_obj_b),
             (Shape::TriangleMesh(_), Shape::Sphere(_) | Shape::ConvexHull(_)) => {
                 (col_obj_b, col_obj_a)
@@ -260,7 +382,7 @@ impl CollisionDispatcher {
             (Shape::TriangleMesh(_), Shape::Compound(_)) => (col_obj_b, col_obj_a),
             (Shape::ConvexHull(_), Shape::Compound(_)) => (col_obj_b, col_obj_a),
             (Shape::ConvexHull(_), _) => (col_obj_a, col_obj_b),
-            (Shape::Compound(_), Shape::Sphere(_)) => (col_obj_b, col_obj_a),
+            (Shape::Compound(_), Shape::Sphere(_)) => (col_obj_a, col_obj_b),
             _ => (col_obj_a, col_obj_b),
         }
     }
@@ -562,24 +684,34 @@ impl CollisionDispatcher {
         }
 
         let compound_pair = Self::compound_child_pair(rb0, rb1);
+        let compound_idx = compound_pair.map(|(compound_obj, _, _)| {
+            if std::ptr::eq(compound_obj, rb0) {
+                rb0_idx
+            } else {
+                rb1_idx
+            }
+        });
+
         let compound_gate = compound_pair.map(|(compound_obj, compound, other_obj)| {
             if USE_CACHED_BOUNDS {
-                let (compound_idx, other_idx) = if std::ptr::eq(compound_obj, rb0) {
-                    (rb0_idx, rb1_idx)
+                let (other_idx, other_proxy) = if std::ptr::eq(compound_obj, rb0) {
+                    (rb1_idx, proxy1)
                 } else {
-                    (rb1_idx, rb0_idx)
+                    (rb0_idx, proxy0)
                 };
                 self.cached_compound_child_overlaps_other(
-                    compound_idx,
+                    compound_idx.expect("compound pair has a body index"),
                     compound_obj,
                     compound,
                     other_idx,
+                    other_proxy,
                     other_obj,
                 )
             } else {
                 compound_collision_alg::child_overlaps_other(compound_obj, compound, other_obj)
             }
         });
+
         if compound_gate == Some(false) {
             self.release_manifold(rb0_idx, rb1_idx);
             return;
@@ -602,6 +734,12 @@ impl CollisionDispatcher {
                 contact_added_callback,
             );
 
+            contact_added_callback.manifold_processed(
+                &self.persistent_manifolds[persistent_idx],
+                &collision_objs[self.persistent_manifolds[persistent_idx].body0_idx],
+                &collision_objs[self.persistent_manifolds[persistent_idx].body1_idx],
+            );
+
             self.active_manifolds.push(persistent_idx);
             return;
         }
@@ -616,9 +754,19 @@ impl CollisionDispatcher {
                         | CollisionShapes::ConvexHull(_)
                 ) =>
             {
+                let new_child_world_trans = if USE_CACHED_BOUNDS {
+                    let idx = compound_idx.expect("compound pair has a body index");
+                    let cached = self.compound_child_bounds[idx];
+                    debug_assert_eq!(cached.generation, self.bounds_generation);
+                    cached.value.world_trans
+                } else {
+                    compound_collision_alg::child_world_trans(compound_obj, compound_shape)
+                };
+
                 compound_collision_alg::process_collision_after_child_gate(
                     compound_obj,
                     compound_shape,
+                    new_child_world_trans,
                     other_obj,
                     contact_added_callback,
                     &mut fresh,
@@ -688,6 +836,15 @@ impl CollisionDispatcher {
                 )
             }
         };
+
+        {
+            let manifold = &self.persistent_manifolds[active_idx];
+            contact_added_callback.manifold_processed(
+                manifold,
+                &collision_objs[manifold.body0_idx],
+                &collision_objs[manifold.body1_idx],
+            );
+        }
 
         self.active_manifolds.push(active_idx);
     }
