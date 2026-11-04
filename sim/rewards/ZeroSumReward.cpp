@@ -1,7 +1,14 @@
 #include "ZeroSumReward.h"
 
 std::vector<float> RLGC::ZeroSumReward::GetAllRewards(const GameState& state, bool final) {
-	std::vector<float> rewards = child->GetAllRewards(state, final);
+	std::vector<float> out;
+	GetAllRewardsInto(state, final, out);
+	return out;
+}
+
+void RLGC::ZeroSumReward::GetAllRewardsInto(const GameState& state, bool final, std::vector<float>& out) {
+	auto& rewards = _childRewardsScratch;
+	child->GetAllRewardsInto(state, final, rewards);
 	_lastRewards = rewards;
 
 	int teamCounts[2] = {};
@@ -16,16 +23,16 @@ std::vector<float> RLGC::ZeroSumReward::GetAllRewards(const GameState& state, bo
 	for (int i = 0; i < 2; i++)
 		avgTeamRewards[i] /= RS_MAX(teamCounts[i], 1);
 
+	out = rewards;
+
 	for (int i = 0; i < state.players.size(); i++) {
 		auto& player = state.players[i];
 		int teamIdx = (int)player.team;
 		int teamCount = teamCounts[teamIdx];
 
-		rewards[i] =
+		out[i] =
 			rewards[i] * (1 - teamSpirit)
 			+ (avgTeamRewards[teamIdx] * teamSpirit)
 			- (avgTeamRewards[1 - teamIdx] * opponentScale);
 	}
-	
-	return rewards;
 }

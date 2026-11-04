@@ -21,8 +21,8 @@ def makeEnv(idx):
         #(sim.VelocityPlayerToBallReward(), 0.25),
         (sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         (sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 40),
-        (sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 200),
-        (sim.ZeroSumReward(sim.PossessionReward(), 1, 1), 2),
+        (sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 170),
+        (sim.ZeroSumReward(sim.PossessionReward(), 1, 1), 1.75),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),

@@ -16,5 +16,11 @@ namespace RLGC {
 		virtual std::vector<uint8_t> GetActionMask(const Player& player, const GameState& state) {
 			return std::vector<uint8_t>(GetActionAmount(), true);
 		}
+
+		// Same mask written into a reused buffer, so hot paths don't allocate every call
+		// NOTE: Classes that override GetActionMask() must override this too
+		virtual void GetActionMaskInto(const Player& player, const GameState& state, std::vector<uint8_t>& out) {
+			out = GetActionMask(player, state);
+		}
 	};
 }

@@ -3,6 +3,7 @@
 #include "state/Action.h"
 #include "terminals/TerminalCondition.h"
 #include "rewards/Reward.h"
+#include "rewards/ZeroSumReward.h"
 #include "obs/ObsBuilder.h"
 #include "actions/ActionParser.h"
 #include "mutators/StateMutator.h"
@@ -87,6 +88,9 @@ struct EnvSetConfig {
 		int numActions;
 
 		std::vector<std::vector<WeightedReward>> rewards;
+		// Parallel to rewards: the reward as a ZeroSumReward*, or NULL. Cast once at
+		// construction instead of dynamic_cast-ing every reward every step
+		std::vector<std::vector<ZeroSumReward*>> zeroSumRewards;
 		std::vector<std::vector<TerminalCondition*>> terminalConditions;
 		std::vector<ObsBuilder*> obsBuilders;
 		std::vector<ActionParser*> actionParsers;

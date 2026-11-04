@@ -84,6 +84,13 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 			userInfos.push_back(createResult.userInfo);
 
 			rewards.push_back(createResult.rewards);
+			{
+				// Precompute the zero-sum casts used for reward logging every step
+				auto& zeroSums = zeroSumRewards.emplace_back();
+				zeroSums.reserve(createResult.rewards.size());
+				for (auto& weighted : createResult.rewards)
+					zeroSums.push_back(dynamic_cast<ZeroSumReward*>(weighted.reward));
+			}
 			terminalConditions.push_back(createResult.terminalConditions);
 			obsBuilders.push_back(createResult.obsBuilder);
 			actionParsers.push_back(createResult.actionParser);
@@ -135,7 +142,21 @@ void RLGC::EnvSet::StepFirstHalf(bool async) {
 
 		{
 			// Set previous gamestates
-			state.prevGameStates[arenaIdx] = gs;
+			// Swap instead of copying: prev gets the full pre-reset state either way,
+			// and gs's stale contents are fully overwritten by ResetBeforeStep() and
+			// UpdateFromArena() below. The fields UpdateFromArena doesn't touch are
+			// restored by hand so gs keeps its running values, exactly like the copy did.
+			GameState& prev = state.prevGameStates[arenaIdx];
+			std::swap(prev, gs);
+			gs.lastTouchCarID = prev.lastTouchCarID;
+			gs.userInfo = prev.userInfo;
+			gs.ballPred = prev.ballPred;
+			if (gs.players.size() < arena->_cars.size()) {
+				// Only on the first step after a reset (prev was emptied then): the
+				// placeholder rows are fully overwritten by UpdateFromArena() below,
+				// they only exist so action parsing has one row per car
+				gs.players.resize(arena->_cars.size());
+			}
 		}
 
 		gs.ResetBeforeStep();
@@ -212,10 +233,16 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 
 			// Update rewards
 			{
-				FList allRewards = FList(gs.players.size(), 0);
+				// Reused buffers, so the per-step reward evaluation doesn't allocate
+				thread_local FList allRewardsScratch;
+				thread_local FList outputScratch;
+				auto& allRewards = allRewardsScratch;
+				allRewards.assign(gs.players.size(), 0);
+
 				for (int rewardIdx = 0; rewardIdx < rewards[arenaIdx].size(); rewardIdx++) {
 					auto& weightedReward = rewards[arenaIdx][rewardIdx];
-					FList output = weightedReward.reward->GetAllRewards(gs, terminalType);
+					auto& output = outputScratch;
+					weightedReward.reward->GetAllRewardsInto(gs, terminalType, output);
 
 					// Capture the values we just computed for the reward visualizer
 					if (config.vizRewards) {
@@ -225,7 +252,8 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 
 						// Also capture the reward's own output before zero-sum mixing,
 						// from the wrapper's logging buffer (no extra evaluation)
-						if (ZeroSumReward* zeroSum = dynamic_cast<ZeroSumReward*>(weightedReward.reward))
+						ZeroSumReward* zeroSum = zeroSumRewards[arenaIdx][rewardIdx];
+						if (zeroSum)
 							std::copy(zeroSum->_lastRewards.begin(), zeroSum->_lastRewards.end(), rawDst);
 						else
 							std::copy(output.begin(), output.end(), rawDst);
@@ -253,9 +281,10 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 					}
 					// We will only take the reward from a random player
 					float rewardToSave = output[playerSampleIndex];
-						
+
 					// If zero-sum, use the inner reward
-					if (ZeroSumReward* zeroSum = dynamic_cast<ZeroSumReward*>(weightedReward.reward))
+					ZeroSumReward* zeroSum = zeroSumRewards[arenaIdx][rewardIdx];
+					if (zeroSum)
 						rewardToSave = zeroSum->_lastRewards[playerSampleIndex];
 
 					// If needed, initialize last rewards
@@ -266,22 +295,28 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 				}
 			}
 
-			for (int i = 0; i < gs.players.size(); i++)
-				state.rewards[playerStartIdx + i] = allRewards[i];
-		}
+				for (int i = 0; i < gs.players.size(); i++)
+					state.rewards[playerStartIdx + i] = allRewards[i];
+			}
 
-		// Update observations
-		{
-			for (int i = 0; i < gs.players.size(); i++)
-				state.obs.Set(playerStartIdx + i, obsBuilders[arenaIdx]->BuildObs(gs.players[i], gs));
-		}
+			// Update observations
+			{
+				thread_local FList obsScratch;
+				for (int i = 0; i < gs.players.size(); i++) {
+					obsBuilders[arenaIdx]->BuildObsInto(gs.players[i], gs, obsScratch);
+					state.obs.Set(playerStartIdx + i, obsScratch);
+				}
+			}
 
-		// Update action masks
-		{
-			for (int i = 0; i < gs.players.size(); i++)
-				state.actionMasks.Set(playerStartIdx + i, actionParsers[arenaIdx]->GetActionMask(gs.players[i], gs));
-		}
-	};
+			// Update action masks
+			{
+				thread_local std::vector<uint8_t> maskScratch;
+				for (int i = 0; i < gs.players.size(); i++) {
+					actionParsers[arenaIdx]->GetActionMaskInto(gs.players[i], gs, maskScratch);
+					state.actionMasks.Set(playerStartIdx + i, maskScratch);
+				}
+			}
+		};
 
 	g_ThreadPool.StartBatchedJobs(fnStepArenas, arenas.size(), async);
 }
@@ -316,15 +351,17 @@ void RLGC::EnvSet::ResetArena(int index) {
 	}
 
 	int playerStartIdx = state.arenaPlayerStartIdx[index];
+	thread_local FList obsScratch;
+	thread_local std::vector<uint8_t> maskScratch;
 	for (int i = 0; i < newState.players.size(); i++) {
 
 		// Update obs
-		auto obs = obsBuilders[index]->BuildObs(newState.players[i], newState);
-		state.obs.Set(playerStartIdx + i, obs);
+		obsBuilders[index]->BuildObsInto(newState.players[i], newState, obsScratch);
+		state.obs.Set(playerStartIdx + i, obsScratch);
 
 		// Update action mask
-		auto actionMask = actionParsers[index]->GetActionMask(newState.players[i], newState);
-		state.actionMasks.Set(playerStartIdx + i, actionMask);
+		actionParsers[index]->GetActionMaskInto(newState.players[i], newState, maskScratch);
+		state.actionMasks.Set(playerStartIdx + i, maskScratch);
 	}
 
 	// Remove previous state
@@ -334,7 +371,7 @@ void RLGC::EnvSet::ResetArena(int index) {
 void RLGC::EnvSet::Reset() {
 	for (int i = 0; i < arenas.size(); i++)
 		if (state.terminals[i])
-			g_ThreadPool.StartJobAsync(std::bind(&EnvSet::ResetArena, this, std::placeholders::_1), i);
+			g_ThreadPool.StartJobAsync([this, i] { ResetArena(i); });
 	std::fill(state.terminals.begin(), state.terminals.end(), 0);
 	g_ThreadPool.WaitUntilDone();
 }

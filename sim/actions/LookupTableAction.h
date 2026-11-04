@@ -10,6 +10,10 @@ namespace RLGC {
 		std::vector<Action> actions;
 		std::vector<uint8_t> groundMask, airMask, jumpMask, boostMask;
 
+		// Precomputed mask for every (onGround, canJump, noBoost) combination,
+		// index (onGround ? 0 : 1) * 4 + canJump * 2 + noBoost
+		std::vector<std::vector<uint8_t>> maskCombos;
+
 		LookupTableAction();
 
 		virtual Action ParseAction(int index, const Player& player, const GameState& state) override {
@@ -21,5 +25,6 @@ namespace RLGC {
 		}
 
 		virtual std::vector<uint8_t> GetActionMask(const Player& player, const GameState& state) override;
+		virtual void GetActionMaskInto(const Player& player, const GameState& state, std::vector<uint8_t>& out) override;
 	};
 }

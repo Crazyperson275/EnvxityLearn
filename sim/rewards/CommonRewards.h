@@ -256,23 +256,16 @@ namespace RLGC {
 	public:
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
 			if (state.ball.vel.IsZero()) {
-				std::vector<float> allyDistances;
+				// Min distances in one pass, same values the per-team distance lists produced
+				float allyDist = FLT_MAX;
+				float opponentDist = FLT_MAX;
 				for (auto& _player : state.players) {
-					if (_player.team == player.team) {
-						float allyDistance = _player.pos.Dist(state.ball.pos);
-						allyDistances.push_back(allyDistance);
-					};
-				};
-				std::vector<float> opponentDistances;
-				for (auto& _player : state.players) {
-					if (_player.team != player.team) {
-						float opponentDistance = _player.pos.Dist(state.ball.pos);
-						opponentDistances.push_back(opponentDistance);
-					};
-				};
-
-				float allyDist = *std::min_element(allyDistances.begin(), allyDistances.end());
-				float opponentDist = *std::min_element(opponentDistances.begin(), opponentDistances.end());
+					float dist = _player.pos.Dist(state.ball.pos);
+					if (_player.team == player.team)
+						allyDist = RS_MIN(allyDist, dist);
+					else
+						opponentDist = RS_MIN(opponentDist, dist);
+				}
 
 				if (allyDist < opponentDist && allyDist > 1450) {
 					return 1;
@@ -305,6 +298,21 @@ namespace RLGC {
 		static constexpr int SAMPLE_TICKS[] = { 0, 30, 60, 90, 120, 180, 240, 330, 420, 510, 600 };
 		static constexpr int NUM_SAMPLES = sizeof(SAMPLE_TICKS) / sizeof(SAMPLE_TICKS[0]);
 
+		// Ball predictions cached for the current step: every player asks for the same
+		// sample times, so the tracker is only read once per sample. Cleared in PreStep,
+		// keeping the same lazy demand pattern (samples nobody asks for are never read)
+		BallState predSamples[NUM_SAMPLES] = {};
+		bool predSampled[NUM_SAMPLES] = {};
+
+		const BallState& GetPredSample(int i) {
+			if (!predSampled[i]) {
+				constexpr float secondsPerTick = 1.0f / 120.0f; // same expression TimeToBall uses
+				predSamples[i] = bpt->GetBallStateForTime(SAMPLE_TICKS[i] * secondsPerTick);
+				predSampled[i] = true;
+			}
+			return predSamples[i];
+		}
+
 		// Earliest time (seconds) the player can possess the ball along its predicted path
 		float TimeToBall(const Player& player) {
 			const float secondsPerTick = 1.0f / 120.0f;
@@ -327,7 +335,7 @@ namespace RLGC {
 				if (i > 0 && best <= sampleTime)
 					break;
 
-				BallState ballPredState = bpt->GetBallStateForTime(sampleTime);
+				const BallState& ballPredState = GetPredSample(i);
 
 				if (i > 0) {
 					// Lower bound on this sample's estimate, so the expensive timeToPos3D
@@ -399,10 +407,12 @@ namespace RLGC {
 				out.push_back({ "MinTimeToBall Orange", minOrange });
 			}
 
-		virtual void PreStep(const GameState& state) override {
-			bpt->UpdatePredFromArena(state.lastArena);
+	virtual void PreStep(const GameState& state) override {
+		bpt->UpdatePredFromArena(state.lastArena);
 
-			orangeTimes.clear();
+		memset(predSampled, 0, sizeof(predSampled));
+
+		orangeTimes.clear();
 			blueTimes.clear();
 			for (const Player& player : state.players) {
 				float time = TimeToBall(player);

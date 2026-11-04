@@ -31,7 +31,13 @@ void RLGC::AttentionObs::AddTokenToObs(FList& obs, TokenType type, const PhysSta
 }
 
 RLGC::FList RLGC::AttentionObs::BuildObs(const Player& player, const GameState& state) {
-	FList obs = {};
+	FList obs;
+	BuildObsInto(player, state, obs);
+	return obs;
+}
+
+void RLGC::AttentionObs::BuildObsInto(const Player& player, const GameState& state, FList& obs) {
+	obs.clear();
 
 	bool inv = player.team == Team::ORANGE;
 
@@ -72,5 +78,4 @@ RLGC::FList RLGC::AttentionObs::BuildObs(const Player& player, const GameState& 
 	obs += FList((maxPlayers - 1 - numTeammates) * GetTokenSize());
 	obs += opponents;
 	obs += FList((maxPlayers - numOpponents) * GetTokenSize());
-	return obs;
 }

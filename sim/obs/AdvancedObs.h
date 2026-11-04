@@ -15,5 +15,6 @@ namespace RLGC {
 		virtual void AddPlayerToObs(FList& obs, const Player& player, bool inv, const PhysState& ball);
 
 		virtual FList BuildObs(const Player& player, const GameState& state) override;
+		virtual void BuildObsInto(const Player& player, const GameState& state, FList& out) override;
 	};
 }

@@ -17,9 +17,10 @@ namespace RLGC {
 
 		AttentionObs(int maxPlayers = 3) : maxPlayers(maxPlayers) {}
 
-		void AddTokenToObs(FList& obs, TokenType type, const PhysState& phys, const PhysState& self, const PhysState& ball, const Player* player);
+	void AddTokenToObs(FList& obs, TokenType type, const PhysState& phys, const PhysState& self, const PhysState& ball, const Player* player);
 
-		virtual FList BuildObs(const Player& player, const GameState& state) override;
+	virtual FList BuildObs(const Player& player, const GameState& state) override;
+	virtual void BuildObsInto(const Player& player, const GameState& state, FList& out) override;
 
 		// AddPlayerToObs() adds 29
 		virtual int GetQuerySize() override { return Action::ELEM_AMOUNT + CommonValues::BOOST_LOCATIONS_AMOUNT + 29; }

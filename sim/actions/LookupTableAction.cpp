@@ -86,33 +86,41 @@ RLGC::LookupTableAction::LookupTableAction() {
 			}
 		}
 	}
+
+	// Precompute the mask for every player state combination, applying the same
+	// masks in the same order the per-call version used (base, then boost
+	// removal, then jump re-add)
+	maskCombos.resize(8);
+	for (int combo = 0; combo < 8; combo++) {
+		bool onGround = (combo / 4) == 0;
+		bool canJump = (combo / 2) % 2;
+		bool noBoost = combo % 2;
+
+		auto& result = maskCombos[combo];
+		result.assign(actions.size(), false);
+		auto& base = onGround ? groundMask : airMask;
+		for (int i = 0; i < actions.size(); i++)
+			result[i] |= base[i];
+
+		if (noBoost)
+			for (int i = 0; i < actions.size(); i++)
+				result[i] &= ~boostMask[i];
+
+		if (canJump)
+			for (int i = 0; i < actions.size(); i++)
+				result[i] |= jumpMask[i];
+	}
+}
+
+void RLGC::LookupTableAction::GetActionMaskInto(const Player& player, const GameState& state, std::vector<uint8_t>& out) {
+	bool isTurtled = player.worldContact.hasContact && player.worldContact.contactNormal.z > 0.9f;
+	bool canJump = player.HasFlipOrJump() || isTurtled;
+	int combo = (player.isOnGround ? 0 : 4) | (canJump ? 2 : 0) | (player.boost == 0 ? 1 : 0);
+	out = maskCombos[combo];
 }
 
 std::vector<uint8_t> RLGC::LookupTableAction::GetActionMask(const Player& player, const GameState& state) {
-	auto result = std::vector<uint8_t>(actions.size(), false);
-
-	auto fnApplyMask = [&](const std::vector<uint8_t>& mask, bool add) {
-		if (add) {
-			for (int i = 0; i < actions.size(); i++)
-				result[i] |= mask[i];
-		} else {
-			for (int i = 0; i < actions.size(); i++)
-				result[i] &= ~mask[i];
-		}
-	};
-
-	if (player.isOnGround) {
-		fnApplyMask(groundMask, true);
-	} else {
-		fnApplyMask(airMask, true);
-	}
-
-	if (player.boost == 0)
-		fnApplyMask(boostMask, false);
-
-	bool isTurtled = player.worldContact.hasContact && player.worldContact.contactNormal.z > 0.9f;
-	if (player.HasFlipOrJump() || isTurtled)
-		fnApplyMask(jumpMask, true);
-
+	std::vector<uint8_t> result;
+	GetActionMaskInto(player, state, result);
 	return result;
 }

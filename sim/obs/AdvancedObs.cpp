@@ -23,7 +23,13 @@ void RLGC::AdvancedObs::AddPlayerToObs(FList& obs, const Player& player, bool in
 }
 
 RLGC::FList RLGC::AdvancedObs::BuildObs(const Player& player, const GameState& state) {
-	FList obs = {};
+	FList obs;
+	BuildObsInto(player, state, obs);
+	return obs;
+}
+
+void RLGC::AdvancedObs::BuildObsInto(const Player& player, const GameState& state, FList& obs) {
+	obs.clear();
 
 	bool inv = player.team == Team::ORANGE;
 
@@ -62,5 +68,4 @@ RLGC::FList RLGC::AdvancedObs::BuildObs(const Player& player, const GameState& s
 
 	obs += teammates;
 	obs += opponents;
-	return obs;
 }

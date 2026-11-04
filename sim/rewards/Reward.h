@@ -30,6 +30,15 @@ namespace RLGC {
 			return rewards;
 		}
 
+		// Same rewards written into a reused buffer, so hot paths don't allocate every call
+		// NOTE: Classes that override GetAllRewards() must override this too
+		virtual void GetAllRewardsInto(const GameState& state, bool isFinal, std::vector<float>& out) {
+			out.resize(state.players.size());
+			for (int i = 0; i < state.players.size(); i++) {
+				out[i] = GetReward(state.players[i], state, isFinal);
+			}
+		}
+
 		virtual std::string GetName() {
 
 			if (!_cachedName.empty())
