@@ -229,7 +229,9 @@ class PPO:
     def values(self, obs):
         return self.models["critic"](self.head(obs)).flatten()
 
-    @torch.no_grad()
+    # inference_mode: same math as no_grad, slightly less overhead. The outputs are
+    # only ever read as numpy (GAE + reports), never recorded by autograd
+    @torch.inference_mode()
     def valuesBatched(self, obs):
         if len(obs) == 0:
             return torch.zeros(0, device=self.device)

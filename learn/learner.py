@@ -193,6 +193,9 @@ class Learner:
         self.renderSave = None
         self.actor = self.ppo.makeActor(numPlayers, self.envSet.obsSize, self.envSet.numActions)
 
+        # Uploads for learn() run here while the value pass computes on the main stream
+        self.copyStream = torch.cuda.Stream() if self.device.type == "cuda" else None
+
     def collect(self, report):
         cfg, envSet, steps = self.cfg, self.envSet, self.steps
         inferTime = envTime = 0
@@ -303,9 +306,33 @@ class Learner:
         consumeStart = time.perf_counter()
         dev = self.device
         tObs = torch.from_numpy(exp["obs"]).to(dev)
-        values = self.ppo.valuesBatched(tObs).cpu().numpy()
+        valuesGPU = self.ppo.valuesBatched(tObs)  # Queued on the main stream, runs while we upload below
+
+        # Upload the learn inputs that don't depend on the values (GAE's advantages do)
+        # on a side stream, so the copies overlap the value pass instead of running after it
+        copyStream = self.copyStream
+        if copyStream is not None:
+            with torch.cuda.stream(copyStream):
+                tMasks = torch.from_numpy(exp["masks"]).to(dev).bool()
+                tActions = torch.from_numpy(exp["actions"]).to(dev).long()
+                tLogProbs = torch.from_numpy(exp["logProbs"]).to(dev)
+                tTruncObs = torch.from_numpy(exp["truncNextObs"]).to(dev)
+
+            # Everything below (truncated value pass, learn) runs on the main stream,
+            # so order it after the uploads and mark the tensors for the allocator
+            mainStream = torch.cuda.current_stream()
+            mainStream.wait_stream(copyStream)
+            for tensor in (tMasks, tActions, tLogProbs, tTruncObs):
+                tensor.record_stream(mainStream)
+        else:
+            tMasks = torch.from_numpy(exp["masks"]).to(dev).bool()
+            tActions = torch.from_numpy(exp["actions"]).to(dev).long()
+            tLogProbs = torch.from_numpy(exp["logProbs"]).to(dev)
+            tTruncObs = torch.from_numpy(exp["truncNextObs"]).to(dev)
+
+        values = valuesGPU.cpu().numpy()  # Waits for the value pass
         truncValues = np.zeros_like(values)
-        truncValues[exp["truncRows"]] = self.ppo.valuesBatched(torch.from_numpy(exp["truncNextObs"]).to(dev)).cpu().numpy()
+        truncValues[exp["truncRows"]] = self.ppo.valuesBatched(tTruncObs).cpu().numpy()
 
         t = time.perf_counter()
         returnStd = self.returnStat.std() if self.returnStat else 1
@@ -330,9 +357,9 @@ class Learner:
         t = time.perf_counter()
         self.ppo.learn({
             "obs": tObs,
-            "masks": torch.from_numpy(exp["masks"]).to(dev).bool(),
-            "actions": torch.from_numpy(exp["actions"]).to(dev).long(),
-            "logProbs": torch.from_numpy(exp["logProbs"]).to(dev),
+            "masks": tMasks,
+            "actions": tActions,
+            "logProbs": tLogProbs,
             "advantages": torch.from_numpy(advantages).to(dev),
             "targetValues": torch.from_numpy(targetValues).to(dev),
         }, report)
