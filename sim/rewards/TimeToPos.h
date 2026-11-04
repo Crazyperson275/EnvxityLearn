@@ -86,7 +86,8 @@ namespace RLGC {
 	//   vel     = current speed toward it (uu/s, negative = moving away)
 	//   rotTime = seconds until the car faces it (boost/flip wait for it, throttle doesn't)
 	//   boost   = current boost amount (0-100)
-	inline float timeToPos(float dist, float vel, float rotTime, int boost) {
+	// Stops early (returning a time >= maxTime) when it can't arrive before maxTime
+	inline float timeToPos(float dist, float vel, float rotTime, int boost, float maxTime = FLT_MAX) {
 		using namespace DriveEstimator;
 
 		if (dist <= 0)
@@ -103,7 +104,7 @@ namespace RLGC {
 		bool flipPlanned = false;
 
 		// Can't stall (throttle accel > 0 at v = 0), bound just guards pathological inputs
-		for (int tick = 0; tick < 60 * 120; tick++) {
+		for (int tick = 0; tick < 60 * 120 && t < maxTime; tick++) {
 			if (curVel >= MAX_SPEED)
 				return t + remaining / curVel; // supersonic: exact constant-speed tail
 
@@ -205,7 +206,8 @@ namespace RLGC {
 	// ground route (driving to its floor projection) and an aerial route (drive, jump,
 	// pitch up, boost along the line to it). Positions within `reachRadius` count as
 	// reached (use ~150 for ball touches: ball radius + car nose).
-	inline float timeToPos3D(const EstimateCar& car, RocketSim::Vec target, float reachRadius) {
+	// Stops early (returning a time >= maxTime) when it can't arrive before maxTime
+	inline float timeToPos3D(const EstimateCar& car, RocketSim::Vec target, float reachRadius, float maxTime = FLT_MAX) {
 		using namespace DriveEstimator;
 		using RocketSim::Vec;
 
@@ -238,7 +240,7 @@ namespace RLGC {
 					rotTime = 1.5f; // pointing straight up/down: assume a slow turnaround
 				}
 			}
-			groundT = timeToPos(groundDist, vel, rotTime, (int)car.boost);
+			groundT = timeToPos(groundDist, vel, rotTime, (int)car.boost, maxTime);
 		}
 
 		// Ground route wins whenever the target is touchable without leaving the ground:
@@ -305,7 +307,7 @@ namespace RLGC {
 		float dirX = xy / l3dir, dirZ = z / l3dir;
 		float elevToTarget = std::atan2(dirZ, dirX);
 		float cutoffSpeed = std::sqrt(2.f * GRAVITY * l3dir);
-		for (int tick = 0; tick < 720 && t < AERIAL_MAX_TIME; tick++) {
+		for (int tick = 0; tick < 720 && t < AERIAL_MAX_TIME && t < maxTime; tick++) {
 			if (prevL3 < minL3) { minL3 = prevL3; tAtMin = t; }
 			if (prevL3 <= reachRadius)
 				return t;

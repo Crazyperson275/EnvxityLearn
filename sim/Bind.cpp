@@ -264,6 +264,8 @@ nb::dict GetBallPred(PyEnvSet& e, int gameIdx) {
 
 	// Prediction is lazy, refresh from the live ball now (reuse path makes this cheap if fresh)
 	tracker->UpdatePredFromArena(e.arenas[gameIdx]);
+	// The horizon rolls on demand, extend it to the full length for the returned arrays
+	tracker->GetBallStateForTime((tracker->numPredTicks - 1) * tracker->ballPredArena->tickTime);
 
 	size_t numTicks = tracker->predData.size();
 	std::vector<float> pos(numTicks * 3), vel(numTicks * 3);

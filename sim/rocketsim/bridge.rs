@@ -385,6 +385,17 @@ pub unsafe extern "C" fn rs_arena_step(
     num_events
 }
 
+// Steps the arena one tick at a time, writing the ball state after each tick (num_ticks entries)
+// Lets ball prediction roll out a whole horizon in one FFI call, with no per-tick state pulls
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rs_arena_ball_traj(arena: *mut Arena, ticks: u32, out: *mut RsPhys) {
+    let arena = unsafe { arena_ref(arena) };
+    for i in 0..ticks {
+        for _ in arena.step_tick() {} // Ball pred arenas have no cars, so no events
+        unsafe { *out.add(i as usize) = phys_to_rs(&arena.get_ball_state().phys) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_arena_tick_count(arena: *mut Arena) -> u64 {
     unsafe { arena_ref(arena) }.tick_count()

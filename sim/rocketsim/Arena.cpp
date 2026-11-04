@@ -57,6 +57,7 @@ extern "C" {
 	void rs_arena_set_pad(void* arena, uint32_t idx, float cooldown);
 	void rs_arena_reset_kickoff(void* arena, int64_t seed);
 	bool rs_arena_is_ball_scored(void* arena);
+	void rs_arena_ball_traj(void* arena, uint32_t ticks, RsPhys* out);
 }
 
 static Vec FromRs(RsVec v) { return Vec(v.x, v.y, v.z); }
@@ -291,6 +292,19 @@ void Arena::Step(int ticksToSimulate) {
 				_carBumpCallback.func(this, _cars[event.carA], _cars[event.carB], event.isDemo, _carBumpCallback.userInfo);
 		}
 	}
+}
+
+void Arena::StepBallTraj(int ticksToSimulate, BallState* out) {
+	if (ticksToSimulate <= 0)
+		return;
+
+	thread_local std::vector<RsPhys> traj;
+	traj.resize(ticksToSimulate);
+	rs_arena_ball_traj(_rs, ticksToSimulate, traj.data());
+
+	// Leaves updateCounter untouched, ball pred data doesn't use it
+	for (int i = 0; i < ticksToSimulate; i++)
+		FromRs(traj[i], out[i]);
 }
 
 void Arena::ResetToRandomKickoff(int seed) {

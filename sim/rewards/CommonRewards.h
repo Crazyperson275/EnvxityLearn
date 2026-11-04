@@ -300,32 +300,90 @@ namespace RLGC {
 		float kickoffScale = 10.f;
 		std::vector<float> orangeTimes, blueTimes; // Reused scratch buffers, cleared every PreStep
 
-		// Computes the time for a player to reach the predicted ball position
+		// Sample horizons (ticks): fine early where possession gets decided, coarse far.
+		// Each sample costs a full timeToPos3D, so fewer samples = most of the reward's cost.
+		static constexpr int SAMPLE_TICKS[] = { 0, 30, 60, 90, 120, 180, 240, 330, 420, 510, 600 };
+		static constexpr int NUM_SAMPLES = sizeof(SAMPLE_TICKS) / sizeof(SAMPLE_TICKS[0]);
+
+		// Earliest time (seconds) the player can possess the ball along its predicted path
 		float TimeToBall(const Player& player) {
-			const float tickInterval = 30;
 			const float secondsPerTick = 1.0f / 120.0f;
-			constexpr int maxTicks = 600; // Limit prediction time to 5 seconds
 			// Ball radius + car nose: contact happens at roughly this center distance
 			constexpr float BALL_TOUCH_REACH = 150;
 
-			float ticks = 0;
-			float t = 9999;
-			while (t > ticks * secondsPerTick && ticks < maxTicks) {
-				BallState ballPredState = bpt->GetBallStateForTime(ticks * secondsPerTick);
+			EstimateCar car;
+			car.pos = player.pos;
+			car.vel = player.vel;
+			car.forward = player.rotMat.forward;
+			car.boost = player.boost;
+			car.airborne = !player.isOnGround;
+			car.canDoubleJump = player.HasFlipOrJump();
 
-				EstimateCar car;
-				car.pos = player.pos;
-				car.vel = player.vel;
-				car.forward = player.rotMat.forward;
-				car.boost = player.boost;
-				car.airborne = !player.isOnGround;
-				car.canDoubleJump = player.HasFlipOrJump();
-				t = timeToPos3D(car, ballPredState.pos, BALL_TOUCH_REACH);
+			float best = 9999.f;
+			for (int i = 0; i < NUM_SAMPLES; i++) {
+				float sampleTime = SAMPLE_TICKS[i] * secondsPerTick;
+				// Every sample returns at least its own sample time, so once the best is
+				// at or below the next one, nothing further can improve it
+				if (i > 0 && best <= sampleTime)
+					break;
 
-				ticks += tickInterval;
+				BallState ballPredState = bpt->GetBallStateForTime(sampleTime);
+
+				if (i > 0) {
+					// Lower bound on this sample's estimate, so the expensive timeToPos3D
+					// simulation only runs for samples that could actually improve the best
+					Vec toBall = ballPredState.pos - car.pos;
+					float gap = toBall.Length() - BALL_TOUCH_REACH;
+
+					float bound = RS_MAX(gap, 0.f) / DriveEstimator::MAX_SPEED;
+					bool groundRouteValid = !car.airborne && toBall.z <= BALL_TOUCH_REACH + 60;
+					if (!groundRouteValid) {
+						// Inverts timeToPos3D's optimistic aerial model (instant alignment,
+						// boost straight along the line, no gravity) into an arrival-time
+						// lower bound: the real aerial route can't beat it. Past the aerial
+						// horizon the model can't cover the gap at all, matching the gate
+						// inside timeToPos3D, which then returns unreachable
+						float xy = toBall.Length2D(), z = toBall.z;
+						float l3 = std::sqrt(xy * xy + z * z);
+						float vxy = 0, vz = car.vel.z;
+						if (xy > 1)
+							vxy = Vec(toBall.x / xy, toBall.y / xy, 0).Dot(car.vel);
+						float v0 = l3 > 1 ? RS_MAX((vxy * xy + vz * z) / l3, 0.f) : 0.f;
+						float jumpAllowance = 2.f * DriveEstimator::JUMP_IMMEDIATE_VEL
+							+ DriveEstimator::JUMP_SUSTAIN_ACCEL * DriveEstimator::JUMP_SUSTAIN_TICKS / 120.f;
+						float tau = RS_MIN(car.boost / DriveEstimator::BOOST_USED_PER_SEC, DriveEstimator::AERIAL_MAX_TIME);
+						float vEnd = RS_MIN(DriveEstimator::MAX_SPEED, v0 + jumpAllowance + DriveEstimator::BOOST_ACCEL * tau);
+
+						float target = l3 - BALL_TOUCH_REACH;
+						float coverTau = (v0 + vEnd) * 0.5f * tau; // Covered by the time boost runs out
+						if (target <= 0)
+							bound = 0.f;
+						else if (target > coverTau + vEnd * (DriveEstimator::AERIAL_MAX_TIME - tau))
+							bound = 9999.f;
+						else if (target <= coverTau) {
+							// Still in the boost ramp: cover(t) = (v0 + vStart + BA*t)/2 * t
+							float b = v0 + jumpAllowance * 0.5f;
+							bound = (-b + std::sqrt(b * b + DriveEstimator::BOOST_ACCEL * target))
+								/ DriveEstimator::BOOST_ACCEL;
+						} else {
+							// Boost is out, constant vEnd for the rest of the horizon
+							bound = tau + (target - coverTau) / vEnd;
+						}
+					}
+
+					if (RS_MAX(bound, sampleTime) >= best)
+						continue;
+				}
+
+				// Capped at the best so far: a chase that hasn't arrived by then can only
+				// return a time >= best, so the min-of-samples result is unchanged
+				float reach = timeToPos3D(car, ballPredState.pos, BALL_TOUCH_REACH, best);
+				float time = RS_MAX(reach, sampleTime); // Can't have it before the ball gets there
+				if (time < best)
+					best = time;
 			}
 
-			return t;
+			return best;
 		}
 
 		public:

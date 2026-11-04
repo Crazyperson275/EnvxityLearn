@@ -5,10 +5,13 @@ RS_NS_START
 
 // An external tool struct that predicts the ball of a given arena
 // Predicts under the assumption that no car will touch the ball, re-predicts when they do
+// The horizon is simulated lazily: GetBallStateForTime() only rolls the trajectory as far
+// ahead as it is actually read, so a touch only costs the horizon that gets used
 struct BallPredTracker {
 	Arena* ballPredArena;
 	std::vector<BallState> predData;
 	size_t numPredTicks;
+	size_t minHorizonTicks; // The prediction never shrinks below this many ticks
 
 	int lastUpdateTickCount;
 
@@ -18,7 +21,7 @@ struct BallPredTracker {
 
 	// arena: The arena you want to predict the ball for (BallPredTracker will make a copy of it without the cars)
 	// You do not need to make another arena for BallPredTracker, it does that itself
-	BallPredTracker(Arena* arena, size_t numPredTicks);
+	BallPredTracker(Arena* arena, size_t numPredTicks, size_t minHorizonTicks = 120);
 	~BallPredTracker();
 
 	// No copying
@@ -37,7 +40,15 @@ struct BallPredTracker {
 	void ForceUpdateAllPred(const BallState& initialBallState);
 
 	// Get the predicted ball state at a given future time delta
-	BallState GetBallStateForTime(float predTime) const;
+	// May simulate more of the trajectory to cover times nobody has asked for before
+	BallState GetBallStateForTime(float predTime);
+
+private:
+	// Highest tick + 1 asked for since the last update, demand has to be re-earned every step
+	int demandedTicks = 0;
+
+	// Grows predData so it covers numTicks entries, simulating only the missing tail
+	void ExtendPredTo(size_t numTicks);
 };
 
 RS_NS_END

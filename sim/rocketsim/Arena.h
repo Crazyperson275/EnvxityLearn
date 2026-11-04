@@ -305,6 +305,11 @@ public:
 
 	RSAPI void Step(int ticksToSimulate = 1);
 
+	// Steps the arena one tick at a time, writing the ball state after each tick (ticksToSimulate entries)
+	// Single FFI call with no per-tick state pulls, much faster than calling Step(1) in a loop
+	// NOTE: Does not update this arena's cached car/pad/ball states or tickCount
+	RSAPI void StepBallTraj(int ticksToSimulate, BallState* out);
+
 	RSAPI void ResetToRandomKickoff(int seed = -1);
 
 	// Returns true if the ball is in the net
