@@ -16,6 +16,7 @@ import torch
 import sim
 from .entropy import EntropyController, EntropyControllerConfig
 from .metrics import Report, Wandb
+from .opponents import PastOpponentManager
 from .ppo import PPO, PPOConfig
 from .versions import PolicyVersions, SkillTrackerConfig
 
@@ -63,6 +64,11 @@ class LearnerConfig:
 
     # Elo ratings from games against old versions (turns on savePolicyVersions)
     skillTracker: SkillTrackerConfig = field(default_factory=SkillTrackerConfig)
+
+    # Fraction of games where the orange side plays a random saved policy version
+    # instead of the live policy (turns on savePolicyVersions). Those players' steps
+    # aren't trained on, so trained steps per iteration drop by about half this fraction
+    pastOpponentChance: float = 0
 
     # Adapts ppo.entropyScale each iteration to track a scheduled entropy target
     entropyController: EntropyControllerConfig = field(default_factory=EntropyControllerConfig)
@@ -125,6 +131,7 @@ displayRows = [
     "Collected Timesteps",
     "Total Timesteps",
     "Total Iterations",
+    "Opponent Version",
 ]
 
 
@@ -167,7 +174,7 @@ class Learner:
         self.totalIterations = 0
         self.runId = ""
 
-        if cfg.skillTracker.enabled:
+        if cfg.skillTracker.enabled or cfg.pastOpponentChance > 0:
             cfg.savePolicyVersions = True
         self.versions = None
         if cfg.savePolicyVersions:
@@ -206,6 +213,13 @@ class Learner:
         self.renderSave = None
         self.actor = self.ppo.makeActor(numPlayers, self.envSet.obsSize, self.envSet.numActions)
 
+        # False for players driven by a past policy version; their steps aren't trained on
+        self.trainMask = np.ones(numPlayers, bool)
+        self.opponents = None
+        if cfg.pastOpponentChance > 0:
+            self.opponents = PastOpponentManager(self)
+            self.trainMask[self.opponents.playerIdx] = False
+
         # Uploads for learn() run here while the value pass computes on the main stream
         self.copyStream = torch.cuda.Stream() if self.device.type == "cuda" else None
 
@@ -228,6 +242,12 @@ class Learner:
 
             t = time.perf_counter()
             actions, logProbs = self.actor(obs, masks)
+            if self.opponents is not None and self.opponents.actor is not None:
+                # Orange players in past-opponent games act with the frozen version
+                oppIdx = self.opponents.playerIdx
+                oppActions, oppLogProbs = self.opponents.actor(obs[oppIdx], masks[oppIdx])
+                actions[oppIdx] = oppActions
+                logProbs[oppIdx] = oppLogProbs
             inferTime += time.perf_counter() - t
 
             t = time.perf_counter()
@@ -244,11 +264,12 @@ class Learner:
             terminals[(terminals == 0) & (self.epLen >= self.maxEpisodeLength)] = 2  # Too long, truncate (no reset)
 
             absStep = self.stepBase + len(steps["obs"])
-            for p in np.flatnonzero(terminals == 2):
+            for p in np.flatnonzero((terminals == 2) & self.trainMask):
                 self.truncNextObs[(absStep, p)] = envSet.obs[p].copy()
 
             ended = terminals != 0
-            completed += self.epLen[ended].sum()
+            # Only trainable players' steps count toward the iteration (the rest get dropped)
+            completed += self.epLen[ended & self.trainMask].sum()
             self.epLen[ended] = 0
 
             steps["obs"].append(obs)
@@ -261,7 +282,7 @@ class Learner:
 
         report["Inference Time"] = inferTime
         report["Env Step Time"] = envTime
-        return numSteps * envSet.numPlayers
+        return numSteps * int(self.trainMask.sum())
 
     def addRewardMetrics(self, report):
         lastRewards = self.envSet.getLastRewards()
@@ -277,7 +298,8 @@ class Learner:
         hasTerm = terminals != 0
         lastTerm = numSteps - 1 - np.argmax(hasTerm[::-1], axis=0)
         lastTerm[~hasTerm.any(0)] = -1
-        counts = np.where(lastTerm >= self.epStart, lastTerm - self.epStart + 1, 0)
+        # Past-opponent players (trainMask False) don't get gathered
+        counts = np.where((lastTerm >= self.epStart) & self.trainMask, lastTerm - self.epStart + 1, 0)
 
         playerIdx = np.repeat(np.arange(numPlayers), counts)
         offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
@@ -299,7 +321,9 @@ class Learner:
         ).reshape(len(truncRows), self.envSet.obsSize)
         exp["truncRows"] = truncRows
 
-        newStart = np.where(counts > 0, lastTerm + 1, self.epStart)
+        # Masked players don't get gathered, but their bookkeeping still advances, or
+        # their stuck epStart would pin cut at 0 and nothing would ever be freed
+        newStart = np.where(lastTerm >= self.epStart, lastTerm + 1, self.epStart)
         cut = newStart.min()
         for vals in steps.values():
             del vals[:cut]
@@ -397,6 +421,8 @@ class Learner:
 
         if self.versions:
             self.versions.onIteration(report, self.totalTimesteps, prevTimesteps)
+        if self.opponents:
+            self.opponents.refresh(report)
         if self.entropyController:
             self.entropyController.onIteration(report, self.totalTimesteps)
         return report, prevTimesteps

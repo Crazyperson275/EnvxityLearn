@@ -154,25 +154,48 @@ class PolicyVersions:
         for version in self.versions:
             folder = os.path.join(self.folder, str(version["timesteps"]))
             os.makedirs(folder, exist_ok=True)
-            torch.save({name: model.state_dict() for name, model in version["models"].items()}, os.path.join(folder, "policy.pt"))
-            with open(os.path.join(folder, "stats.json"), "w") as f:
+            # Renamed into place so a crash mid-save (or render mode reading at the
+            # same time) can never see a half-written file
+            path = os.path.join(folder, "policy.pt")
+            torch.save({name: model.state_dict() for name, model in version["models"].items()}, path + ".tmp")
+            os.replace(path + ".tmp", path)
+            with open(os.path.join(folder, "stats.json.tmp"), "w") as f:
                 json.dump({"skillRatings": version["ratings"]}, f, indent=4)
+            os.replace(os.path.join(folder, "stats.json.tmp"), os.path.join(folder, "stats.json"))
 
     def load(self, curTimesteps):
         if not os.path.isdir(self.folder):
             return
-        for name in sorted((n for n in os.listdir(self.folder) if n.isdigit()), key=int):
+        names = sorted((n for n in os.listdir(self.folder) if n.isdigit()), key=int)
+        if curTimesteps == 0:
+            # Fresh model: saved versions belong to a deleted model and can never be
+            # loaded, clear them so the pool starts over instead of crashing
+            if names:
+                print(f"PolicyVersions: fresh model, clearing {len(names)} stale saved versions")
+                for name in names:
+                    shutil.rmtree(os.path.join(self.folder, name), ignore_errors=True)
+            return
+        # Anything past maxOldVersions would be dropped by add() right after loading anyway
+        for name in names[-self.learner.cfg.maxOldVersions:]:
             timesteps = int(name)
-            if timesteps > curTimesteps:
-                raise RuntimeError(
-                    f"Saved policy version {timesteps} is newer than the current model ({curTimesteps}). "
-                    "If you deleted checkpoints, delete that far back in policy_versions too")
             folder = os.path.join(self.folder, name)
+            if timesteps > curTimesteps:
+                print(f"PolicyVersions: version {timesteps} is newer than the loaded model "
+                      f"({curTimesteps}), deleting it")
+                shutil.rmtree(folder, ignore_errors=True)
+                continue
             self.add(timesteps)
             version = next(v for v in self.versions if v["timesteps"] == timesteps)
-            state = torch.load(os.path.join(folder, "policy.pt"), map_location=self.ppo.device)
-            for modelName, model in version["models"].items():
-                model.load_state_dict(state[modelName])
-            with open(os.path.join(folder, "stats.json")) as f:
-                version["ratings"] = json.load(f)["skillRatings"]
+            try:
+                state = torch.load(os.path.join(folder, "policy.pt"), map_location=self.ppo.device)
+                for modelName, model in version["models"].items():
+                    model.load_state_dict(state[modelName])
+                with open(os.path.join(folder, "stats.json")) as f:
+                    version["ratings"] = json.load(f)["skillRatings"]
+            except Exception as e:
+                # Corrupt/half-written file or an old architecture; loud, but it can
+                # never load, so drop the version instead of blocking the whole run
+                print(f"PolicyVersions: failed to load version {timesteps} ({e!r}), skipping it")
+                self.versions.remove(version)
+                shutil.rmtree(folder, ignore_errors=True)
         print(f"Loaded {len(self.versions)} policy versions")

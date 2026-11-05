@@ -160,6 +160,17 @@ def paramVec(model):
     return torch.cat([p.detach().flatten() for p in model.parameters()])
 
 
+# Returns act() for numpy obs/masks, as one CUDA graph on GPU (far less launch overhead
+# per step). Works for anything PPO-shaped: needs .act(obs, masks), .useFP16, .device
+def makeActorFor(policy, numPlayers, obsSize, numActions):
+    if policy.device.type != "cuda":
+        def eagerAct(obs, masks):
+            actions, logProbs = policy.act(torch.from_numpy(obs), torch.from_numpy(masks).bool())
+            return actions.int().numpy(), logProbs.numpy() if logProbs is not None else None
+        return eagerAct
+    return GraphedActor(policy, numPlayers, obsSize, numActions)
+
+
 class PPO:
     def __init__(self, obsSize, numActions, cfg, device, querySize=0, tokenSize=0):
         self.cfg = cfg
@@ -255,14 +266,8 @@ class PPO:
     def copyPolicy(self):
         return {name: copy.deepcopy(model) for name, model in self.models.items() if name != "critic"}
 
-    # Returns act() for numpy obs/masks, as one CUDA graph on GPU (far less launch overhead per step)
     def makeActor(self, numPlayers, obsSize, numActions):
-        if self.device.type != "cuda":
-            def eagerAct(obs, masks):
-                actions, logProbs = self.act(torch.from_numpy(obs), torch.from_numpy(masks).bool())
-                return actions.int().numpy(), logProbs.numpy() if logProbs is not None else None
-            return eagerAct
-        return GraphedActor(self, numPlayers, obsSize, numActions)
+        return makeActorFor(self, numPlayers, obsSize, numActions)
 
     def values(self, obs):
         return self.models["critic"](self.head(obs)).flatten()
