@@ -22,7 +22,7 @@ def makeEnv(idx):
         (sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         (sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 40),
         (sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 170),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 1),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 0.75),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -35,7 +35,7 @@ def makeEnv(idx):
         (sim.GoalReward(), 250),
     ]
 
-    env.terminals = [sim.NoTouchCondition(10), sim.GoalScoreCondition()]
+    env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition()]
     env.obsBuilder = sim.AdvancedObs()
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
@@ -97,7 +97,7 @@ def main():
     cfg.ppo.useFP16 = False
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = False
+    cfg.renderMode = True
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

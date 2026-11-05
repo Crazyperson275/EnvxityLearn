@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 import sim
+from .entropy import EntropyController, EntropyControllerConfig
 from .metrics import Report, Wandb
 from .ppo import PPO, PPOConfig
 from .versions import PolicyVersions, SkillTrackerConfig
@@ -63,6 +64,9 @@ class LearnerConfig:
     # Elo ratings from games against old versions (turns on savePolicyVersions)
     skillTracker: SkillTrackerConfig = field(default_factory=SkillTrackerConfig)
 
+    # Adapts ppo.entropyScale each iteration to track a scheduled entropy target
+    entropyController: EntropyControllerConfig = field(default_factory=EntropyControllerConfig)
+
     sendMetrics: bool = True  # wandb
     metricsProjectName: str = "rlmind"
     metricsGroupName: str = "unnamed-runs"
@@ -95,6 +99,8 @@ class WelfordStat:
 displayRows = [
     "Average Step Reward",
     "Policy Entropy",
+    "-Entropy Scale",
+    "-Entropy Target",
     "Mean KL Divergence",
     "SB3 Clip Fraction",
     "Explained Variance",
@@ -165,6 +171,11 @@ class Learner:
         if cfg.savePolicyVersions:
             assert cfg.checkpointFolder, "Policy versions need a checkpoint folder"
             self.versions = PolicyVersions(self, makeEnv)
+
+        # Created before load() so a saved controller state can restore the scale
+        self.entropyController = None
+        if cfg.entropyController.enabled:
+            self.entropyController = EntropyController(cfg.entropyController, cfg.ppo)
 
         if cfg.checkpointFolder:
             self.load()
@@ -381,6 +392,8 @@ class Learner:
 
         if self.versions:
             self.versions.onIteration(report, self.totalTimesteps, prevTimesteps)
+        if self.entropyController:
+            self.entropyController.onIteration(report, self.totalTimesteps)
         return report, prevTimesteps
 
     def start(self, stepCallback=None):
@@ -501,6 +514,8 @@ class Learner:
         if self.versions:
             stats["skillRatings"] = self.versions.curRatings
             self.versions.save()
+        if self.entropyController:
+            stats["entropyController"] = self.entropyController.state()
         with open(os.path.join(folder, "stats.json"), "w") as f:
             json.dump(stats, f, indent=4)
         # Written last and renamed into place, so render mode never reads half a file
@@ -532,4 +547,6 @@ class Learner:
             vars(self.returnStat).update(stats["returnStat"])
         if self.versions and "skillRatings" in stats:
             self.versions.curRatings = stats["skillRatings"]
+        if self.entropyController and "entropyController" in stats:
+            self.entropyController.loadState(stats["entropyController"])
         print(" > Done.")
