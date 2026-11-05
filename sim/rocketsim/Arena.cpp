@@ -260,7 +260,7 @@ void Arena::_PullState() {
 	tickCount = rs_arena_tick_count(_rs);
 }
 
-void Arena::Step(int ticksToSimulate) {
+void Arena::Step(int ticksToSimulate, bool pullState) {
 	constexpr uint32_t MAX_EVENTS = 256;
 	thread_local std::vector<RsControls> controls;
 	thread_local RsEvent events[MAX_EVENTS];
@@ -273,7 +273,8 @@ void Arena::Step(int ticksToSimulate) {
 	if (numEvents > MAX_EVENTS)
 		RS_ERR_CLOSE("Arena::Step(): too many hit events in one step (" << numEvents << "), step fewer ticks at once");
 
-	_PullState();
+	if (pullState)
+		_PullState();
 	for (Car* car : _cars)
 		car->_internalState.updateCounter += ticksToSimulate;
 	ball->_internalState.updateCounter += ticksToSimulate;

@@ -291,6 +291,9 @@ namespace RLGC {
 		float minOrange = 9999.f;
 		float timeSinceTouch = 1.f;
 		float kickoffScale = 10.f;
+		int stepInterval = 1;
+		int stepCount = 0;
+		bool hasComputed = false;
 		std::vector<float> orangeTimes, blueTimes; // Reused scratch buffers, cleared every PreStep
 
 		// Sample horizons (ticks): fine early where possession gets decided, coarse far.
@@ -313,8 +316,12 @@ namespace RLGC {
 			return predSamples[i];
 		}
 
-		// Earliest time (seconds) the player can possess the ball along its predicted path
-		float TimeToBall(const Player& player) {
+		// Earliest time (seconds) the player can possess the ball along its predicted path.
+		// cap: a time already known to be at or below this player's result. Sweeping with
+		// best initialized to cap returns the true time whenever it beats the cap, and
+		// something >= cap otherwise (the simulators early-out), so a caller computing a
+		// minimum gets the exact same value while doing far less work
+		float TimeToBall(const Player& player, float cap = 9999.f) {
 			const float secondsPerTick = 1.0f / 120.0f;
 			// Ball radius + car nose: contact happens at roughly this center distance
 			constexpr float BALL_TOUCH_REACH = 150;
@@ -327,7 +334,7 @@ namespace RLGC {
 			car.airborne = !player.isOnGround;
 			car.canDoubleJump = player.HasFlipOrJump();
 
-			float best = 9999.f;
+			float best = RS_MIN(9999.f, cap);
 			for (int i = 0; i < NUM_SAMPLES; i++) {
 				float sampleTime = SAMPLE_TICKS[i] * secondsPerTick;
 				// Every sample returns at least its own sample time, so once the best is
@@ -395,8 +402,15 @@ namespace RLGC {
 		}
 
 		public:
-			PossessionReward(float kickoff_scale = 0.f) : kickoffScale(kickoff_scale) {};
+			// stepInterval > 1 skips the TimeToBall sweep on some steps and reuses the
+			// previous values, making the possession signal slightly stale but halving
+			// the cost at 2. 1 (default) computes it every step
+			PossessionReward(float kickoff_scale = 0.f, int stepInterval = 1)
+				: kickoffScale(kickoff_scale), stepInterval(RS_MAX(stepInterval, 1)) {};
 			virtual void Reset(const GameState& state) override {
+				// Compute fresh on the first step after any (re)spawn
+				stepCount = 0;
+				hasComputed = false;
 				if (bpt) return;
 				bpt = std::make_unique<BallPredTracker>(state.lastArena, 600);
 			}
@@ -407,19 +421,57 @@ namespace RLGC {
 				out.push_back({ "MinTimeToBall Orange", minOrange });
 			}
 
-	virtual void PreStep(const GameState& state) override {
-		bpt->UpdatePredFromArena(state.lastArena);
-
-		memset(predSampled, 0, sizeof(predSampled));
-
-		orangeTimes.clear();
-			blueTimes.clear();
-			for (const Player& player : state.players) {
-				float time = TimeToBall(player);
-				(player.team == Team::ORANGE ? orangeTimes : blueTimes).push_back(time);
+		virtual void PreStep(const GameState& state) override {
+			// Off-steps reuse the last computed team minimums (reward is a bit stale,
+			// that's the trade-off for skipping the expensive sweep)
+			if (stepInterval > 1 && hasComputed && (stepCount % stepInterval) != 0) {
+				stepCount++;
+				return;
 			}
-			minOrange = orangeTimes.empty() ? 9999.f : *min_element(orangeTimes.begin(), orangeTimes.end());
-			minBlue = blueTimes.empty() ? 9999.f : *min_element(blueTimes.begin(), blueTimes.end());
+			stepCount++;
+			hasComputed = true;
+
+			// GetReward() returns 0 for a dead ball, so the sweep would be wasted work.
+			// The debug minimums read as "unreachable" during kickoff freeze, which
+			// matches: nobody can possess a ball that never moves
+			if (state.ball.vel.IsZero()) {
+				minBlue = minOrange = 9999.f;
+				return;
+			}
+
+			bpt->UpdatePredFromArena(state.lastArena);
+
+			memset(predSampled, 0, sizeof(predSampled));
+
+			orangeTimes.clear();
+			blueTimes.clear();
+
+			// One team sweeps first, then the other sweeps capped at that team's minimum
+			// (and each player at their own team's running minimum). A capped sweep
+			// still finds any time that beats the cap exactly, so every time below
+			// minOrange is exact and minBlue ends up exact whenever it wins. When blue
+			// loses, its capped sweeps only return lower bounds >= minOrange, so
+			// minBlue stays 9999 ("unreachable") instead of the true larger value:
+			// both teams' rewards (minOrange < minBlue / minBlue < minOrange) come out
+			// identical to an uncapped sweep either way
+			minOrange = 9999.f;
+			for (const Player& player : state.players)
+				if (player.team == Team::ORANGE) {
+					float time = TimeToBall(player, minOrange);
+					orangeTimes.push_back(time);
+					minOrange = RS_MIN(minOrange, time);
+				}
+
+			minBlue = 9999.f;
+			for (const Player& player : state.players)
+				if (player.team != Team::ORANGE) {
+					float time = TimeToBall(player, RS_MIN(minOrange, minBlue));
+					blueTimes.push_back(time);
+					// Only exact arrivals can be below minOrange; capped-sweep lower
+					// bounds are always >= the cap they failed to beat
+					if (time < minOrange)
+						minBlue = RS_MIN(minBlue, time);
+				}
 		}
 
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {

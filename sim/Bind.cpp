@@ -491,7 +491,8 @@ NB_MODULE(_sim, m) {
 	nb::class_<SaveBoostReward, Reward>(m, "SaveBoostReward").def(nb::init<float>(), "exponent"_a = 0.5f);
 	nb::class_<StrongTouchReward, Reward>(m, "StrongTouchReward")
 		.def(nb::init<float, float>(), "minSpeedKPH"_a = 20, "maxSpeedKPH"_a = 130);
-	nb::class_<PossessionReward, Reward>(m, "PossessionReward").def(nb::init<float>(), "kickoffScale"_a = 10.f);
+	nb::class_<PossessionReward, Reward>(m, "PossessionReward")
+		.def(nb::init<float, int>(), "kickoffScale"_a = 10.f, "stepInterval"_a = 1);
 	nb::class_<PyZeroSumReward, Reward>(m, "ZeroSumReward")
 		.def(nb::init<Reward*, float, float>(), "child"_a, "teamSpirit"_a, "opponentScale"_a = 1, nb::keep_alive<1, 2>());
 }

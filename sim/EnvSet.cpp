@@ -161,8 +161,10 @@ void RLGC::EnvSet::StepFirstHalf(bool async) {
 
 		gs.ResetBeforeStep();
 
-		// Step arena with old actions
-		arena->Step(config.actionDelay);
+		// Step arena with old actions. No state pull: nothing reads the wrapper state
+		// until after the second half's Step(), which pulls fresh (hit events are
+		// still processed from the event buffer)
+		arena->Step(config.actionDelay, false);
 	};
 
 	g_ThreadPool.StartBatchedJobs(fnStepArena, arenas.size(), async);

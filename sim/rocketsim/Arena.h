@@ -303,7 +303,11 @@ public:
 
 	RSAPI void SetCarBumpCallback(CarBumpEventFn callbackFn, void* userInfo = NULL);
 
-	RSAPI void Step(int ticksToSimulate = 1);
+	// pullState = false skips copying the simulated state back over the C++ wrappers.
+	// Only safe when nothing reads ball/car/pad wrapper state before the next Step()
+	// (events and hit info are still processed). The wrapper state stays stale until
+	// the next Step() with pulling enabled
+	RSAPI void Step(int ticksToSimulate = 1, bool pullState = true);
 
 	// Steps the arena one tick at a time, writing the ball state after each tick (ticksToSimulate entries)
 	// Single FFI call with no per-tick state pulls, much faster than calling Step(1) in a loop
