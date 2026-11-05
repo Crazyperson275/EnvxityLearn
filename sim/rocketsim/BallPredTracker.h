@@ -9,7 +9,13 @@ RS_NS_START
 // ahead as it is actually read, so a touch only costs the horizon that gets used
 struct BallPredTracker {
 	Arena* ballPredArena;
+
+	// Physical prediction buffer; logical tick i (i = 0 is the ball state at the last
+	// update) lives at predData[headOffset + i]. Consumed ticks are compacted lazily
+	// instead of erased on every update, making the per-step front advance amortized O(1)
 	std::vector<BallState> predData;
+	size_t headOffset = 0;
+
 	size_t numPredTicks;
 	size_t minHorizonTicks; // The prediction never shrinks below this many ticks
 
@@ -28,6 +34,9 @@ struct BallPredTracker {
 	BallPredTracker(const BallPredTracker& other) = delete;
 	BallPredTracker& operator=(const BallPredTracker& other) = delete;
 
+	// Number of predicted ticks available since the last update point
+	size_t LogicalSize() const { return predData.size() - headOffset; }
+
 	// Update the prediction data from the arena the ball is in, does not need to be called every tick
 	// The arena is needed for the current ball state, as well as the tick count to determine time since last update
 	void UpdatePredFromArena(Arena* arena);
@@ -41,13 +50,13 @@ struct BallPredTracker {
 
 	// Get the predicted ball state at a given future time delta
 	// May simulate more of the trajectory to cover times nobody has asked for before
-	BallState GetBallStateForTime(float predTime);
+	const BallState& GetBallStateForTime(float predTime);
 
 private:
 	// Highest tick + 1 asked for since the last update, demand has to be re-earned every step
 	int demandedTicks = 0;
 
-	// Grows predData so it covers numTicks entries, simulating only the missing tail
+	// Grows the prediction to cover numTicks logical entries, simulating only the missing tail
 	void ExtendPredTo(size_t numTicks);
 };
 

@@ -93,6 +93,8 @@ def main():
     cfg.ppo.policy.layerSizes = [256, 256, 256]
     cfg.ppo.critic.layerSizes = [256, 256, 256]
 
+    cfg.ppo.useTF32 = True
+
     cfg.sendMetrics = True  # wandb
     cfg.renderMode = False
     cfg.vizRewards = cfg.renderMode

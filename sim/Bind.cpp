@@ -267,10 +267,10 @@ nb::dict GetBallPred(PyEnvSet& e, int gameIdx) {
 	// The horizon rolls on demand, extend it to the full length for the returned arrays
 	tracker->GetBallStateForTime((tracker->numPredTicks - 1) * tracker->ballPredArena->tickTime);
 
-	size_t numTicks = tracker->predData.size();
+	size_t numTicks = tracker->LogicalSize();
 	std::vector<float> pos(numTicks * 3), vel(numTicks * 3);
 	for (size_t i = 0; i < numTicks; i++) {
-		auto& predState = tracker->predData[i];
+		auto& predState = tracker->predData[tracker->headOffset + i];
 		for (int k = 0; k < 3; k++) {
 			pos[i * 3 + k] = predState.pos[k];
 			vel[i * 3 + k] = predState.vel[k];
