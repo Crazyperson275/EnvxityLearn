@@ -104,6 +104,8 @@ displayRows = [
     "Mean KL Divergence",
     "SB3 Clip Fraction",
     "Explained Variance",
+    "Policy LR",
+    "-LR Decay Factor",
     "",
     "Policy Update Magnitude",
     "Critic Update Magnitude",
@@ -308,6 +310,9 @@ class Learner:
     def iteration(self):
         cfg = self.cfg
         report = Report()
+
+        # Before collect/learn, so this iteration trains at the LR matching totalTimesteps
+        self.ppo.applyLRDecay(self.totalTimesteps, report)
 
         collectStart = time.perf_counter()
         stepsCollected = self.collect(report)

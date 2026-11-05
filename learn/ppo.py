@@ -44,6 +44,13 @@ class PPOConfig:
     policyLR: float = 3e-4
     criticLR: float = 3e-4
 
+    # Linear LR decay to LR * lrDecayFactor between lrDecayStartSteps and
+    # lrDecayStartSteps + lrDecaySteps total timesteps (held at the factor afterwards).
+    # lrDecaySteps = 0 disables decay; the anchor is totalTimesteps, so it survives restarts
+    lrDecayStartSteps: int = 0
+    lrDecaySteps: int = 0
+    lrDecayFactor: float = 0.2
+
     # Scale of the normalized entropy, so it doesn't need changing when the action count changes
     entropyScale: float = 0.018
     # True: entropy only counts available actions
@@ -55,6 +62,10 @@ class PPOConfig:
     gaeLambda: float = 0.95
     gaeGamma: float = 0.99
     rewardClipRange: float = 10  # Clip range for normalized rewards, 0 to disable
+
+    # (adv - mean) / std per minibatch. Keeps the policy gradient scale independent
+    # of reward distribution drift, and mean-centers advantages each update (SB3 default)
+    normalizeAdvantages: bool = True
 
     # Uses TF32 tensor cores for matmuls on Ampere+ GPUs (RTX 30xx and up).
     # Noticeably faster learn steps, slightly lower matmul precision, off by default
@@ -206,12 +217,28 @@ class PPO:
             print(f'\t"{name}": {count:,}')
         print(f"\t[Total]: {total:,}")
 
-    def setLearningRates(self, policyLR, criticLR):
-        print(f"PPOLearner: Set learning rate to [{policyLR:.6e}, {criticLR:.6e}]")
+    def setLearningRates(self, policyLR, criticLR, verbose=True):
+        if verbose:
+            print(f"PPOLearner: Set learning rate to [{policyLR:.6e}, {criticLR:.6e}]")
         lrs = {"policy": policyLR, "critic": criticLR, "sharedHead": min(policyLR, criticLR)}
         for name, optim in self.optims.items():
             for group in optim.param_groups:
                 group["lr"] = lrs[name]
+
+    # Called once per iteration; clamps to [0, 1] so pre-start runs at full LR
+    # and past-the-end holds the decayed LR
+    def applyLRDecay(self, totalTimesteps, report=None):
+        cfg = self.cfg
+        if not cfg.lrDecaySteps:
+            return
+        progress = min(1.0, max(0.0, (totalTimesteps - cfg.lrDecayStartSteps) / cfg.lrDecaySteps))
+        factor = 1 + (cfg.lrDecayFactor - 1) * progress
+        policyLR, criticLR = cfg.policyLR * factor, cfg.criticLR * factor
+        self.setLearningRates(policyLR, criticLR, verbose=False)
+        if report is not None:
+            report["LR Decay Factor"] = factor
+            report["Policy LR"] = policyLR
+            report["Critic LR"] = criticLR
 
     def head(self, obs):
         if "sharedHead" in self.models:
@@ -270,6 +297,8 @@ class PPO:
                 for mb in batch.split(cfg.miniBatchSize):
                     obs, masks = exp["obs"][mb], exp["masks"][mb]
                     advantages = exp["advantages"][mb]
+                    if cfg.normalizeAdvantages:
+                        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
                     oldLogProbs = exp["logProbs"][mb]
                     sizeRatio = len(mb) / len(batch)
 
