@@ -32,7 +32,7 @@ def makeEnv(idx):
 
         #Goal
         #(sim.VelocityBallToGoalReward(), 3.5 ),
-        #(sim.GoalReward(), 250),
+        (sim.GoalReward(), 250),
     ]
 
     env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition()]
@@ -78,7 +78,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 100_000
+    ts_itr = 500_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -111,7 +111,8 @@ def main():
     # drifted to 0.54 by ~10B with a fixed scale). Set targetStart/targetEnd to anneal
     # it down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
-    ent.enabled = False
+    ent.enabled = True
+
 
     cfg.skillTracker.enabled = True
 
@@ -145,7 +146,9 @@ def main():
     #     "WavedashReward": (100, 0, 5_000_000_000),        # fade the shaping out
     #     "KickoffProximityReward": (6, 1, 5_000_000_000),  # keep a floor of it
     # }
-    cfg.rewardSchedules = {}
+    cfg.rewardSchedules = {
+        "PossessionReward": (0.75, 0.25, 5_000_000_000),  # keep a floor of it"
+    }
 
     cfg.sendMetrics = True  # wandb
     cfg.renderMode = False

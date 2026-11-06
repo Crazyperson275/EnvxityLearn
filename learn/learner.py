@@ -581,20 +581,23 @@ class Learner:
             checkSave = self.envSet.terminals[0] != 0
 
             packet = self.envSet.getRenderState(0)
-            # Reward panel data: raw values from the last step + ground-truth totals
+            # Reward panel data: raw values from the last step + ground-truth totals.
+            # Omitted entirely when the env has no rewards (an empty block would make
+            # RocketSimVis auto-open the panel and index into an empty values list)
             viz = self.envSet.getRewardViz(0)
-            packet["rewards"] = {
-                "names": list(viz["names"]),
-                "weights": [float(w) for w in viz["weights"]],
-                "zeroSum": list(viz["zeroSum"]),  # True where the reward is zero-sum mixed
-                "values": viz["values"].tolist(),  # [reward][player], the reward's own output
-                "valuesMixed": viz["valuesMixed"].tolist(),  # Same but with zero-sum mixing applied
-                "debug": viz["debug"],  # [reward] -> list of [name, value] pairs
-                "totals": self.envSet.rewards[:len(playerLabels)].tolist(),
-                "step": episodeStep,
-                "terminal": bool(checkSave),
-                "players": playerLabels,
-            }
+            if len(viz["names"]):
+                packet["rewards"] = {
+                    "names": list(viz["names"]),
+                    "weights": [float(w) for w in viz["weights"]],
+                    "zeroSum": list(viz["zeroSum"]),  # True where the reward is zero-sum mixed
+                    "values": viz["values"].tolist(),  # [reward][player], the reward's own output
+                    "valuesMixed": viz["valuesMixed"].tolist(),  # Same but with zero-sum mixing applied
+                    "debug": viz["debug"],  # [reward] -> list of [name, value] pairs
+                    "totals": self.envSet.rewards[:len(playerLabels)].tolist(),
+                    "step": episodeStep,
+                    "terminal": bool(checkSave),
+                    "players": playerLabels,
+                }
             sock.sendto(json.dumps(packet).encode(), renderAddress)
 
             while msvcrt.kbhit():
