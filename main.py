@@ -22,7 +22,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        #(sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 0.75),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 0.75),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -32,7 +32,7 @@ def makeEnv(idx):
 
         #Goal
         #(sim.VelocityBallToGoalReward(), 3.5 ),
-        (sim.GoalReward(), 250),
+        #(sim.GoalReward(), 250),
     ]
 
     env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition()]
@@ -78,7 +78,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 1_000_000
+    ts_itr = 100_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -96,16 +96,13 @@ def main():
     cfg.ppo.policyLR = 1e-4
     cfg.ppo.criticLR = 2e-4
 
-    cfg.ppo.lrDecaySteps = 15_000_000_000
-    cfg.ppo.lrDecayFactor = 0.2
-
     # (adv - mean) / std per minibatch: decouples update size from reward drift.
     # Last run averaged |adv| = 0.23, this centers it to ~0.8 and mean-centers each batch
     cfg.ppo.normalizeAdvantages = True
 
-    cfg.ppo.sharedHead.layerSizes = [2048, 1024, 1024]  # Must leave blank if attention
-    cfg.ppo.policy.layerSizes = [512, 512, 256]
-    cfg.ppo.critic.layerSizes = [1024, 1024, 512, 256]
+    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024]  # Must leave blank if attention
+    cfg.ppo.policy.layerSizes = [1024, 512]
+    cfg.ppo.critic.layerSizes = [1024, 1024]
 
     cfg.ppo.useTF32 = False
     cfg.ppo.useFP16 = True
@@ -114,18 +111,41 @@ def main():
     # drifted to 0.54 by ~10B with a fixed scale). Set targetStart/targetEnd to anneal
     # it down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
-    ent.enabled = True
-    ent.targetStart = 0.5
-    ent.targetEnd = 0.5
-    ent.targetScheduleSteps = 10_000_000_000
-    ent.maxScale = 0.1  # Advantages are unit-variance now, above this the bonus swamps the gradient
+    ent.enabled = False
 
     cfg.skillTracker.enabled = True
+
+    # KL-adaptive LR: grows LR while updates are timid (KL under target) and reins it in
+    # when they turn aggressive, holding iteration KL near 0.01 (measured 0.002-0.004 at
+    # fixed LR recently, i.e. updates have been too conservative). Bounded [0.25, 3]
+    # around the decayed LR: the decay stays the long-term trend, this keeps each
+    # update near-optimal on top of it
+    kl = cfg.klController
+    kl.enabled = True
+    kl.klTarget = 0.03
+
+    # Warm-start a fresh run from a previous model's weights: matching layers copy
+    # wholesale, resized layers keep their overlapping block, new layers stay fresh.
+    # Weights only - optimizer/schedules/step counters start fresh, so the model keeps
+    # its changability while starting with the old ideas. Point at a models.pt or its
+    # checkpoint folder; ignored when resuming a real checkpoint
+    cfg.transferFrom = ""  # e.g. r"out/build/x64-RelWithDebInfo/checkpoints/11078230000"
 
     # 25% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~12.5%
-    cfg.pastOpponentChance = 0.05
+    cfg.pastOpponentChance = 0.1
+
+    # Reward weight schedules: {name: (start, end, endSteps)} - linear over total
+    # timesteps, held at end afterwards. Names pass through ZeroSumReward to the
+    # wrapped reward class; the start weight replaces the makeEnv weight from step 0,
+    # so makeEnv's weights are just the no-schedule defaults. The reward viz panel (R)
+    # tracks live weights, and each weight lands in wandb as "Reward Weight/<name>"
+    # cfg.rewardSchedules = {
+    #     "WavedashReward": (100, 0, 5_000_000_000),        # fade the shaping out
+    #     "KickoffProximityReward": (6, 1, 5_000_000_000),  # keep a floor of it
+    # }
+    cfg.rewardSchedules = {}
 
     cfg.sendMetrics = True  # wandb
     cfg.renderMode = False

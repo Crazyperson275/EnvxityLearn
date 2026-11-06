@@ -147,7 +147,12 @@ void RLGC::EnvSet::StepFirstHalf(bool async) {
 			// UpdateFromArena() below. The fields UpdateFromArena doesn't touch are
 			// restored by hand so gs keeps its running values, exactly like the copy did.
 			GameState& prev = state.prevGameStates[arenaIdx];
+			// The swapped-in prev's lastTickCount is two steps old; diffing against it
+			// would double deltaTime (and the touch-detection tick window), so gs keeps
+			// its own, which is exactly one step old
+			uint64_t curTickCount = gs.lastTickCount;
 			std::swap(prev, gs);
+			gs.lastTickCount = curTickCount;
 			gs.lastTouchCarID = prev.lastTouchCarID;
 			gs.userInfo = prev.userInfo;
 			gs.ballPred = prev.ballPred;
@@ -179,7 +184,10 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 		int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
 			
 		// Parse and set actions
-		auto actions = std::vector<Action>(gs.players.size());
+		// Reused buffer, so per-step action parsing doesn't allocate
+		thread_local std::vector<Action> actionsScratch;
+		auto& actions = actionsScratch;
+		actions.resize(gs.players.size());
 		auto carItr = arena->_cars.begin();
 		for (int i = 0; i < gs.players.size(); i++, carItr++) {
 			auto& player = gs.players[i];

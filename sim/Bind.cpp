@@ -409,6 +409,11 @@ NB_MODULE(_sim, m) {
 		.def("getRewardViz", &GetRewardViz, "gameIdx"_a = 0)
 		.def("getRenderState", &GetRenderState, "gameIdx"_a = 0)
 		.def("getBallPred", &GetBallPred, "gameIdx"_a = 0)
+		.def("setRewardWeight", [](PyEnvSet& e, int rewardIdx, float weight) {
+			if (rewardIdx < 0 || rewardIdx >= (int)e.rewards[0].size())
+				RG_ERR_CLOSE("setRewardWeight(): no reward " << rewardIdx << " (have " << e.rewards[0].size() << ")");
+			e.SetRewardWeight(rewardIdx, weight);
+		})
 		.def_prop_ro("rewardNames", [](PyEnvSet& e) {
 			std::vector<std::string> names;
 			for (auto& weighted : e.rewards[0])

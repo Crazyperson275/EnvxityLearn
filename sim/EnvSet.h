@@ -130,5 +130,12 @@ struct EnvSetConfig {
 		void Sync() { g_ThreadPool.WaitUntilDone(); }
 		void ResetArena(int index);
 		void Reset();
+
+		// Sets one reward's weight in every arena (reward lists are index-aligned
+		// across arenas, checked at construction). Used by the Python reward scheduler
+		void SetRewardWeight(int rewardIdx, float weight) {
+			for (auto& arenaRewards : rewards)
+				arenaRewards[rewardIdx].weight = weight;
+		}
 	};
 }

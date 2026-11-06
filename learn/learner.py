@@ -15,9 +15,12 @@ import torch
 
 import sim
 from .entropy import EntropyController, EntropyControllerConfig
+from .kl import KLController, KLControllerConfig
 from .metrics import Report, Wandb
 from .opponents import PastOpponentManager
 from .ppo import PPO, PPOConfig
+from .rewardschedule import RewardScheduler
+from .transfer import transferLoad
 from .versions import PolicyVersions, SkillTrackerConfig
 
 
@@ -70,8 +73,29 @@ class LearnerConfig:
     # aren't trained on, so trained steps per iteration drop by about half this fraction
     pastOpponentChance: float = 0
 
+    # Truncates every game's first episode at a random step when a fresh EnvSet is
+    # made, spreading episode phases (all arenas start synchronized and near-constant
+    # episode lengths keep whole waves of them terminating on the same step forever,
+    # which makes collect() overshoot timestepsPerIteration by up to a full wave)
+    staggerFirstEpisodes: bool = True
+
+    # Reward weight schedules: {rewardName: (startWeight, endWeight, endSteps)},
+    # linear over totalTimesteps, held at endWeight afterwards. Names come from the
+    # reward classes (ZeroSumReward passes through to the wrapped reward) and unknown
+    # names are a startup error. Empty = weights stay whatever makeEnv set
+    rewardSchedules: dict = field(default_factory=dict)
+
     # Adapts ppo.entropyScale each iteration to track a scheduled entropy target
     entropyController: EntropyControllerConfig = field(default_factory=EntropyControllerConfig)
+
+    # Adapts the LR each iteration to hold Mean KL Divergence at klTarget,
+    # as a bounded multiplier on top of the decay-scheduled LR
+    klController: KLControllerConfig = field(default_factory=KLControllerConfig)
+
+    # Warm-start a fresh run with a previous model's weights (path to a models.pt or
+    # its checkpoint folder, relative paths resolve from the project folder).
+    # Weights only - optimizer/schedules/stats all start fresh. Ignored when resuming
+    transferFrom: str = ""
 
     sendMetrics: bool = True  # wandb
     metricsProjectName: str = "rlmind"
@@ -112,6 +136,7 @@ displayRows = [
     "Explained Variance",
     "Policy LR",
     "-LR Decay Factor",
+    "-KL LR Factor",
     "",
     "Policy Update Magnitude",
     "Critic Update Magnitude",
@@ -163,6 +188,7 @@ class Learner:
         self.envSet = sim.EnvSet(
             [makeEnv(i) for i in range(cfg.numGames)], cfg.tickSkip, cfg.actionDelay, cfg.addRewardsToMetrics,
             vizRewards=cfg.renderMode or cfg.vizRewards)
+        self.rewardScheduler = RewardScheduler(cfg.rewardSchedules, self.envSet) if cfg.rewardSchedules else None
 
         print("\tMaking PPO learner...")
         self.ppo = PPO(
@@ -186,10 +212,33 @@ class Learner:
         if cfg.entropyController.enabled:
             self.entropyController = EntropyController(cfg.entropyController, cfg.ppo)
 
+        # Same deal: restores the saved factor after load()
+        self.klController = None
+        if cfg.klController.enabled:
+            self.klController = KLController(cfg.klController)
+
         if cfg.checkpointFolder:
             self.load()
             if self.versions:
                 self.versions.load(self.totalTimesteps)
+
+        # Weight-only warm start; a resumed checkpoint takes precedence, and it must
+        # happen before makeActor() so any CUDA graph captures the transferred weights
+        if cfg.transferFrom:
+            if self.totalTimesteps > 0:
+                print("Learner: resumed a checkpoint, ignoring transferFrom")
+            else:
+                path = cfg.transferFrom
+                if not os.path.isabs(path):
+                    path = os.path.join(projectFolder, path)
+                print(f"Learner: transferring weights from \"{path}\"")
+                transferLoad(self.ppo, path)
+                print(" > Weights only: optimizer, schedules and step counters are fresh")
+
+        # Right after load(), so render mode and the first collection both see the
+        # weights matching the current step count
+        if self.rewardScheduler:
+            self.rewardScheduler.apply(self.totalTimesteps)
 
         self.metrics = None
         if cfg.sendMetrics:
@@ -210,6 +259,22 @@ class Learner:
         self.epLen = np.zeros(numPlayers, np.int64)
         self.truncNextObs = {}  # (absolute step, player): obs after the truncated step
         self.maxEpisodeLength = int(cfg.ppo.maxEpisodeDuration * (120 / cfg.tickSkip))
+        # All arenas reset at construction, and episode lengths are near-constant
+        # (e.g. every NoTouch truncation fires on the exact same step), so whole
+        # waves of arenas terminate together forever. collect() can only exit when
+        # completed crosses its target, and it only crosses inside a wave, so every
+        # iteration collects a full wave of extra steps (measured 2.15x the target).
+        # Truncating each game's first episode at a random step spreads the episode
+        # phases permanently; the normal truncation machinery bootstraps those cuts,
+        # and each game's arena re-randomizes on the next reset().
+        # Keyed by global step number, because the phases outlive the first iteration.
+        self.staggerSchedule = {}
+        if cfg.staggerFirstEpisodes:
+            for game, phase in enumerate(self.rng.integers(1, self.maxEpisodeLength + 1, len(starts))):
+                self.staggerSchedule.setdefault(int(phase), []).append(game)
+        else:
+            self.staggerSchedule = None
+        self.staggerStep = 0
         self.renderSave = None
         self.actor = self.ppo.makeActor(numPlayers, self.envSet.obsSize, self.envSet.numActions)
 
@@ -253,6 +318,16 @@ class Learner:
             t = time.perf_counter()
             envSet.stepSecondHalf(actions)
             envTime += time.perf_counter() - t
+
+            # Truncate first episodes at their staggered phases (writes through the
+            # C++ view, so reset() re-randomizes the arena on the next loop pass)
+            if self.staggerSchedule is not None:
+                self.staggerStep += 1
+                for game in self.staggerSchedule.pop(self.staggerStep, ()):
+                    if envSet.terminals[game] == 0:
+                        envSet.terminals[game] = 2
+                if not self.staggerSchedule:
+                    self.staggerSchedule = None
 
             if self.stepCallback and random.random() <= 0.25:
                 self.stepCallback(envSet, report)
@@ -336,7 +411,10 @@ class Learner:
         report = Report()
 
         # Before collect/learn, so this iteration trains at the LR matching totalTimesteps
-        self.ppo.applyLRDecay(self.totalTimesteps, report)
+        self.ppo.applyLRDecay(self.totalTimesteps, report,
+                              self.klController.factor if self.klController else 1)
+        if self.rewardScheduler:
+            self.rewardScheduler.apply(self.totalTimesteps, report)
 
         collectStart = time.perf_counter()
         stepsCollected = self.collect(report)
@@ -423,6 +501,8 @@ class Learner:
             self.versions.onIteration(report, self.totalTimesteps, prevTimesteps)
         if self.opponents:
             self.opponents.refresh(report)
+        if self.klController:
+            self.klController.onIteration(report)
         if self.entropyController:
             self.entropyController.onIteration(report, self.totalTimesteps)
         return report, prevTimesteps
@@ -547,6 +627,8 @@ class Learner:
             self.versions.save()
         if self.entropyController:
             stats["entropyController"] = self.entropyController.state()
+        if self.klController:
+            stats["klController"] = self.klController.state()
         with open(os.path.join(folder, "stats.json"), "w") as f:
             json.dump(stats, f, indent=4)
         # Written last and renamed into place, so render mode never reads half a file
@@ -580,4 +662,6 @@ class Learner:
             self.versions.curRatings = stats["skillRatings"]
         if self.entropyController and "entropyController" in stats:
             self.entropyController.loadState(stats["entropyController"])
+        if self.klController and "klController" in stats:
+            self.klController.loadState(stats["klController"])
         print(" > Done.")

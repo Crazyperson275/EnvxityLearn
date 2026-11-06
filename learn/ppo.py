@@ -237,17 +237,18 @@ class PPO:
                 group["lr"] = lrs[name]
 
     # Called once per iteration; clamps to [0, 1] so pre-start runs at full LR
-    # and past-the-end holds the decayed LR
-    def applyLRDecay(self, totalTimesteps, report=None):
+    # and past-the-end holds the decayed LR. lrFactor (the KL controller's output)
+    # multiplies on top, so it still applies when decay is off
+    def applyLRDecay(self, totalTimesteps, report=None, lrFactor=1):
         cfg = self.cfg
-        if not cfg.lrDecaySteps:
-            return
-        progress = min(1.0, max(0.0, (totalTimesteps - cfg.lrDecayStartSteps) / cfg.lrDecaySteps))
-        factor = 1 + (cfg.lrDecayFactor - 1) * progress
-        policyLR, criticLR = cfg.policyLR * factor, cfg.criticLR * factor
+        decay = 1
+        if cfg.lrDecaySteps:
+            progress = min(1.0, max(0.0, (totalTimesteps - cfg.lrDecayStartSteps) / cfg.lrDecaySteps))
+            decay = 1 + (cfg.lrDecayFactor - 1) * progress
+        policyLR, criticLR = cfg.policyLR * decay * lrFactor, cfg.criticLR * decay * lrFactor
         self.setLearningRates(policyLR, criticLR, verbose=False)
         if report is not None:
-            report["LR Decay Factor"] = factor
+            report["LR Decay Factor"] = decay
             report["Policy LR"] = policyLR
             report["Critic LR"] = criticLR
 
