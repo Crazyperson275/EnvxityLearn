@@ -38,7 +38,9 @@ class Report:
             if name not in self.data:
                 continue
             prefix = (" " * (indent - 1) * 3 + " - ") if indent else ""
-            lines.append(f"{prefix}{name}: {numToStr(self.data[name])}")
+            val = self.data[name]
+            # String rows (e.g. "Opponent Versions") display as-is, numbers get formatted
+            lines.append(f"{prefix}{name}: {val if isinstance(val, str) else numToStr(val)}")
         print("\n".join(lines) + "\n" * 4, flush=True)
 
 

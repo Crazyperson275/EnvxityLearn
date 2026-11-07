@@ -82,6 +82,13 @@ def main():
 
     if os.environ.get("RLMIND_NO_STAGGER"):
         cfg.staggerFirstEpisodes = False
+    overlap = not os.environ.get("RLMIND_NO_OVERLAP")
+    cfg.overlapCollectAndLearn = overlap
+
+    if os.environ.get("RLMIND_TEST_REFRESH"):
+        # Forces a new policy version every iteration, so the overlapped mode's
+        # collector-side opponent actor rebuild (CUDA graph capture mid-learn) runs
+        cfg.tsPerVersion = 1
 
     learner = Learner(makeEnv, cfg)
 
@@ -130,9 +137,8 @@ def main():
     learner.envSet = envSetProxy
     learner.actor = timed("actor(total)", learner.actor)
     if learner.opponents is not None:
-        oppActor = learner.opponents.actor
-        if oppActor is not None:
-            learner.opponents.actor = timed("oppActor(total)", oppActor)
+        for group in learner.opponents.groups:
+            group.actor = timed("oppActor(total)", group.actor)
     extractSizes = []
     origTakeEpisodes = learner.takeEpisodes
 
@@ -149,17 +155,11 @@ def main():
 
     obsProp = envSetProxy.obs
     print(f"\nnumPlayers={learner.envSet.numPlayers} obsSize={learner.envSet.obsSize} "
-          f"numActions={learner.envSet.numActions} threads={sim.__dict__.get('_sim', None) is not None}\n")
+          f"numActions={learner.envSet.numActions} overlap={overlap}\n")
 
     reports = []
-    for i in range(numIter):
-        timers.clear()
-        counts.clear()
-        t = time.perf_counter()
-        report, _ = learner.iteration()
-        total = time.perf_counter() - t
-        reports.append((report, total))
 
+    def dumpIteration(i, report, total):
         print(f"--- iteration {i}: total {total:.3f}s ---")
         for key in ("Collection Time", "Inference Time", "Env Step Time",
                     "Consumption Time", "GAE Time", "PPO Learn Time",
@@ -172,6 +172,37 @@ def main():
             # All extracted rows get trained: the last batch absorbs the remainder
             print(f"  [extracted/trained rows] {extractSizes[-1]}")
         print()
+
+    if not overlap:
+        for i in range(numIter):
+            timers.clear()
+            counts.clear()
+            t = time.perf_counter()
+            report, _ = learner.iteration()
+            total = time.perf_counter() - t
+            reports.append((report, total))
+            dumpIteration(i, report, total)
+    else:
+        # Overlapped path: run the real start() loop, stop after numIter by capping
+        # presentIteration; per-iteration total = wall time since the previous one
+        done = [0]
+        lastWall = [time.perf_counter()]
+        origPresent = learner.presentIteration
+
+        def presentLimited(report, prevTimesteps):
+            origPresent(report, prevTimesteps)
+            now = time.perf_counter()
+            total = now - lastWall[0]
+            lastWall[0] = now
+            reports.append((report, total))
+            dumpIteration(done[0], report, total)
+            done[0] += 1
+            timers.clear()  # collector-thread timers sum between presentations
+            counts.clear()
+            return done[0] >= numIter
+
+        learner.presentIteration = presentLimited
+        learner.start(None)
 
     # Phase summary over the last run
     print("=== last-iteration phase summary ===")

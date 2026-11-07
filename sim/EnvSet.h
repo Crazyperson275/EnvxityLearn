@@ -50,6 +50,11 @@ struct EnvSetConfig {
 		std::vector<std::vector<float>> lastRewards; // Only from the first arena
 		std::vector<uint8_t> terminals;
 
+		// Per-arena: all obs rows written since the consumer last looked are finite.
+		// Written by whichever job last built that arena's obs (step or reset), so
+		// no locking needed; Python checks .all() instead of scanning the obs buffer
+		std::vector<uint8_t> obsFinite;
+
 		std::vector<int> arenaPlayerStartIdx = {};
 
 		void Resize(std::vector<Arena*>& arenas) {
@@ -64,6 +69,7 @@ struct EnvSetConfig {
 			rewards.resize(numPlayers);
 			lastRewards.resize(arenas.size());
 			terminals.resize(arenas.size());
+			obsFinite.resize(arenas.size(), 1);
 		}
 	};
 

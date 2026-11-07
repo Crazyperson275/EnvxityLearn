@@ -425,7 +425,9 @@ class GraphedActor:
         torch.cuda.current_stream().wait_stream(stream)
 
         self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):
+        # thread_local: captures may run on the collector thread while the learner
+        # thread issues its own kernels (default "global" mode forbids that)
+        with torch.cuda.graph(self.graph, capture_error_mode="thread_local"):
             self.actions, self.logProbs = self.run()
 
     def run(self):

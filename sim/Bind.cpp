@@ -401,6 +401,10 @@ NB_MODULE(_sim, m) {
 		.def_prop_ro("terminals", [](PyEnvSet& e) {
 			return View(e.state.terminals, { e.state.terminals.size() });
 		}, nb::rv_policy::reference_internal)
+		// Per-arena flag: false when that arena's obs builder produced a NaN/inf
+		.def_prop_ro("obsFinite", [](PyEnvSet& e) {
+			return View(e.state.obsFinite, { e.state.obsFinite.size() });
+		}, nb::rv_policy::reference_internal)
 		.def_prop_ro("arenaPlayerStartIdx", [](PyEnvSet& e) {
 			return View(e.state.arenaPlayerStartIdx, { e.state.arenaPlayerStartIdx.size() });
 		}, nb::rv_policy::reference_internal)

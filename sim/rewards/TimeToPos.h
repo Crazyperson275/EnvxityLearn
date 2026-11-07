@@ -214,7 +214,9 @@ namespace RLGC {
 		Vec toTarget = target - car.pos;
 		float height = toTarget.z;
 		float groundDist = toTarget.Length2D();
-		if (groundDist <= 0 && height <= 0)
+
+		// Already within reach of the target: touching right now
+		if (toTarget.Length() <= reachRadius)
 			return 0;
 
 		const float INV_L3 = 1.f / (toTarget.Length() + FLT_EPSILON);
@@ -240,7 +242,9 @@ namespace RLGC {
 					rotTime = 1.5f; // pointing straight up/down: assume a slow turnaround
 				}
 			}
-			groundT = timeToPos(groundDist, vel, rotTime, (int)car.boost, maxTime);
+			// The car only needs to get within reachRadius of the target (nose contact
+			// with the ball), not drive its center all the way to the target position
+			groundT = timeToPos(RS_MAX(groundDist - reachRadius, 0.f), vel, rotTime, (int)car.boost, maxTime);
 		}
 
 		// Ground route wins whenever the target is touchable without leaving the ground:

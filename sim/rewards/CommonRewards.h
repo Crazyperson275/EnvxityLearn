@@ -316,11 +316,17 @@ namespace RLGC {
 			return predSamples[i];
 		}
 
-		// Earliest time (seconds) the player can possess the ball along its predicted path.
-		// cap: a time already known to be at or below this player's result. Sweeping with
-		// best initialized to cap returns the true time whenever it beats the cap, and
-		// something >= cap otherwise (the simulators early-out), so a caller computing a
-		// minimum gets the exact same value while doing far less work
+		// Earliest time (seconds) the player can touch the ball along its predicted path.
+		// A touch at sample time T means the car gets within BALL_TOUCH_REACH of the
+		// ball's position B(T) by time T (the ball is there then; arriving early is
+		// fine, it waits). The scan finds the FIRST sample satisfying that - later
+		// samples can only touch later - then refines the meeting between the previous
+		// sample and this one. Samples the car can't reach in time contribute nothing:
+		// by the time the car arrives, the ball has already moved on. Balls that outrun
+		// the car return cap/unreachable.
+		// cap: a time already known to be at or below this player's result. Returns the
+		// true time whenever it beats the cap, and the cap otherwise, so a caller
+		// computing a minimum gets the exact value while doing far less work
 		float TimeToBall(const Player& player, float cap = 9999.f) {
 			const float secondsPerTick = 1.0f / 120.0f;
 			// Ball radius + car nose: contact happens at roughly this center distance
@@ -335,18 +341,20 @@ namespace RLGC {
 			car.canDoubleJump = player.HasFlipOrJump();
 
 			float best = RS_MIN(9999.f, cap);
+			float prevSampleTime = 0.f;
 			for (int i = 0; i < NUM_SAMPLES; i++) {
 				float sampleTime = SAMPLE_TICKS[i] * secondsPerTick;
-				// Every sample returns at least its own sample time, so once the best is
-				// at or below the next one, nothing further can improve it
-				if (i > 0 && best <= sampleTime)
+				// Any later touch is after prevSampleTime: once the cap is at or below
+				// that, nothing further can beat it
+				if (i > 0 && best <= prevSampleTime)
 					break;
 
 				const BallState& ballPredState = GetPredSample(i);
 
+				// A touch at sampleTime requires arriving at the ball's position by then.
+				// The lower bound on the arrival already being past sampleTime means the
+				// ball is gone before the car could possibly get there: skip
 				if (i > 0) {
-					// Lower bound on this sample's estimate, so the expensive timeToPos3D
-					// simulation only runs for samples that could actually improve the best
 					Vec toBall = ballPredState.pos - car.pos;
 					float gap = toBall.Length() - BALL_TOUCH_REACH;
 
@@ -386,16 +394,30 @@ namespace RLGC {
 						}
 					}
 
-					if (RS_MAX(bound, sampleTime) >= best)
+					if (bound > sampleTime) {
+						prevSampleTime = sampleTime;
 						continue;
+					}
 				}
 
-				// Capped at the best so far: a chase that hasn't arrived by then can only
-				// return a time >= best, so the min-of-samples result is unchanged
-				float reach = timeToPos3D(car, ballPredState.pos, BALL_TOUCH_REACH, best);
-				float time = RS_MAX(reach, sampleTime); // Can't have it before the ball gets there
-				if (time < best)
-					best = time;
+				// Capped at sampleTime: past it the car has failed to touch the ball here
+				float reach = timeToPos3D(car, ballPredState.pos, BALL_TOUCH_REACH, sampleTime);
+				if (reach <= sampleTime) {
+					// The car beats the ball here: the true meeting is at or before
+					// sampleTime. Refine between the previous sample and this one where
+					// the chase catches up (r(T) = T)
+					float lo = (reach <= prevSampleTime) ? 0.f : prevSampleTime;
+					float hi = sampleTime;
+					while (hi - lo > 2.f / 120.f) {
+						float mid = 0.5f * (lo + hi);
+						Vec midPos = bpt->GetBallStateForTime(mid).pos; // mid is in seconds
+						float r = timeToPos3D(car, midPos, BALL_TOUCH_REACH, mid);
+						if (r <= mid) hi = mid; else lo = mid;
+					}
+					best = RS_MIN(best, hi);
+					break;
+				}
+				prevSampleTime = sampleTime;
 			}
 
 			return best;

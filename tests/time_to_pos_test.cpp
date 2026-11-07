@@ -330,7 +330,11 @@ static Result Rollout(const Case& c, float* velBefore = nullptr, float* velAfter
 	st.isOnGround = true;
 	car->SetState(st);
 
-	const float TARGET_Y = SPAWN_Y + c.dist;
+	// Within-reach truth: the estimator counts a target as reached when the car gets
+	// within BALL_TOUCH_REACH (150) of it. For a ground-level ball that's a horizontal
+	// distance of sqrt(150^2 - 76^2) ~ 129 (ball center at z~93, car center at z~17)
+	const float GROUND_REACH = std::sqrt(150.f * 150.f - 76.f * 76.f);
+	const float TARGET_Y = SPAWN_Y + c.dist - GROUND_REACH;
 	const float TICK = 1 / 120.f;
 	const int FLIP_START_TICK = (int)std::ceil(c.rotTime * 120);
 	const int MAX_TICKS = 60 * 120;

@@ -1,4 +1,5 @@
 #include "EnvSet.h"
+#include <cmath>
 #include  "rewards/ZeroSumReward.h"
 
 template<bool RLGC::PlayerEventState::* DATA_VAR>
@@ -312,10 +313,14 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 			// Update observations
 			{
 				thread_local FList obsScratch;
+				bool finite = true;
 				for (int i = 0; i < gs.players.size(); i++) {
 					obsBuilders[arenaIdx]->BuildObsInto(gs.players[i], gs, obsScratch);
+					for (float v : obsScratch)
+						finite &= std::isfinite(v);
 					state.obs.Set(playerStartIdx + i, obsScratch);
 				}
+				state.obsFinite[arenaIdx] = finite;
 			}
 
 			// Update action masks
@@ -363,16 +368,20 @@ void RLGC::EnvSet::ResetArena(int index) {
 	int playerStartIdx = state.arenaPlayerStartIdx[index];
 	thread_local FList obsScratch;
 	thread_local std::vector<uint8_t> maskScratch;
+	bool finite = true;
 	for (int i = 0; i < newState.players.size(); i++) {
 
 		// Update obs
 		obsBuilders[index]->BuildObsInto(newState.players[i], newState, obsScratch);
+		for (float v : obsScratch)
+			finite &= std::isfinite(v);
 		state.obs.Set(playerStartIdx + i, obsScratch);
 
 		// Update action mask
 		actionParsers[index]->GetActionMaskInto(newState.players[i], newState, maskScratch);
 		state.actionMasks.Set(playerStartIdx + i, maskScratch);
 	}
+	state.obsFinite[index] = finite;
 
 	// Remove previous state
 	state.prevGameStates[index].MakeEmpty();

@@ -65,7 +65,10 @@ class PolicyVersions:
         return ratings.setdefault(mode, self.skill.initialRating)
 
     def add(self, timesteps):
-        self.versions.append({"timesteps": timesteps, "models": self.ppo.copyPolicy(), "ratings": dict(self.curRatings)})
+        # winRate/games: the live agent's head-to-head vs this snapshot (PFSP;
+        # None = unmeasured, the PastOpponentManager fills them in as games finish)
+        self.versions.append({"timesteps": timesteps, "models": self.ppo.copyPolicy(),
+                              "ratings": dict(self.curRatings), "winRate": None, "games": 0})
         self.versions.sort(key=lambda v: v["timesteps"])
         del self.versions[:-self.learner.cfg.maxOldVersions]
 
@@ -160,7 +163,8 @@ class PolicyVersions:
             torch.save({name: model.state_dict() for name, model in version["models"].items()}, path + ".tmp")
             os.replace(path + ".tmp", path)
             with open(os.path.join(folder, "stats.json.tmp"), "w") as f:
-                json.dump({"skillRatings": version["ratings"]}, f, indent=4)
+                json.dump({"skillRatings": version["ratings"], "winRate": version["winRate"],
+                           "games": version["games"]}, f, indent=4)
             os.replace(os.path.join(folder, "stats.json.tmp"), os.path.join(folder, "stats.json"))
 
     def load(self, curTimesteps):
@@ -191,7 +195,11 @@ class PolicyVersions:
                 for modelName, model in version["models"].items():
                     model.load_state_dict(state[modelName])
                 with open(os.path.join(folder, "stats.json")) as f:
-                    version["ratings"] = json.load(f)["skillRatings"]
+                    state = json.load(f)
+                version["ratings"] = state["skillRatings"]
+                # Older saves predate PFSP; missing win-rate data just means unmeasured
+                version["winRate"] = state.get("winRate")
+                version["games"] = state.get("games", 0)
             except Exception as e:
                 # Corrupt/half-written file or an old architecture; loud, but it can
                 # never load, so drop the version instead of blocking the whole run

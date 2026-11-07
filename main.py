@@ -22,7 +22,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 0.75),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 0.25),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -39,9 +39,9 @@ def makeEnv(idx):
     env.obsBuilder = sim.AdvancedObs()
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.2),
+        (sim.KickoffMutator(), 0.6),
         (sim.RandomMutator(True, True, False), 0.4),
-        (sim.RandomMutator(True, True, True), 0.4)
+        #(sim.RandomMutator(True, True, True), 0.4)
 
     ])
     return env
@@ -78,7 +78,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 500_000
+    ts_itr = 1_000_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -87,12 +87,12 @@ def main():
     cfg.ppo.epochs = 1
 
     cfg.tsPerSave = 10_000_000
-    cfg.checkpointsToKeep = 200
+    cfg.checkpointsToKeep = 50
 
     # This is the scale for normalized entropy, it doesn't need changing if you add more actions
     # Starting point for the entropy controller below, it takes over from here
     cfg.ppo.entropyScale = 0.035
-    cfg.ppo.gaeGamma = 0.99
+    cfg.ppo.gaeGamma = 0.997
     cfg.ppo.policyLR = 1e-4
     cfg.ppo.criticLR = 2e-4
 
@@ -112,7 +112,8 @@ def main():
     # it down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
     ent.enabled = True
-
+    ent.targetStart = 0.5
+    ent.targetEnd = 0.5
 
     cfg.skillTracker.enabled = True
 
@@ -135,19 +136,26 @@ def main():
     # 25% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~12.5%
-    cfg.pastOpponentChance = 0.1
+    cfg.pastOpponentChance = 0.2
+    cfg.tsPerVersion = 100_000_000
+    cfg.maxOldVersion = 64
 
-    # Reward weight schedules: {name: (start, end, endSteps)} - linear over total
-    # timesteps, held at end afterwards. Names pass through ZeroSumReward to the
-    # wrapped reward class; the start weight replaces the makeEnv weight from step 0,
-    # so makeEnv's weights are just the no-schedule defaults. The reward viz panel (R)
-    # tracks live weights, and each weight lands in wandb as "Reward Weight/<name>"
+    # PFSP: the past-opponent version is now sampled by priority from the agent's
+    # tracked win rate against each saved version (measured from these games as they
+    # run) instead of uniformly - competitive versions dominate the rotation while
+    # dominated ones fade out. See PFSPConfig for the knobs
+    cfg.pfsp.enabled = True
+    cfg.pfsp.numOpponents = 8
+
+    cfg.overlapCollectAndLearn = False
+
+    # Reward weight schedules: {name: (start, end, startSteps, endSteps)} 
     # cfg.rewardSchedules = {
     #     "WavedashReward": (100, 0, 5_000_000_000),        # fade the shaping out
     #     "KickoffProximityReward": (6, 1, 5_000_000_000),  # keep a floor of it
     # }
     cfg.rewardSchedules = {
-        "PossessionReward": (0.75, 0.25, 5_000_000_000),  # keep a floor of it"
+        #"PossessionReward": (0.75, 0.25, 5_000_000_000),  # keep a floor of it"
     }
 
     cfg.sendMetrics = True  # wandb
