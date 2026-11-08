@@ -142,6 +142,7 @@ struct Result {
 struct Case3D {
 	float dist, targetZ, vel;
 	int boost;
+	float yawDeg = 0; // spawn facing yawed off the target direction (0 = facing it)
 };
 
 // Ball-radius + car-nose contact distance, same as TimeToBall uses
@@ -175,10 +176,11 @@ static float Rollout3D(const Case3D& c, bool aerial, bool trace = false) {
 	}
 
 	const float SPAWN_Y = SpawnYFor3D(c.dist);
+	const float YAW = c.yawDeg * (3.14159265f / 180.f);
 	Car* car = arena->AddCar(Team::BLUE);
 	CarState st;
 	st.pos = { 0, SPAWN_Y, RLConst::CAR_SPAWN_REST_Z };
-	st.rotMat = RotMat::LookAt({ 0, 1, 0 }, { 0, 0, 1 });
+	st.rotMat = RotMat::LookAt(Vec(std::sin(YAW), std::cos(YAW), 0), { 0, 0, 1 });
 	st.vel = { 0, c.vel, 0 };
 	st.boost = (float)c.boost;
 	st.isOnGround = true;
@@ -235,9 +237,10 @@ static float Rollout3D(const Case3D& c, bool aerial, bool trace = false) {
 			// Drive route: just throttle + boost toward the floor projection
 			ctl.boost = s.boost > 0;
 		} else if (!jumpStarted) {
-			// Ground run: full send, jump after the shared delay
+			// Ground run: full send, jump after the shared delay once roughly facing
+			// (mirrors the estimator's yaw-extended run for off-facing cars)
 			ctl.boost = s.boost > 0;
-			if (tick == AERIAL_JUMP_DELAY) {
+			if (tick >= AERIAL_JUMP_DELAY && std::abs(yawErr) < 0.26f) {
 				jumpStarted = true;
 				jumpHoldLeft = JUMP_SUSTAIN_TICKS;
 			}
@@ -364,11 +367,11 @@ static Result Rollout(const Case& c, float* velBefore = nullptr, float* velAfter
 		if (c.useFlip && t >= c.rotTime) {
 			int ft = tick - FLIP_START_TICK;
 			if (ft == 0) {
-				// Same policy as the estimator: decide from the speed when facing the target.
-				// The whole jump is skipped when it won't pay off - an airborne car can't
-				// brake or use wheel throttle, so a doomed flip attempt would poison the run.
-				flipOK = RLGC::DriveEstimator::ShouldFlip(car->GetState().vel.y);
-			}
+					// Same policy as the estimator: decide from the speed when facing the target.
+					// The whole jump is skipped when it won't pay off - an airborne car can't
+					// brake or use wheel throttle, so a doomed flip attempt would poison the run.
+					flipOK = RLGC::DriveEstimator::ShouldFlip(car->GetState().vel.y, car->GetState().boost);
+				}
 			if (flipOK) {
 				if (ft >= 0 && ft < 3) {
 					ctl.jump = true; // hold the jump
@@ -459,6 +462,246 @@ struct Stats {
 		}
 	}
 };
+
+// ---------------------------------------------------------------------------
+// Suite 5 harness: off-facing ground chase. The car spawns yawed off the target
+// direction and must turn before it can boost/dodge. Truth policy mirrors the
+// estimator: steer to face, throttle along the nose (brake only once facing and
+// moving away), boost/dodge only once facing
+// ---------------------------------------------------------------------------
+struct Case5 {
+	float dist, vel, yawDeg;
+	int boost;
+	bool useFlip;
+};
+
+static float RolloutOffFacing(const Case5& c) {
+	Arena* arena = Arena::Create(GameMode::SOCCAR);
+	BallState ballState;
+	ballState.pos = { 0, -20000, 2000 };
+	arena->ball->SetState(ballState);
+	for (BoostPad* pad : arena->GetBoostPads()) {
+		BoostPadState s;
+		s.isActive = false;
+		s.cooldown = 1;
+		pad->SetState(s);
+	}
+
+	const float SPAWN_Y = SpawnYFor(c.dist);
+	const float YAW = c.yawDeg * (3.14159265f / 180.f);
+	Vec fwd = Vec(std::sin(YAW), std::cos(YAW), 0);
+	Car* car = arena->AddCar(Team::BLUE);
+	CarState st;
+	st.pos = { 0, SPAWN_Y, RLConst::CAR_SPAWN_REST_Z };
+	st.rotMat = RotMat::LookAt(fwd, { 0, 0, 1 });
+	st.vel = fwd * c.vel;
+	st.boost = (float)c.boost;
+	st.isOnGround = true;
+	car->SetState(st);
+
+	const Vec TARGET{ 0, SPAWN_Y + c.dist, RLConst::CAR_SPAWN_REST_Z };
+	const float TICK = 1 / 120.f;
+	const int MAX_TICKS = 60 * 120;
+
+	float prevDist = TARGET.Dist(st.pos);
+	float arrival = -1;
+	int flipTick = -1;
+
+	for (int tick = 0; tick < MAX_TICKS; tick++) {
+		for (BoostPad* pad : arena->GetBoostPads()) {
+			if (pad->GetState().isActive) {
+				BoostPadState s;
+				s.isActive = false;
+				s.cooldown = 1;
+				pad->SetState(s);
+			}
+		}
+
+		CarState s = car->GetState();
+		Vec toT = TARGET - s.pos;
+		float l3 = toT.Length();
+		if (l3 <= 150 && l3 < prevDist) {
+			float frac = (prevDist - 150) / (prevDist - l3);
+			arrival = tick * TICK - TICK + TICK * frac;
+			break;
+		}
+		prevDist = l3;
+
+		Vec dir = toT * (1.f / (l3 + FLT_EPSILON));
+		float yawErr = std::atan2(dir.Dot(s.rotMat.right), dir.Dot(s.rotMat.forward) + FLT_EPSILON);
+
+		CarControls& ctl = car->controls;
+		ctl.throttle = 1;
+		ctl.steer = std::clamp(3.f * yawErr, -1.f, 1.f);
+		ctl.yaw = 0;
+		ctl.pitch = 0;
+		ctl.jump = false;
+		ctl.boost = false;
+
+		if (std::abs(yawErr) < 0.15f) {
+			ctl.boost = s.boost > 0;
+			if (Vec(s.vel.x, s.vel.y, 0).Dot(dir) < -10)
+				ctl.throttle = -1; // facing and moving away: brake, like the model
+			if (c.useFlip && flipTick < 0 && DriveEstimator::ShouldFlip(s.vel.Length(), s.boost))
+				flipTick = tick;
+			if (flipTick >= 0) {
+				int ft = tick - flipTick;
+				if (ft >= 0 && ft < 3)
+					ctl.jump = true;
+				else if (ft == DODGE_PRESS_TICK) {
+					ctl.jump = true;
+					ctl.pitch = forwardDodgePitch;
+				}
+			}
+		}
+
+		arena->Step();
+	}
+
+	delete arena;
+	return arrival;
+}
+
+// Prediction for Suite 5. oldStyle reproduces the pre-fix rotation formula
+// (rotTime = ang / (v*k(v)), infinite as v -> 0) on the same engine
+static float PredOffFacing(const Case5& c, bool oldStyle) {
+	const float YAW = c.yawDeg * (3.14159265f / 180.f);
+	Vec fwd = Vec(std::sin(YAW), std::cos(YAW), 0);
+	EstimateCar car;
+	car.pos = { 0, SpawnYFor(c.dist), RLConst::CAR_SPAWN_REST_Z };
+	car.vel = fwd * c.vel;
+	car.forward = fwd;
+	car.boost = (float)c.boost;
+	car.airborne = false;
+	car.canDoubleJump = true;
+	Vec target{ 0, SpawnYFor(c.dist) + c.dist, RLConst::CAR_SPAWN_REST_Z };
+	if (oldStyle) {
+		Vec toT = target - car.pos;
+		Vec flatDir = toT.To2D();
+		flatDir /= flatDir.Length2D();
+		float velToward = car.vel.Dot(flatDir);
+		float ang = std::abs(std::acos(std::clamp(fwd.Dot(flatDir), -1.f, 1.f)));
+		float rotTime = ang / (computeTurningRate(car.vel.Length()) + FLT_EPSILON);
+		return timeToPos(RS_MAX(toT.Length2D() - 150.f, 0.f), velToward, rotTime, c.boost);
+	}
+	return timeToPos3D(car, target, 150);
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6 harness: spawned airborne (post-dodge style). Falls ballistically -
+// no input, matching the estimator's land-then-drive assumption - then drives,
+// boosts and dodges to the ball like the ground policy
+// ---------------------------------------------------------------------------
+struct Case6 {
+	float dist, spawnZ, vz, vel;
+	int boost;
+};
+
+static float RolloutAirborne(const Case6& c) {
+	Arena* arena = Arena::Create(GameMode::SOCCAR);
+	BallState ballState;
+	ballState.pos = { 0, -20000, 2000 };
+	arena->ball->SetState(ballState);
+	for (BoostPad* pad : arena->GetBoostPads()) {
+		BoostPadState s;
+		s.isActive = false;
+		s.cooldown = 1;
+		pad->SetState(s);
+	}
+
+	const float SPAWN_Y = SpawnYFor3D(c.dist);
+	Car* car = arena->AddCar(Team::BLUE);
+	CarState st;
+	st.pos = { 0, SPAWN_Y, c.spawnZ };
+	st.rotMat = RotMat::LookAt({ 0, 1, 0 }, { 0, 0, 1 });
+	st.vel = { 0, c.vel, c.vz };
+	st.boost = (float)c.boost;
+	st.isOnGround = false;
+	car->SetState(st);
+
+	const Vec TARGET{ 0, SPAWN_Y + c.dist, 93 }; // rolling-ball height
+	const float TICK = 1 / 120.f;
+	const int MAX_TICKS = 60 * 120;
+
+	float prevDist = TARGET.Dist(st.pos);
+	float arrival = -1;
+	bool landed = false;
+	int flipTick = -1;
+
+	for (int tick = 0; tick < MAX_TICKS; tick++) {
+		for (BoostPad* pad : arena->GetBoostPads()) {
+			if (pad->GetState().isActive) {
+				BoostPadState s;
+				s.isActive = false;
+				s.cooldown = 1;
+				pad->SetState(s);
+			}
+		}
+
+		CarState s = car->GetState();
+		Vec toT = TARGET - s.pos;
+		float l3 = toT.Length();
+		if (l3 <= 150 && l3 < prevDist) {
+			float frac = (prevDist - 150) / (prevDist - l3);
+			arrival = tick * TICK - TICK + TICK * frac;
+			break;
+		}
+		prevDist = l3;
+
+		if (!landed) {
+			// Ballistic fall: no input until the wheels touch
+			if (s.isOnGround)
+				landed = true;
+			arena->Step();
+			continue;
+		}
+
+		Vec dir = toT * (1.f / (l3 + FLT_EPSILON));
+		float yawErr = std::atan2(dir.Dot(s.rotMat.right), dir.Dot(s.rotMat.forward) + FLT_EPSILON);
+
+		CarControls& ctl = car->controls;
+		ctl.throttle = 1;
+		ctl.steer = std::clamp(3.f * yawErr, -1.f, 1.f);
+		ctl.yaw = 0;
+		ctl.pitch = 0;
+		ctl.jump = false;
+		ctl.boost = false;
+
+		if (std::abs(yawErr) < 0.15f) {
+			ctl.boost = s.boost > 0;
+			if (Vec(s.vel.x, s.vel.y, 0).Dot(dir) < -10)
+				ctl.throttle = -1;
+			if (flipTick < 0 && DriveEstimator::ShouldFlip(s.vel.Length(), s.boost))
+				flipTick = tick;
+			if (flipTick >= 0) {
+				int ft = tick - flipTick;
+				if (ft >= 0 && ft < 3)
+					ctl.jump = true;
+				else if (ft == DODGE_PRESS_TICK) {
+					ctl.jump = true;
+					ctl.pitch = forwardDodgePitch;
+				}
+			}
+		}
+
+		arena->Step();
+	}
+
+	delete arena;
+	return arrival;
+}
+
+static float PredAirborne(const Case6& c) {
+	EstimateCar car;
+	car.pos = { 0, SpawnYFor3D(c.dist), c.spawnZ };
+	car.vel = { 0, c.vel, c.vz };
+	car.forward = { 0, 1, 0 };
+	car.boost = (float)c.boost;
+	car.airborne = true;
+	car.canDoubleJump = true;
+	Vec target{ 0, SpawnYFor3D(c.dist) + c.dist, 93 };
+	return timeToPos3D(car, target, 150);
+}
 
 // ---------------------------------------------------------------------------
 // Suites
@@ -655,7 +898,10 @@ int main(int argc, char** argv) {
 						float spawnY = SpawnYFor3D(dist);
 						(void)stDbg;
 						st.pos = { 0, spawnY, RLConst::CAR_SPAWN_REST_Z };
-						st.rotMat = RotMat::LookAt({ 0, 1, 0 }, { 0, 0, 1 });
+						{
+							float predYaw = c3.yawDeg * (3.14159265f / 180.f);
+							st.rotMat = RotMat::LookAt(Vec(std::sin(predYaw), std::cos(predYaw), 0), { 0, 0, 1 });
+						}
 						st.vel = { 0, vel, 0 };
 						st.boost = (float)boost;
 						st.isOnGround = true;
@@ -683,6 +929,96 @@ int main(int argc, char** argv) {
 		s.Report("Suite 4: airborne targets (dist x targetZ x vel x boost)");
 		s.ReportWorst(10);
 		for (size_t i = 0; i < s.oldErrs.size(); i++) full.Add(s.cases[i], s.results[i]);
+	}
+
+	// --- Suite 4b: off-facing aerial targets (yaw-extended ground run) ---
+	{
+		Stats s;
+		printf("\nSuite 4b: off-facing aerials (yaw 90deg):\n");
+		for (float dist : { 800.f, 1500.f })
+			for (float targetZ : { 500.f, 900.f })
+				for (int boost : { 33, 100 }) {
+					Case3D c3{ dist, targetZ, 0.f, boost, 90.f };
+					float tAerial = Rollout3D(c3, true);
+					float tDrive = Rollout3D(c3, false);
+					float truth = -1;
+					if (tAerial >= 0 && tDrive >= 0) truth = std::min(tAerial, tDrive);
+					else if (tAerial >= 0) truth = tAerial;
+					else truth = tDrive;
+
+					CarState st;
+					float spawnY = SpawnYFor3D(dist);
+					st.pos = { 0, spawnY, RLConst::CAR_SPAWN_REST_Z };
+					st.rotMat = RotMat::LookAt(Vec(std::sin(1.5707963f), std::cos(1.5707963f), 0), { 0, 0, 1 });
+					st.vel = { 0, 0, 0 };
+					st.boost = (float)boost;
+					st.isOnGround = true;
+					Vec ballPos{ 0, spawnY + dist, targetZ };
+					float oldPred = OldTimeToBallEstimate(st, ballPos);
+					float newPred = NewTimeToBallEstimate(st, ballPos);
+
+					Case label{ dist, 90.f, targetZ, boost, true };
+					if (truth < 0) {
+						printf("  d=%.0f z=%.0f b=%d: unreachable in sim, pred %.2f%s\n",
+							dist, targetZ, boost, newPred, newPred < 9998 ? "  <-- sim disagrees" : "");
+						continue;
+					}
+					Result r{ truth, oldPred, newPred };
+					s.Add(label, r);
+				}
+		s.Report("Suite 4b: off-facing aerials (yaw 90deg)");
+		s.ReportWorst(8);
+		for (size_t i = 0; i < s.oldErrs.size(); i++) full.Add(s.cases[i], s.results[i]);
+	}
+
+	// --- Suite 5: off-facing ground targets (arc rotTime + rotation progress) ---
+	// The "rotTime" column of the report is actually the spawn yaw in degrees
+	{
+		Stats s;
+		for (float yawDeg : { 45.f, 90.f, 180.f })
+			for (float dist : { 1000.f, 3000.f })
+				for (float vel : { 0.f, 600.f })
+					for (int boost : { 0, 100 }) {
+						Case5 c5{ dist, vel, yawDeg, boost, true };
+						float truth = RolloutOffFacing(c5);
+						if (truth < 0) continue;
+						Result r{ truth, PredOffFacing(c5, true), PredOffFacing(c5, false) };
+						s.Add(Case{ dist, vel, yawDeg, boost, true }, r);
+					}
+		s.Report("Suite 5: off-facing ground (yawDeg x dist x vel x boost)");
+		s.ReportWorst(10);
+		for (size_t i = 0; i < s.oldErrs.size(); i++) full.Add(s.cases[i], s.results[i]);
+	}
+
+	// --- Suite 6: spawned airborne, land-then-drive route ---
+	{
+		Stats s;
+		int modelBetter = 0; // truth unreachable but the model found a route
+		for (float dist : { 800.f, 2000.f })
+			for (float spawnZ : { 150.f, 400.f })
+				for (float vz : { -200.f, 0.f })
+					for (float vel : { 0.f, 600.f })
+						for (int boost : { 0, 33 }) {
+							Case6 c6{ dist, spawnZ, vz, vel, boost };
+							float truth = RolloutAirborne(c6);
+							float pred = PredAirborne(c6);
+							if (truth < 0) {
+								if (pred < 9998) {
+									modelBetter++;
+									printf("  MISMATCH: sim never reached it, pred %.2fs (d=%.0f z=%.0f vz=%.0f v=%.0f b=%d)\n",
+										pred, dist, spawnZ, vz, vel, boost);
+								}
+								continue;
+							}
+							Result r{ truth, pred, pred };
+							s.Add(Case{ dist, vel, spawnZ, boost, true }, r);
+						}
+		s.oldErrs = s.newErrs; // no legacy comparator here; report pred-vs-truth on both lines
+		s.Report("Suite 6: airborne land-then-drive (dist x spawnZ x vz x vel x boost)");
+		s.ReportWorst(10);
+		printf("  airborne reachability: %d cases sim-unreachable but predicted reachable\n", modelBetter);
+		// not fed into `full`: the old estimator had no land-then-drive route at all,
+		// so there is no honest old-vs-new comparison for these cases
 	}
 
 	full.Report("TOTAL");

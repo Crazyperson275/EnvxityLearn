@@ -352,52 +352,16 @@ namespace RLGC {
 				const BallState& ballPredState = GetPredSample(i);
 
 				// A touch at sampleTime requires arriving at the ball's position by then.
-				// The lower bound on the arrival already being past sampleTime means the
-				// ball is gone before the car could possibly get there: skip
-				if (i > 0) {
-					Vec toBall = ballPredState.pos - car.pos;
-					float gap = toBall.Length() - BALL_TOUCH_REACH;
-
-					float bound = RS_MAX(gap, 0.f) / DriveEstimator::MAX_SPEED;
-					bool groundRouteValid = !car.airborne && toBall.z <= BALL_TOUCH_REACH + 60;
-					if (!groundRouteValid) {
-						// Inverts timeToPos3D's optimistic aerial model (instant alignment,
-						// boost straight along the line, no gravity) into an arrival-time
-						// lower bound: the real aerial route can't beat it. Past the aerial
-						// horizon the model can't cover the gap at all, matching the gate
-						// inside timeToPos3D, which then returns unreachable
-						float xy = toBall.Length2D(), z = toBall.z;
-						float l3 = std::sqrt(xy * xy + z * z);
-						float vxy = 0, vz = car.vel.z;
-						if (xy > 1)
-							vxy = Vec(toBall.x / xy, toBall.y / xy, 0).Dot(car.vel);
-						float v0 = l3 > 1 ? RS_MAX((vxy * xy + vz * z) / l3, 0.f) : 0.f;
-						float jumpAllowance = 2.f * DriveEstimator::JUMP_IMMEDIATE_VEL
-							+ DriveEstimator::JUMP_SUSTAIN_ACCEL * DriveEstimator::JUMP_SUSTAIN_TICKS / 120.f;
-						float tau = RS_MIN(car.boost / DriveEstimator::BOOST_USED_PER_SEC, DriveEstimator::AERIAL_MAX_TIME);
-						float vEnd = RS_MIN(DriveEstimator::MAX_SPEED, v0 + jumpAllowance + DriveEstimator::BOOST_ACCEL * tau);
-
-						float target = l3 - BALL_TOUCH_REACH;
-						float coverTau = (v0 + vEnd) * 0.5f * tau; // Covered by the time boost runs out
-						if (target <= 0)
-							bound = 0.f;
-						else if (target > coverTau + vEnd * (DriveEstimator::AERIAL_MAX_TIME - tau))
-							bound = 9999.f;
-						else if (target <= coverTau) {
-							// Still in the boost ramp: cover(t) = (v0 + vStart + BA*t)/2 * t
-							float b = v0 + jumpAllowance * 0.5f;
-							bound = (-b + std::sqrt(b * b + DriveEstimator::BOOST_ACCEL * target))
-								/ DriveEstimator::BOOST_ACCEL;
-						} else {
-							// Boost is out, constant vEnd for the rest of the horizon
-							bound = tau + (target - coverTau) / vEnd;
-						}
-					}
-
-					if (bound > sampleTime) {
-						prevSampleTime = sampleTime;
-						continue;
-					}
+				// The optimistic arrival bound (instant facing, boost from tick 0, no
+				// gravity) being past sampleTime means the ball is gone before the car
+				// could possibly get there: skip. The bound gates i = 0 too, whose
+				// sampleTime is 0: an unguarded i = 0 would call timeToPos3D with
+				// maxTime = 0, skip its whole simulation, and spuriously report a
+				// touch for any grounded car and low ball
+				float bound = arrivalLowerBound(car, ballPredState.pos, BALL_TOUCH_REACH, sampleTime);
+				if (bound > sampleTime) {
+					prevSampleTime = sampleTime;
+					continue;
 				}
 
 				// Capped at sampleTime: past it the car has failed to touch the ball here

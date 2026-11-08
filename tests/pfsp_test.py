@@ -89,6 +89,12 @@ check("groups partition the opponent players", np.array_equal(np.sort(players), 
 mgr2, _ = makeManager(numVersions=2, numOpponents=4, enabled=True)
 check("numOpponents capped by pool size", len(mgr2.groups) == 2)
 
+# Zero past games (render mode: numGames=1 -> gameIdx empty) must not crash
+mgr3, _ = makeManager(numVersions=3, pastChance=0.0, numOpponents=4, enabled=True)
+check("no past games + PFSP deploys nothing", mgr3.groups == [])
+mgr4, _ = makeManager(numVersions=3, pastChance=0.0, enabled=False)
+check("no past games + uniform survives", isinstance(mgr4.groups, list))
+
 # --- priorities() ------------------------------------------------------------
 
 mgr, _ = makeManager()

@@ -56,36 +56,10 @@ static float TimeToBallNew(const EstimateCar& car, Vec ball0, Vec ballVel) {
 			break;
 
 		Vec ballPos = ball0 + ballVel * sampleTime;
-		Vec toBall = ballPos - car.pos;
-		float gap = toBall.Length() - BALL_TOUCH_REACH;
 
 		if (i > 0) {
-			float bound = RS_MAX(gap, 0.f) / MAX_SPEED;
-			bool groundRouteValid = !car.airborne && toBall.z <= BALL_TOUCH_REACH + 60;
-			if (!groundRouteValid) {
-				float xy = toBall.Length2D(), z = toBall.z;
-				float l3 = std::sqrt(xy * xy + z * z);
-				float vxy = 0, vz = car.vel.z;
-				if (xy > 1)
-					vxy = Vec(toBall.x / xy, toBall.y / xy, 0).Dot(car.vel);
-				float v0 = l3 > 1 ? RS_MAX((vxy * xy + vz * z) / l3, 0.f) : 0.f;
-				float jumpAllowance = 2.f * JUMP_IMMEDIATE_VEL + JUMP_SUSTAIN_ACCEL * JUMP_SUSTAIN_TICKS / 120.f;
-				float tau = RS_MIN(car.boost / BOOST_USED_PER_SEC, AERIAL_MAX_TIME);
-				float vEnd = RS_MIN(MAX_SPEED, v0 + jumpAllowance + BOOST_ACCEL * tau);
-
-				float target = l3 - BALL_TOUCH_REACH;
-				float coverTau = (v0 + vEnd) * 0.5f * tau;
-				if (target <= 0)
-					bound = 0.f;
-				else if (target > coverTau + vEnd * (AERIAL_MAX_TIME - tau))
-					bound = 9999.f;
-				else if (target <= coverTau) {
-					float b = v0 + jumpAllowance * 0.5f;
-					bound = (-b + std::sqrt(b * b + BOOST_ACCEL * target)) / BOOST_ACCEL;
-				} else {
-					bound = tau + (target - coverTau) / vEnd;
-				}
-			}
+			// Shared with production: RLGC::arrivalLowerBound in sim/rewards/TimeToPos.h
+			float bound = arrivalLowerBound(car, ballPos, BALL_TOUCH_REACH, best);
 			if (RS_MAX(bound, sampleTime) >= best)
 				continue;
 		}

@@ -30,42 +30,10 @@ static const int SAMPLE_TICKS[] = { 0, 30, 60, 90, 120, 180, 240, 330, 420, 510,
 static const int NUM_SAMPLES = sizeof(SAMPLE_TICKS) / sizeof(SAMPLE_TICKS[0]);
 
 // ---------------------------------------------------------------------------
-// Arrival-time lower bound at a static point (copied from PossessionReward)
+// The arrival lower bound is now shared with production: RLGC::arrivalLowerBound
+// in sim/rewards/TimeToPos.h (was a copied inline here, which is how the i=0
+// production divergence happened - do not re-copy it)
 // ---------------------------------------------------------------------------
-static float ArrivalLowerBound(const EstimateCar& car, Vec ballPos) {
-	Vec toBall = ballPos - car.pos;
-	float gap = toBall.Length() - BALL_TOUCH_REACH;
-
-	float bound = RS_MAX(gap, 0.f) / DriveEstimator::MAX_SPEED;
-	bool groundRouteValid = !car.airborne && toBall.z <= BALL_TOUCH_REACH + 60;
-	if (!groundRouteValid) {
-		float xy = toBall.Length2D(), z = toBall.z;
-		float l3 = std::sqrt(xy * xy + z * z);
-		float vxy = 0, vz = car.vel.z;
-		if (xy > 1)
-			vxy = Vec(toBall.x / xy, toBall.y / xy, 0).Dot(car.vel);
-		float v0 = l3 > 1 ? RS_MAX((vxy * xy + vz * z) / l3, 0.f) : 0.f;
-		float jumpAllowance = 2.f * DriveEstimator::JUMP_IMMEDIATE_VEL
-			+ DriveEstimator::JUMP_SUSTAIN_ACCEL * DriveEstimator::JUMP_SUSTAIN_TICKS / 120.f;
-		float tau = RS_MIN(car.boost / DriveEstimator::BOOST_USED_PER_SEC, DriveEstimator::AERIAL_MAX_TIME);
-		float vEnd = RS_MIN(DriveEstimator::MAX_SPEED, v0 + jumpAllowance + DriveEstimator::BOOST_ACCEL * tau);
-
-		float target = l3 - BALL_TOUCH_REACH;
-		float coverTau = (v0 + vEnd) * 0.5f * tau;
-		if (target <= 0)
-			bound = 0.f;
-		else if (target > coverTau + vEnd * (DriveEstimator::AERIAL_MAX_TIME - tau))
-			bound = 9999.f;
-		else if (target <= coverTau) {
-			float b = v0 + jumpAllowance * 0.5f;
-			bound = (-b + std::sqrt(b * b + DriveEstimator::BOOST_ACCEL * target))
-				/ DriveEstimator::BOOST_ACCEL;
-		} else {
-			bound = tau + (target - coverTau) / vEnd;
-		}
-	}
-	return bound;
-}
 
 // ---------------------------------------------------------------------------
 // OLD scan: verbatim semantics of the current PossessionReward::TimeToBall
@@ -81,7 +49,7 @@ static float OldScan(const EstimateCar& car, BallPredTracker* bpt, float cap) {
 		const BallState& ball = bpt->GetBallStateForTime(SAMPLE_TICKS[i] * TICK_TIME);
 
 		if (i > 0) {
-			float bound = ArrivalLowerBound(car, ball.pos);
+			float bound = arrivalLowerBound(car, ball.pos, BALL_TOUCH_REACH, best);
 			if (RS_MAX(bound, sampleTime) >= best)
 				continue;
 		}
@@ -111,7 +79,7 @@ static float NewScan(const EstimateCar& car, BallPredTracker* bpt, float cap, bo
 
 		// A touch at T requires arriving by T; even the optimistic bound arriving
 		// later means the ball is gone by then
-		float bound = ArrivalLowerBound(car, ball.pos);
+		float bound = arrivalLowerBound(car, ball.pos, BALL_TOUCH_REACH, T);
 		if (trace) printf("    sample %d T=%.3f bound=%.3f ball=(%.0f %.0f %.0f) d=%.0f",
 			i, T, bound, ball.pos.x, ball.pos.y, ball.pos.z, car.pos.Dist(ball.pos));
 		if (bound > T) {
@@ -182,6 +150,7 @@ static float ChaseTruth(const EstimateCar& start, Vec ballPos, Vec ballVel, bool
 	car->SetState(st);
 
 	float contact = -1;
+	bool landed = !start.airborne; // spawned-airborne cars fall ballistically first
 	bool jumpStarted = false;
 	int jumpHoldLeft = 0;
 	bool doubleArmed = false;
@@ -227,6 +196,15 @@ static float ChaseTruth(const EstimateCar& start, Vec ballPos, Vec ballVel, bool
 			break;
 		}
 		prevDist = dist;
+
+		if (!landed) {
+			// Spawned airborne: no input during the fall (matches the estimator's
+			// land-then-drive assumption); the chase starts once the wheels touch
+			if (cs.isOnGround)
+				landed = true;
+			arena->Step();
+			continue;
+		}
 
 		// Lead pursuit: aim at where the ball will be in ~0.25s (closer to how a
 		// real player intercepts, instead of curving after the ball's current spot)
@@ -323,6 +301,9 @@ int main() {
 		{ "high lob toward car       ", { 0, 1200, 800 }, { 0, -300, 150 }, 0, 100, false },
 		{ "high lob, static          ", { 0, 1500, 1100 }, { 0, 100, 60 }, 300, 100, false },
 		{ "bouncing ball away        ", { 0, 2200, 500 }, { 0, 600, 400 }, 600, 50, false },
+		{ "airborne drop, ball close ", { 0, 900, 93 },   { 0, 0, 0 },     300, 33, true },
+		{ "airborne drop, ball far   ", { 0, 2000, 93 },  { 0, -300, 0 },  600, 33, true },
+		{ "airborne drop, rising     ", { 0, 1400, 93 },  { 0, 200, 0 },   0,   66, true },
 	};
 
 	printf("%-28s %9s %9s %9s | %8s %8s\n", "scenario", "truth", "old", "new", "old err", "new err");
@@ -332,14 +313,17 @@ int main() {
 	for (const Scenario& sc : scenarios) {
 		// Car 25uu behind y=-2000 facing +Y; ball pos given relative to the car
 		Vec carPos = { 0, -2000, RLConst::CAR_SPAWN_REST_Z };
+		if (sc.aerialCar) {
+			carPos.z += 400; // spawn mid-fall; ChaseTruth lets it land ballistically first
+		}
 		Vec ballPos = sc.ballPos + carPos;
 
 		EstimateCar car;
 		car.pos = carPos;
 		car.forward = { 0, 1, 0 };
-		car.vel = { 0, sc.carVelY, 0 };
+		car.vel = { 0, sc.carVelY, sc.aerialCar ? -200.f : 0.f };
 		car.boost = (float)sc.boost;
-		car.airborne = false;
+		car.airborne = sc.aerialCar;
 		car.canDoubleJump = true;
 
 		// Seed a tracker with the ball, then rewind the arena ball (the tracker

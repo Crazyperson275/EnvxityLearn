@@ -134,6 +134,11 @@ class PastOpponentManager:
         self.reportDeployed(report, announce=True)
 
     def deploy(self, picked):
+        if not picked:
+            # No versions to play (or no past games at all, e.g. render mode's
+            # single self-play game) - the collect loop skips empty group lists
+            self.groups = []
+            return
         # Contiguous, near-equal game chunks; a re-picked version keeps its old
         # actor (and CUDA graph) when its chunk is unchanged
         chunks = np.array_split(self.gameIdx, len(picked))
