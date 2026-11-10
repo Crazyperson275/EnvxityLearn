@@ -202,6 +202,33 @@ the ×0.85 landing scrape → ~15% underestimate of the remaining time in that b
   possession reward's character in training to change materially.
 - `_sim` NOT rebuilt (training running) — rebuild at the next restart.
 
+## Randomized end-to-end audit (2026-11-08, measurement only)
+
+`tests/accuracy_audit.cpp` (300 seeded random 1v1 states): per-car scan time (real
+PossessionReward, uncapped single-car states) vs a real RocketSim lead-pursuit chase;
+decision agreement vs the true first-contact winner.
+
+Key numbers (IMPORTANT caveat: the truth controller is a naive bot — no ground
+dodges, naive aerials — so "signed error" conflates model optimism with controller
+weakness; the model is an OPTIMISTIC estimator by design):
+- Comparable cases (both model and chase reached the ball): 222, mean |err| 1.046s,
+  signed mean **-1.016s** (the model beats the naive bot by ~1s — mostly the bot's
+  weakness on mid/high balls; curated fair-policy suites show 0.093s).
+- Ball low (z≤227): n=40, mean 0.355, signed -0.262 — the cleanest regime.
+- Hard-landing split: impact >450 → signed **-2.27s** (n=9) vs soft landing -0.25s
+  (n=69) → the tumble costs ~2.0s of extra optimism, confirming the scan-test finding.
+- Reachability: 4 missed (pred 9999, reachable), 271 overclaimed (pred finite,
+  naive chase failed) — overclaims are dominated by naive-controller failure, but
+  include the (150,210] ground-gate band and the z=500 aerial band.
+- **Decision agreement: 70.1%** of 164 decided states pick the same winner as the
+  true first contact (136 states truly unreachable by the naive chase).
+- Ground-gate band prevalence: 37% of sampled cars have some scan sample with the
+  ball at relative height (150,210] — where the ground route provably claims touch
+  despite the ball being >150 above the car center (impossible without jumping).
+- Speed: PreStep = **162.6µs per 2-car sweep** (interval 1) on random states
+  (~80µs/TimeToBall — 10x the curated-scenario average; off-facing inner rotTime
+  sims + airborne land-drive+aerial per sample are the hot parts).
+
 ## Out of scope but bigger
 
 If iteration speed is the real goal, the speed-roadmap items (overlap collect/learn

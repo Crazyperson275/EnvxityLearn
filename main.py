@@ -22,7 +22,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 0.25),
+        #(sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 0.05),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -78,7 +78,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 1_000_000
+    ts_itr = 5_000_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -100,8 +100,8 @@ def main():
     # Last run averaged |adv| = 0.23, this centers it to ~0.8 and mean-centers each batch
     cfg.ppo.normalizeAdvantages = True
 
-    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024]  # Must leave blank if attention
-    cfg.ppo.policy.layerSizes = [1024, 512]
+    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024, 1024]  # Must leave blank if attention
+    cfg.ppo.policy.layerSizes = [1024, 1024]
     cfg.ppo.critic.layerSizes = [1024, 1024]
 
     cfg.ppo.useTF32 = False
@@ -111,7 +111,7 @@ def main():
     # drifted to 0.54 by ~10B with a fixed scale). Set targetStart/targetEnd to anneal
     # it down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
-    ent.enabled = True
+    ent.enabled = False
     ent.targetStart = 0.5
     ent.targetEnd = 0.5
 
@@ -123,7 +123,7 @@ def main():
     # around the decayed LR: the decay stays the long-term trend, this keeps each
     # update near-optimal on top of it
     kl = cfg.klController
-    kl.enabled = True
+    kl.enabled = False
     kl.klTarget = 0.03
 
     # Warm-start a fresh run from a previous model's weights: matching layers copy
@@ -145,7 +145,7 @@ def main():
     # run) instead of uniformly - competitive versions dominate the rotation while
     # dominated ones fade out. See PFSPConfig for the knobs
     cfg.pfsp.enabled = True
-    cfg.pfsp.numOpponents = 8
+    cfg.pfsp.numOpponents = 16
 
     cfg.overlapCollectAndLearn = False
 
