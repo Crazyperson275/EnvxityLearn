@@ -23,7 +23,7 @@ from .metrics import Report, Wandb
 from .opponents import PFSPConfig, PastOpponentManager, StaticPolicy
 from .ppo import PPO, PPOConfig, makeActorFor
 from .rewardschedule import RewardScheduler
-from .transfer import transferLoad
+from .distill import runDistillation
 from .versions import PolicyVersions, SkillTrackerConfig
 
 
@@ -108,10 +108,41 @@ class LearnerConfig:
     # as a bounded multiplier on top of the decay-scheduled LR
     klController: KLControllerConfig = field(default_factory=KLControllerConfig)
 
-    # Warm-start a fresh run with a previous model's weights (path to a models.pt or
-    # its checkpoint folder, relative paths resolve from the project folder).
-    # Weights only - optimizer/schedules/stats all start fresh. Ignored when resuming
+    # Transfer learning: transferFrom points at a previous run's model (path to a
+    # models.pt or its checkpoint folder, relative paths resolve from the project
+    # folder). It's loaded as a frozen teacher and the fresh model is pre-trained by
+    # distillation to reproduce the teacher's outputs (action distribution + critic
+    # value) on situations from teacher self-play, so the architectures may differ
+    # (resized layers, MLP <-> attention). Ignored when resuming a checkpoint
     transferFrom: str = ""
+
+    # Distillation budget and phase size: the budget splits into phases of
+    # transferDistillPhaseSteps collected steps each (independent of
+    # timestepsPerIteration, so multiple phases always happen), learned for
+    # transferDistillEpochs supervised epochs at transferDistillLR. The configured
+    # policy/critic LRs resume afterwards
+    transferDistillSteps: int = 3_000_000
+    transferDistillPhaseSteps: int = 500_000
+    transferDistillEpochs: int = 2
+    transferDistillLR: float = 3e-4
+
+    # Weight of the critic-value match (MSE) against the action-distribution match
+    transferDistillValueWeight: float = 1
+
+    # The last portion of phases is collected with the student acting while the
+    # teacher still labels every state (DAgger-style: covers states the student
+    # visits but the teacher never did). 0 = pure teacher self-play
+    transferDistillStudentActPortion: float = 0.25
+
+    # Early stop once the student-acting stage began: quits when the epoch-0 argmax
+    # match holds >= minMatch for `patience` consecutive phases, or the epoch-0
+    # action loss plateaus (<= 1% relative change) for that long
+    transferDistillMinMatch: float = 0.98
+    transferDistillPatience: int = 2
+
+    # After distilling, plays the student against the teacher (side-balanced) and
+    # reports the goal score - a sanity check that the transfer actually landed
+    transferDistillEval: bool = True
 
     sendMetrics: bool = True  # wandb
     metricsProjectName: str = "rlmind"
@@ -234,23 +265,24 @@ class Learner:
         if cfg.klController.enabled:
             self.klController = KLController(cfg.klController)
 
+        # Distillation transfer (see transferFrom); a resumed checkpoint takes
+        # precedence. Only the path is resolved here - the phase itself runs in
+        # start(), after the training actor and its CUDA graph exist (the graph
+        # reads weights in place, so it picks up the distilled weights)
+        self.loadedCheckpoint = False
         if cfg.checkpointFolder:
             self.load()
             if self.versions:
                 self.versions.load(self.totalTimesteps)
 
-        # Weight-only warm start; a resumed checkpoint takes precedence, and it must
-        # happen before makeActor() so any CUDA graph captures the transferred weights
-        if cfg.transferFrom:
-            if self.totalTimesteps > 0:
+        self.transferPath = ""
+        if cfg.transferFrom and cfg.transferDistillSteps > 0:
+            if self.loadedCheckpoint:
                 print("Learner: resumed a checkpoint, ignoring transferFrom")
             else:
-                path = cfg.transferFrom
-                if not os.path.isabs(path):
-                    path = os.path.join(projectFolder, path)
-                print(f"Learner: transferring weights from \"{path}\"")
-                transferLoad(self.ppo, path)
-                print(" > Weights only: optimizer, schedules and step counters are fresh")
+                self.transferPath = cfg.transferFrom
+                if not os.path.isabs(self.transferPath):
+                    self.transferPath = os.path.join(projectFolder, self.transferPath)
 
         # Right after load(), so render mode and the first collection both see the
         # weights matching the current step count
@@ -617,6 +649,14 @@ class Learner:
         if cfg.renderMode:
             print("\t(Render mode enabled)")
             return self.render()
+
+        # Pre-train from the transfer source before any RL (fresh runs only)
+        if self.transferPath:
+            runDistillation(self, self.transferPath)
+            self.transferPath = ""
+            if cfg.checkpointFolder:
+                self.save()  # Keeps the distilled baseline even if the run dies early
+
         print("Press 'Q' to save and quit!")
 
         if cfg.overlapCollectAndLearn and self.device.type == "cuda":
@@ -852,6 +892,7 @@ class Learner:
         folder = os.path.join(self.cfg.checkpointFolder, str(saved[-1]))
         print(f' > Loading checkpoint "{folder}"...')
         self.ppo.loadState(torch.load(os.path.join(folder, "models.pt"), map_location=self.device))
+        self.loadedCheckpoint = True  # Suppresses the transferFrom distillation
         with open(os.path.join(folder, "stats.json")) as f:
             stats = json.load(f)
         self.totalTimesteps = stats["totalTimesteps"]

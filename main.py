@@ -11,7 +11,7 @@ numGames = 1000  # More games use more RAM
 
 # Makes one game, gets called once for every game
 def makeEnv(idx):
-    env = sim.Env(sim.GameMode.soccar, playersPerTeam=1)
+    env = sim.Env(sim.GameMode.soccar, playersPerTeam=2)
     env.rewards = [
         # bs
         #(sim.AirReward(), 0.085),
@@ -22,7 +22,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        #(sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 1, 1), 0.05),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=1), 0, 1), 0.5),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -39,9 +39,9 @@ def makeEnv(idx):
     env.obsBuilder = sim.AdvancedObs()
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.6),
+        (sim.KickoffMutator(), 0.2),
         (sim.RandomMutator(True, True, False), 0.4),
-        #(sim.RandomMutator(True, True, True), 0.4)
+        (sim.RandomMutator(True, True, True), 0.4)
 
     ])
     return env
@@ -78,7 +78,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 5_000_000
+    ts_itr = 3_000_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -100,8 +100,8 @@ def main():
     # Last run averaged |adv| = 0.23, this centers it to ~0.8 and mean-centers each batch
     cfg.ppo.normalizeAdvantages = True
 
-    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024, 1024]  # Must leave blank if attention
-    cfg.ppo.policy.layerSizes = [1024, 1024]
+    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024]  # Must leave blank if attention
+    cfg.ppo.policy.layerSizes = [1024, 512]
     cfg.ppo.critic.layerSizes = [1024, 1024]
 
     cfg.ppo.useTF32 = False
@@ -111,9 +111,9 @@ def main():
     # drifted to 0.54 by ~10B with a fixed scale). Set targetStart/targetEnd to anneal
     # it down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
-    ent.enabled = False
-    ent.targetStart = 0.5
-    ent.targetEnd = 0.5
+    ent.enabled = True
+    ent.targetStart = 0.65
+    ent.targetEnd = 0.65
 
     cfg.skillTracker.enabled = True
 
@@ -123,15 +123,23 @@ def main():
     # around the decayed LR: the decay stays the long-term trend, this keeps each
     # update near-optimal on top of it
     kl = cfg.klController
-    kl.enabled = False
+    kl.enabled = True
     kl.klTarget = 0.03
 
-    # Warm-start a fresh run from a previous model's weights: matching layers copy
-    # wholesale, resized layers keep their overlapping block, new layers stay fresh.
-    # Weights only - optimizer/schedules/step counters start fresh, so the model keeps
-    # its changability while starting with the old ideas. Point at a models.pt or its
-    # checkpoint folder; ignored when resuming a real checkpoint
-    cfg.transferFrom = ""  # e.g. r"out/build/x64-RelWithDebInfo/checkpoints/11078230000"
+    # Transfer learning: load the model this path points to as a frozen teacher and
+    # pre-train the fresh model by distillation - it learns to reproduce the
+    # teacher's outputs (action distribution + critic value) on situations from
+    # teacher self-play, so the new model can use a different architecture (resized
+    # layers, MLP <-> attention). A teacher trained on a different team size works
+    # too (this 1v1 model teaching the 2v2 student): the teacher watches a projected
+    # obs - itself + the opponent nearest the ball - so its 1s habits become the
+    # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
+    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/test/"
+    cfg.transferDistillSteps = 3_000_000          # total env steps of distillation
+    cfg.transferDistillPhaseSteps = 500_000       # steps per phase (budget/this = phase count)
+    cfg.transferDistillEpochs = 2
+    cfg.transferDistillLR = 3e-4
+    cfg.transferDistillStudentActPortion = 0.25   # last portion: student acts, teacher labels
 
     # 25% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a

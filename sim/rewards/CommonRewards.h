@@ -452,6 +452,7 @@ namespace RLGC {
 			for (const Player& player : state.players)
 				if (player.team != Team::ORANGE) {
 					float time = TimeToBall(player, RS_MIN(minOrange, minBlue));
+					//std::cout << "time: " << time << "\n";
 					blueTimes.push_back(time);
 					// Only exact arrivals can be below minOrange; capped-sweep lower
 					// bounds are always >= the cap they failed to beat
@@ -466,7 +467,7 @@ namespace RLGC {
 			}
 
 			float reward = 0;
-
+			//std::cout << "minBlue: " << minBlue << ", minOrange: " << minOrange << "\n";
 			if (player.team == Team::ORANGE) {
 				reward = minOrange < minBlue ? 1 : 0;
 			}

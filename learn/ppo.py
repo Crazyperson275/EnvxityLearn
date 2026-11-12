@@ -209,16 +209,9 @@ class PPO:
             self.models["policy"] = makeModel(headSize, cfg.policy, numActions)
             self.models["critic"] = makeModel(headSize, cfg.critic, 1)
 
-        modelCfgs = {"sharedHead": cfg.sharedHead, "policy": cfg.policy, "critic": cfg.critic}
-        self.optims = {}
-        for name, model in self.models.items():
+        for model in self.models.values():
             model.to(device)
-            optimType = optims[modelCfgs[name].optim]
-            kwargs = {}
-            if device.type == "cuda" and optimType in (torch.optim.Adam, torch.optim.AdamW):
-                kwargs["fused"] = True  # Same optimizer math in one kernel
-            self.optims[name] = optimType(model.parameters(), **kwargs)
-        self.setLearningRates(cfg.policyLR, cfg.criticLR)
+        self.resetOptimizers()
 
         print("Model parameter counts:")
         total = 0
@@ -235,6 +228,20 @@ class PPO:
         for name, optim in self.optims.items():
             for group in optim.param_groups:
                 group["lr"] = lrs[name]
+
+    # Rebuilds the optimizers from scratch: fresh state, configured LRs. __init__
+    # uses this, and distillation calls it after its phase so PPO doesn't inherit
+    # moments built from supervised-loss gradients
+    def resetOptimizers(self):
+        modelCfgs = {"sharedHead": self.cfg.sharedHead, "policy": self.cfg.policy, "critic": self.cfg.critic}
+        self.optims = {}
+        for name, model in self.models.items():
+            optimType = optims[modelCfgs[name].optim]
+            kwargs = {}
+            if self.device.type == "cuda" and optimType in (torch.optim.Adam, torch.optim.AdamW):
+                kwargs["fused"] = True  # Same optimizer math in one kernel
+            self.optims[name] = optimType(model.parameters(), **kwargs)
+        self.setLearningRates(self.cfg.policyLR, self.cfg.criticLR)
 
     # Called once per iteration; clamps to [0, 1] so pre-start runs at full LR
     # and past-the-end holds the decayed LR. lrFactor (the KL controller's output)
