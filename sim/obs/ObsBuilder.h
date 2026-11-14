@@ -3,6 +3,8 @@
 #include "../state/Action.h"
 #include "../util/Lists.h"
 
+#include <string>
+
 // https://github.com/AechPro/rocket-league-gym-sim/blob/main/rlgym_sim/utils/obs_builders/obs_builder.py
 namespace RLGC {
 	class ObsBuilder {
@@ -21,5 +23,12 @@ namespace RLGC {
 		// For attention, 0 = not split
 		virtual int GetQuerySize() { return 0; }
 		virtual int GetTokenSize() { return 0; }
+
+		// Identity of this obs layout ("name:version"): saved with models and
+		// compared whenever a save is loaded against this env (transfer teachers,
+		// external opponents), so a model trained on a different layout is a
+		// startup error instead of silently garbage observations. The size checks
+		// above catch resizes; this catches same-size reorders/semantic changes
+		virtual std::string GetVersion() { return "obsbuilder:0"; }
 	};
 }

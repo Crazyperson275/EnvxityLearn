@@ -99,11 +99,32 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 		}
 		appendMutex.unlock();
 	};
-	// In order, so arenas[idx] matches the arenaIdx the event callbacks use
-	for (int i = 0; i < config.numArenas; i++)
-		fnCreateArenas(i);
+		// In order, so arenas[idx] matches the arenaIdx the event callbacks use
+		for (int i = 0; i < config.numArenas; i++)
+			fnCreateArenas(i);
 
-	state.Resize(arenas);
+		// Reward lists must be index-aligned across arenas (SetRewardWeight and the
+		// reward-logging bindings index every arena with one index); a mismatch is
+		// a makeEnv bug, so fail here instead of reading out of bounds later
+		for (size_t i = 1; i < rewards.size(); i++) {
+			if (rewards[i].size() != rewards[0].size()) {
+				RG_ERR_CLOSE("EnvSet: every game needs the same number of rewards "
+					<< "(game 0 has " << rewards[0].size() << ", game " << i << " has " << rewards[i].size() << ")");
+			}
+		}
+
+		// Same deal for the obs builder and action parser identity: one version/hash
+		// is saved for the whole EnvSet, so every arena must agree on it
+		obsVersion = obsBuilders[0]->GetVersion();
+		actionTableHash = actionParsers[0]->GetTableHash();
+		for (size_t i = 1; i < arenas.size(); i++) {
+			if (obsBuilders[i]->GetVersion() != obsVersion || actionParsers[i]->GetTableHash() != actionTableHash) {
+				RG_ERR_CLOSE("EnvSet: every game needs the same obs builder and action parser "
+					<< "(game 0 has " << obsVersion << "/hash " << actionTableHash << ", game " << i << " differs)");
+			}
+		}
+
+		state.Resize(arenas);
 
 	// Allocate reward viz capture buffers
 	if (config.vizRewards) {
@@ -162,7 +183,17 @@ void RLGC::EnvSet::StepFirstHalf(bool async) {
 				// placeholder rows are fully overwritten by UpdateFromArena() below,
 				// they only exist so action parsing has one row per car
 				gs.players.resize(arena->_cars.size());
+				// Events fire before that overwrite (bumps during this first-half
+				// step, goals/demos in the second half), and the event callbacks
+				// dispatch by carId (RocketSim ids start at 1, value-init leaves 0),
+				// so stamp the identity fields the dispatch needs. Same pairing
+				// UpdateFromCar does later; everything else stays placeholder
+				for (size_t i = 0; i < gs.players.size(); i++) {
+					gs.players[i].carId = arena->_cars[i]->id;
+					gs.players[i].team = arena->_cars[i]->team;
+				}
 			}
+			RG_ASSERT(gs.players.size() == arena->_cars.size());
 		}
 
 		gs.ResetBeforeStep();

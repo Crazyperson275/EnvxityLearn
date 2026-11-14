@@ -10,7 +10,7 @@ from torch import nn
 
 from .metrics import Report
 from .opponents import StaticPolicy
-from .ppo import ModelConfig, PPO, PPOConfig, makeActorFor
+from .ppo import loadPPO, makeActorFor
 
 
 # Welford count cap when seeding the learner's return normalizer from the teacher's
@@ -48,7 +48,7 @@ ADV_PLAYER_BLOCK = 29
 # The projected view keeps the header, the player's own block and the opponent
 # block nearest the ball (the car a 1v1 policy reacts to), dropping teammates and
 # far opponents. Returns None when the sizes already match
-def makeObsAdapter(studentObsSize, playersPerGame, teacherObsSize):
+def makeObsAdapter(studentObsSize, playersPerGame, teacherObsSize, context="Distillation"):
 	if studentObsSize == teacherObsSize:
 		return None
 
@@ -85,76 +85,39 @@ def makeObsAdapter(studentObsSize, playersPerGame, teacherObsSize):
 			chosen = opps[np.arange(len(obs)), dists.argmin(1)]
 			return np.concatenate((header, selfBlock, chosen), -1)
 
-	print(f"Distillation: projecting {studentObsSize}-dim obs onto the teacher's "
+	print(f"{context}: projecting {studentObsSize}-dim obs onto the model's "
 		  f"{teacherObsSize} dims (self + nearest-to-ball opponent kept, "
-		  f"teammates and far opponents dropped)")
+		  "teammates and far opponents dropped)")
 	return ObsAdapter()
 
 
 # Rebuilds a saved model (path to a models.pt or its checkpoint folder) as a frozen
-# teacher on `device`, using the architecture config stored in the save itself - so
-# the teacher's shape can differ from the student's (resized layers, MLP vs
-# attention, different team size via the obs adapter). Only the action space and
-# the obs builder type have to match.
+# teacher on `device` via loadPPO, plus the return-normalizer stats saved next to
+# it, if any. envVersions (the current env's obs/action-table identity) is checked
+# against the save when both record it - see loadPPO
 # Returns (teacher PPO, teacher returnStat dict or None)
-def loadTeacher(path, numActions, device, obsQuerySize=0, obsTokenSize=0):
-	if os.path.isdir(path):
-		path = os.path.join(path, "models.pt")
+def loadTeacher(path, numActions, device, obsQuerySize=0, obsTokenSize=0, envVersions=None):
+    if os.path.isdir(path):
+        path = os.path.join(path, "models.pt")
 
-	state = torch.load(path, map_location=device)
-	obsSize = state["obsSize"]
-	if state["numActions"] != numActions:
-		raise RuntimeError(
-			f"Transfer source \"{path}\" was trained on a different action space "
-			f"({state['numActions']} actions vs {numActions})")
+    teacher = loadPPO(path, device, numActions, obsQuerySize, obsTokenSize, envVersions,
+                      label="Transfer source")
 
-	att = state.get("attention")
-	if (att is not None) != (obsQuerySize > 0):
-		kind = "an attention" if att is not None else "a flat"
-		raise RuntimeError(
-			f"Transfer source \"{path}\" uses {kind} obs layout, but the env "
-			f"{'does not' if att is not None else 'does'} - the obs builders don't match")
-	if att is not None and (att["querySize"] != obsQuerySize or att["tokenSize"] != obsTokenSize):
-		raise RuntimeError(
-			f"Transfer source \"{path}\" has a different attention obs layout "
-			f"(query {att['querySize']} vs {obsQuerySize}, token {att['tokenSize']} vs {obsTokenSize})")
+    # Return-normalizer stats live next to models.pt in stats.json; older saves
+    # may not have them
+    returnStat = None
+    statsPath = os.path.join(os.path.dirname(path), "stats.json")
+    if os.path.isfile(statsPath):
+        with open(statsPath) as f:
+            stats = json.load(f)
+        if "returnStat" in stats:
+            returnStat = stats["returnStat"]
+        else:
+            print(f"Distillation: \"{statsPath}\" has no returnStat, the return normalizer starts fresh")
+    else:
+        print(f"Distillation: no stats.json next to \"{path}\", the return normalizer starts fresh")
 
-	# Rebuild the teacher's architecture from its own saved config
-	cfg = PPOConfig()
-	cfg.policy = ModelConfig(**state["configs"]["policy"])
-	cfg.critic = ModelConfig(**state["configs"]["critic"])
-	# No shared head entry in the save = attention model (or none configured)
-	cfg.sharedHead = ModelConfig(**state["configs"].get("sharedHead", {"layerSizes": []}))
-	querySize = tokenSize = 0
-	if att is not None:
-		cfg.attention = True
-		cfg.attentionBlocks = att["blocks"]
-		cfg.attentionHeads = att["heads"]
-		cfg.attentionSize = att["size"]
-		querySize, tokenSize = att["querySize"], att["tokenSize"]
-
-	teacher = PPO(obsSize, numActions, cfg, device, querySize, tokenSize)
-	with torch.no_grad():
-		for name, model in teacher.models.items():
-			model.load_state_dict(state["models"][name])
-			model.eval()  # No-op with the current nets (no dropout/running stats), future-proof
-	teacher.cfg.policyTemperature = state.get("policyTemperature", 1)
-
-	# Return-normalizer stats live next to models.pt in stats.json; older saves
-	# may not have them
-	returnStat = None
-	statsPath = os.path.join(os.path.dirname(path), "stats.json")
-	if os.path.isfile(statsPath):
-		with open(statsPath) as f:
-			stats = json.load(f)
-		if "returnStat" in stats:
-			returnStat = stats["returnStat"]
-		else:
-			print(f"Distillation: \"{statsPath}\" has no returnStat, the return normalizer starts fresh")
-	else:
-		print(f"Distillation: no stats.json next to \"{path}\", the return normalizer starts fresh")
-
-	return teacher, returnStat
+    return teacher, returnStat
 
 
 # One supervised pass over a collected batch: same minibatch/scaler/clip structure
@@ -270,7 +233,7 @@ def evaluateVsTeacher(learner, teacherActor, goalBudget=100, stepBudget=100_000)
 		"Distill Eval Goal Diff",
 	])
 	if learner.metrics:
-		learner.metrics.send(report.data)
+		learner.metrics.send(report)
 
 
 def upload(device, arr):
@@ -293,7 +256,8 @@ def runDistillation(learner, path):
 
 	print(f'Distillation: loading teacher from "{path}"...')
 	teacher, teacherReturnStat = loadTeacher(
-		path, envSet.numActions, learner.device, envSet.obsQuerySize, envSet.obsTokenSize)
+		path, envSet.numActions, learner.device, envSet.obsQuerySize, envSet.obsTokenSize,
+		{"obs": envSet.obsVersion, "actionTable": envSet.actionTableHash})
 
 	# Cross-team-size transfer: a 1v1 teacher watches a projected view of the obs
 	adapter = makeObsAdapter(

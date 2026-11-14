@@ -1,6 +1,6 @@
 # Unit tests for PFSP (prioritized fictitious self-play) opponent sampling.
-# Runs fully offline - no sim/_sim needed, makeActorFor is stubbed out.
-# Usage: python tests/pfsp_test.py
+# Runs offline - the shared fakes and the stubbed makeActorFor live in fakes.py.
+# Usage: python tests/test_pfsp.py
 import json
 import os
 import shutil
@@ -11,11 +11,13 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import learn.opponents as opponents
-from learn.opponents import PFSPConfig, PastOpponentManager
+from learn.opponents import PFSPConfig
 from learn.versions import PolicyVersions, SkillTrackerConfig
+
+from fakes import actorBuilds, makeManager, patchActor, version
 
 passed = failed = 0
 
@@ -29,58 +31,13 @@ def check(name, cond):
         print(f"FAIL: {name}")
 
 
-# --- Fakes -------------------------------------------------------------------
-
-class FakeEnvSet:
-    def __init__(self, numGames, playersPerGame=2):
-        self.arenaPlayerStartIdx = list(range(0, numGames * playersPerGame, playersPerGame))
-        self.obsSize, self.numActions = 10, 4
-        self.terminals = np.zeros(numGames, np.int8)
-        self.ballY = np.zeros(numGames)
-
-    def getStats(self):
-        n = len(self.arenaPlayerStartIdx)
-        return {"team": np.tile([0, 1], n),
-                "ballPos": np.column_stack([np.zeros(n), self.ballY, np.zeros(n)])}
-
-
-class FakePPO:
-    device = torch.device("cpu")
-    useFP16 = False
-    cfg = SimpleNamespace(policyTemperature=1.0)
-
-
-def makeManager(numVersions=3, pastChance=0.2, **pfspKwargs):
-    cfg = SimpleNamespace(randomSeed=0, pastOpponentChance=pastChance, pfsp=PFSPConfig(**pfspKwargs))
-    envSet = FakeEnvSet(10)
-    learner = SimpleNamespace(
-        cfg=cfg, envSet=envSet, ppo=FakePPO(), playerGame=np.repeat(np.arange(10), 2),
-        versions=SimpleNamespace(versions=[
-            {"timesteps": (i + 1) * 1000, "models": {}, "ratings": {}, "winRate": None, "games": 0}
-            for i in range(numVersions)]))
-    return PastOpponentManager(learner), envSet
-
-
-actorBuilds = []
-
-
-def patchActor():
-    global actorBuilds
-    actorBuilds = []
-    opponents.makeActorFor = lambda policy, n, obs, act: actorBuilds.append(1) or object()
-
-
-def version(ts):
-    return {"timesteps": ts, "models": {}, "ratings": {}, "winRate": None, "games": 0}
-
-
 patchActor()
 
 # --- Multi-opponent deployment -----------------------------------------------
 
 mgr, _ = makeManager(numVersions=5, pastChance=0.5, numOpponents=3, enabled=True)
 check("deploys numOpponents distinct versions",
-      len(mgr.groups) == 3 and len({g.ts for g in mgr.groups}) == 3)
+      len(mgr.groups) == 3 and len({g.id for g in mgr.groups}) == 3)
 players = np.concatenate([g.playerIdx for g in mgr.groups])
 games = np.concatenate([g.gameIdx for g in mgr.groups])
 check("groups partition the past games once each", np.array_equal(np.sort(games), mgr.gameIdx))
@@ -116,7 +73,7 @@ check("all-dominated falls back to uniform", np.allclose(mgr.priorities(vs), 1 /
 
 mgr, envSet = makeManager(pastChance=0.1, numOpponents=1, ema=0.5)  # one past game
 vs = mgr.versions.versions
-mgr.groups[0].ts = vs[0]["timesteps"]  # tests below assert on vs[0]
+mgr.groups[0].id = vs[0]["id"]  # tests below assert on vs[0]
 
 envSet.ballY[:] = 5000  # ball in orange's goal: the past version conceded, agent won
 envSet.terminals[:] = 1
@@ -138,19 +95,19 @@ mgr.recordOutcomes(envSet, report)
 check("EMA math 0.5 -> 0.75 on win", vs[0]["winRate"] == 0.75)
 check("report gets win rate", report["Opponent Win Rate"] == 0.75)
 
-mgr.groups[0].ts = 999999  # deployed version evicted from the pool
+mgr.groups[0].id = "evicted"  # deployed version left the pool
 mgr.recordOutcomes(envSet, {})  # must not crash or corrupt anything
 check("evicted deployment is a no-op", vs[0]["winRate"] == 0.75)
 
 # Outcome routing: two groups, opposite results reach two different versions
 mgr, envSet = makeManager(numVersions=3, pastChance=0.2, numOpponents=2, ema=1.0, enabled=True)
-byTs = {v["timesteps"]: v for v in mgr.versions.versions}
+byId = {v["id"]: v for v in mgr.versions.versions}
 envSet.terminals[:] = 1
 envSet.ballY[mgr.groups[0].gameIdx] = 5000  # group 0's version lost
 envSet.ballY[mgr.groups[1].gameIdx] = -5000  # group 1's version won
 mgr.recordOutcomes(envSet, {})
-check("outcome routing: group 0's version lost", byTs[mgr.groups[0].ts]["winRate"] == 1.0)
-check("outcome routing: group 1's version won", byTs[mgr.groups[1].ts]["winRate"] == 0.0)
+check("outcome routing: group 0's version lost", byId[mgr.groups[0].id]["winRate"] == 1.0)
+check("outcome routing: group 1's version won", byId[mgr.groups[1].id]["winRate"] == 0.0)
 
 # --- refresh(): PFSP cadence -------------------------------------------------
 
@@ -182,8 +139,8 @@ check("unchanged pick reuses the actor", len(actorBuilds) == buildsBefore)
 
 mgr, _ = makeManager(enabled=True, numOpponents=1, reselectEvery=3, stalenessRate=0.1)
 vs = mgr.versions.versions
-deployed = next(v for v in vs if v["timesteps"] == mgr.groups[0].ts)
-others = [v for v in vs if v["timesteps"] != mgr.groups[0].ts]
+deployed = next(v for v in vs if v["id"] == mgr.groups[0].id)
+others = [v for v in vs if v["id"] != mgr.groups[0].id]
 deployed["winRate"], others[0]["winRate"], others[1]["winRate"] = 0.6, 0.4, None
 mgr.iterationsSincePick = 3  # force the reselect branch
 mgr.refresh()

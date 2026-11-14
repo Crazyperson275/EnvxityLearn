@@ -93,6 +93,12 @@ struct EnvSetConfig {
 		int obsSize;
 		int numActions;
 
+		// Identity of the obs layout and action table (see ObsBuilder::GetVersion /
+		// ActionParser::GetTableHash), exposed to Python and saved with models so a
+		// save is never loaded against a different environment silently
+		std::string obsVersion;
+		uint64_t actionTableHash = 0;
+
 		std::vector<std::vector<WeightedReward>> rewards;
 		// Parallel to rewards: the reward as a ZeroSumReward*, or NULL. Cast once at
 		// construction instead of dynamic_cast-ing every reward every step

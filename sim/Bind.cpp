@@ -376,6 +376,15 @@ NB_MODULE(_sim, m) {
 		.def("stepSecondHalf", [](PyEnvSet& e, nb::ndarray<int, nb::ndim<1>, nb::c_contig, nb::device::cpu> actions) {
 			if (actions.shape(0) != e.state.numPlayers)
 				RG_ERR_CLOSE("stepSecondHalf(): got " << actions.shape(0) << " actions for " << e.state.numPlayers << " players");
+			// Values are validated here because ParseAction runs on pool threads,
+			// whose exceptions can't propagate back to Python. All parsers share the
+			// action count - actionMasks is sized from parser 0 at construction
+			int maxAction = e.actionParsers[0]->GetActionAmount();
+			for (size_t i = 0; i < actions.shape(0); i++) {
+				int idx = actions.data()[i];
+				if (idx < 0 || idx >= maxAction)
+					RG_ERR_CLOSE("stepSecondHalf(): action index " << idx << " is out of range (have " << maxAction << ")");
+			}
 			IList actionList(actions.data(), actions.data() + actions.shape(0));
 			nb::gil_scoped_release release;
 			e.Sync();
@@ -387,6 +396,8 @@ NB_MODULE(_sim, m) {
 		.def_prop_ro("numActions", [](PyEnvSet& e) { return e.state.actionMasks.size[1]; })
 		.def_prop_ro("obsQuerySize", [](PyEnvSet& e) { return e.obsBuilders[0]->GetQuerySize(); })
 		.def_prop_ro("obsTokenSize", [](PyEnvSet& e) { return e.obsBuilders[0]->GetTokenSize(); })
+		.def_prop_ro("obsVersion", [](PyEnvSet& e) { return e.obsVersion; })
+		.def_prop_ro("actionTableHash", [](PyEnvSet& e) { return e.actionTableHash; })
 		.def_prop_ro("obs", [](PyEnvSet& e) {
 			auto& obs = e.state.obs;
 			return View(obs.data, { obs.size[0], obs.size[1] });

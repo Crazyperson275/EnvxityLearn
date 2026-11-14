@@ -54,7 +54,10 @@ void RLGC::AdvancedObs::BuildObsInto(const Player& player, const GameState& stat
 	}
 
 	AddPlayerToObs(obs, player, inv, ball);
-	FList teammates = {}, opponents = {};
+	auto& teammates = teammatesScratch;
+	auto& opponents = opponentsScratch;
+	teammates.clear();
+	opponents.clear();
 
 	for (auto& otherPlayer : state.players) {
 		if (otherPlayer.carId == player.carId)

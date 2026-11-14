@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import numpy as np
@@ -17,6 +18,20 @@ class StaticPolicy:
     @torch.no_grad()
     def act(self, obs, masks):
         return sampleActions(policyProbs(self.models, obs, masks, self.temperature), False)
+
+
+def shortTs(ts):
+    return f"{ts / 1e6:.1f}M" if ts >= 1e6 else f"{ts / 1e3:.0f}k"
+
+
+# Wraps an actor so it sees the adapter's projected obs. A named helper instead of
+# an inline closure because deploy() builds several actors per loop - a closure
+# defined there would capture the loop variables late and project every external
+# with the last iteration's adapter
+def projectedActor(actor, adapter):
+    def act(obs, masks):
+        return actor(adapter.projectNumpy(obs), masks)
+    return act
 
 
 @dataclass
@@ -43,11 +58,21 @@ class PFSPConfig:
     reselectEvery: int = 4  # Iterations between re-picks (each switch re-captures CUDA graphs)
     stalenessRate: float = 0.02  # Per reselect, unplayed versions' win rate drifts up toward 1
 
+    # Minimum total sampling probability reserved for the external opponents
+    # (cfg.externalOpponents) when PFSP would otherwise give them less: they're few
+    # against a pool of past versions, so once beaten they'd fade to ~explore share
+    # and the agent would forget how to play them. 0 = PFSP free rein. When it
+    # binds, each external gets externalFloor / numExternals and the regular
+    # versions keep their relative weights within the remaining 1 - externalFloor.
+    # Applies to the per-draw distribution - the deployed versions are still
+    # sampled without replacement, so one rotation's realized external share varies
+    externalFloor: float = 0
+
 
 # One deployed past version and the games/players it drives
 @dataclass(eq=False)
 class OpponentGroup:
-    ts: int
+    id: str  # Version identity (uuid for this run's snapshots, content hash for externals)
     gameIdx: np.ndarray
     playerIdx: np.ndarray
     actor: object
@@ -58,17 +83,27 @@ class OpponentGroup:
 # experience is still collected (for the reward pipeline) but never trained on; the
 # Learner filters those players out.
 #
+# The pool is this run's saved versions plus any external opponents from
+# cfg.externalOpponents (previously trained models, loaded by PolicyVersions and
+# marked "external" - they carry a name instead of timesteps, and keep their own
+# obs size/temperature, with an obs projection when they were trained on a
+# different team size). With externals configured the pool is non-empty from the
+# first iteration of a fresh run.
+#
 # Version selection is either uniform (a single version, re-picked whenever a new
 # one is saved) or PFSP, which deploys numOpponents distinct versions at once -
 # the past-opponent games are split evenly between them - sampled weighted by
 # priority from the agent's tracked win rate: competitive versions dominate the
-# rotation while dominated ones fade out
+# rotation while dominated ones fade out (externalFloor can veto the fading for
+# the externals)
 class PastOpponentManager:
     def __init__(self, learner):
         cfg = learner.cfg
         self.versions = learner.versions
         self.envSet = learner.envSet
         self.pfsp = cfg.pfsp
+        if not 0 <= self.pfsp.externalFloor < 1:
+            raise ValueError(f"pfsp.externalFloor must be in [0, 1), got {self.pfsp.externalFloor}")
         # Own rng: refresh() runs on the collector thread (overlap mode) while the
         # learner thread uses the learner's rng, and np.random Generators aren't
         # safe to share across threads
@@ -79,6 +114,13 @@ class PastOpponentManager:
         # Set by the learner thread after a new version is saved; the collector
         # thread rebuilds its actors between passes (CUDA graph capture lives there)
         self.refreshDue = False
+        # External actors cached across rotations, keyed (id, numPlayers, obsSize) -
+        # exactly GraphedActor's captured batch shape, so a chunk-size change maps
+        # to a different entry instead of replaying a wrong-shape graph. LRU order,
+        # capped at two shapes per external so one returning after a gap reuses its
+        # graph instead of recapturing (regular versions aren't cached: their
+        # weights are stale snapshots anyway, and the pool churns through them)
+        self.externalActors = OrderedDict()
 
         # The last games, so game 0 (what render mode shows) stays self-play
         numGames = len(self.envSet.arenaPlayerStartIdx)
@@ -90,9 +132,7 @@ class PastOpponentManager:
         print(f"PastOpponents: {numPastGames}/{numGames} games train against saved versions "
               f"({len(self.playerIdx)} opponent players)")
 
-        ppo = learner.ppo
-        self.makePolicy = lambda models: StaticPolicy(
-            models, ppo.device, ppo.useFP16, ppo.cfg.policyTemperature)
+        self.ppo = learner.ppo
         self.refresh()
 
     def refresh(self, report=None):
@@ -100,8 +140,11 @@ class PastOpponentManager:
         if self.groups and report is not None:
             self.reportDeployed(report)
         if not versions:
-            return  # Fresh run: the first version appears after iteration 1
-        newest = versions[-1]["timesteps"]
+            return  # Fresh run without external opponents: the first version appears after iteration 1
+        # Newest regular version: the "a new one was saved" token. Externals carry
+        # no timesteps and never affect it (None until the first version exists,
+        # which is still a valid nothing-new token)
+        newest = max((v["timesteps"] for v in versions if not v.get("external")), default=None)
 
         if not self.pfsp.enabled:
             # Uniform: keep the same single version until a new one is saved
@@ -111,8 +154,8 @@ class PastOpponentManager:
         else:
             # PFSP: re-pick every reselectEvery iterations, or right away when a new
             # version appears or a deployed one falls out of the pool
-            pool = {v["timesteps"] for v in versions}
-            deployed = {g.ts for g in self.groups}
+            pool = {v["id"] for v in versions}
+            deployed = {g.id for g in self.groups}
             if (self.groups and deployed <= pool and newest == self.seenNewest
                     and self.iterationsSincePick < self.pfsp.reselectEvery):
                 self.iterationsSincePick += 1
@@ -123,7 +166,7 @@ class PastOpponentManager:
             # selves are optimistic about the opponent - drift unplayed versions'
             # estimates up and let explore keep re-measuring them
             for v in versions:
-                if v["timesteps"] not in deployed and v["winRate"] is not None:
+                if v["id"] not in deployed and v["winRate"] is not None:
                     v["winRate"] += self.pfsp.stalenessRate * (1 - v["winRate"])
 
             # Without replacement, so each re-pick deploys distinct versions
@@ -133,26 +176,55 @@ class PastOpponentManager:
         self.seenNewest = newest
         self.reportDeployed(report, announce=True)
 
+    # Builds (or reuses) the actor for an external opponent at a given chunk shape
+    def externalActor(self, version, playerIdx):
+        obsSize = version.get("obsSize", self.envSet.obsSize)
+        key = (version["id"], len(playerIdx), obsSize)
+        cached = self.externalActors.get(key)
+        if cached is not None:
+            self.externalActors.move_to_end(key)
+            hostObs = getattr(cached, "hostObs", None)
+            if hostObs is not None:  # GraphedActor: the key is its captured shape
+                assert tuple(hostObs.shape) == key[1:], "cached external actor shape mismatch"
+            return cached
+
+        ppo = self.ppo
+        actor = makeActorFor(StaticPolicy(version["models"], ppo.device, ppo.useFP16,
+                                          version.get("temperature", ppo.cfg.policyTemperature)),
+                             key[1], key[2], self.envSet.numActions)
+        if version.get("adapter") is not None:
+            actor = projectedActor(actor, version["adapter"])
+        self.externalActors[key] = actor
+        for stale in [k for k in self.externalActors if k[0] == version["id"]][:-2]:
+            del self.externalActors[stale]
+        return actor
+
     def deploy(self, picked):
         if not picked:
             # No versions to play (or no past games at all, e.g. render mode's
             # single self-play game) - the collect loop skips empty group lists
             self.groups = []
             return
-        # Contiguous, near-equal game chunks; a re-picked version keeps its old
-        # actor (and CUDA graph) when its chunk is unchanged
+        # Contiguous, near-equal game chunks; a re-picked regular version keeps its
+        # old actor (and CUDA graph) when its chunk is unchanged, externals reuse
+        # theirs through the cache whenever the chunk shape matches
         chunks = np.array_split(self.gameIdx, len(picked))
         groups = []
         for chunk, version in zip(chunks, picked):
-            prev = next((g for g in self.groups if g.ts == version["timesteps"]
-                         and np.array_equal(g.gameIdx, chunk)), None)
-            if prev is not None:
-                groups.append(prev)
-                continue
             playerIdx = self.playerIdx[np.isin(self.gamePlayers, chunk)]
-            groups.append(OpponentGroup(version["timesteps"], chunk, playerIdx, makeActorFor(
-                self.makePolicy(version["models"]), len(playerIdx),
-                self.envSet.obsSize, self.envSet.numActions)))
+            if not version.get("external"):
+                prev = next((g for g in self.groups if g.id == version["id"]
+                             and np.array_equal(g.gameIdx, chunk)), None)
+                if prev is not None:
+                    groups.append(prev)
+                    continue
+                ppo = self.ppo
+                actor = makeActorFor(StaticPolicy(version["models"], ppo.device, ppo.useFP16,
+                                                  version.get("temperature", ppo.cfg.policyTemperature)),
+                                     len(playerIdx), self.envSet.obsSize, self.envSet.numActions)
+            else:
+                actor = self.externalActor(version, playerIdx)
+            groups.append(OpponentGroup(version["id"], chunk, playerIdx, actor))
         self.groups = groups
 
     # Weighted sampling without replacement from the priority distribution
@@ -164,24 +236,26 @@ class PastOpponentManager:
     def reportDeployed(self, report, announce=False):
         if report is None or not self.groups:
             return
-        byTs = {v["timesteps"]: v for v in (self.versions.versions if self.versions else [])}
-        report["Opponent Versions"] = "+".join(self.shortTs(g.ts) for g in self.groups)
-        rates = [byTs[g.ts]["winRate"] for g in self.groups
-                 if g.ts in byTs and byTs[g.ts]["winRate"] is not None]
+        byId = {v["id"]: v for v in (self.versions.versions if self.versions else [])}
+        report["Opponent Versions"] = "+".join(self.label(byId.get(g.id)) for g in self.groups)
+        rates = [byId[g.id]["winRate"] for g in self.groups
+                 if g.id in byId and byId[g.id]["winRate"] is not None]
         if rates:
             report["Opponent Win Rate"] = float(np.mean(rates))
         if announce:
             parts = []
             for g in self.groups:
-                v = byTs.get(g.ts)
+                v = byId.get(g.id)
                 note = (f" (agent win rate {v['winRate']:.0%} over {v['games']} games)"
                         if v is not None and v["winRate"] is not None else "")
-                parts.append(f"{self.shortTs(g.ts)}{note}")
+                parts.append(f"{self.label(v)}{note}")
             print("PastOpponents: now playing " + ", ".join(parts))
 
     @staticmethod
-    def shortTs(ts):
-        return f"{ts / 1e6:.1f}M" if ts >= 1e6 else f"{ts / 1e3:.0f}k"
+    def label(version):
+        if version is None:
+            return "?"  # Deployed version left the pool between refreshes
+        return version.get("name") or shortTs(version["timesteps"])
 
     # Sampling distribution: (1 - explore) spread over priorities plus explore kept
     # uniform, so stale and unmeasured versions keep coming back for re-measurement
@@ -194,15 +268,29 @@ class PastOpponentManager:
         probs = np.full(len(versions), pfsp.explore / len(versions))
         if weights.sum() > 0:
             probs += (1 - pfsp.explore) * weights / weights.sum()
-        return probs / probs.sum()
+        probs /= probs.sum()
+
+        # External floor, mass-based so it's a true guarantee: when the externals'
+        # total is under the floor they're set to exactly floor (split evenly) and
+        # the regulars are scaled to fill the rest, keeping their relative weights.
+        # No renormalize afterwards, so nothing can drift back under the floor
+        floor = pfsp.externalFloor
+        if floor > 0:
+            ext = np.array([v.get("external", False) for v in versions])
+            if ext.any() and probs[ext].sum() < floor:
+                probs[ext] = floor / ext.sum()
+                probs[~ext] *= (1 - floor) / probs[~ext].sum()
+        return probs
 
     # Win/loss tracking: goal-terminal past-opponent games decide a winner by ball
-    # position (same read as PolicyVersions' skill matches); truncations have none
+    # position (same read as PolicyVersions' skill matches); truncations have none.
+    # Externals update through this same path, so their winRate/games follow the
+    # exact EMA/cumulative rule the regular versions use
     def recordOutcomes(self, envSet, report):
-        byTs = {v["timesteps"]: v for v in self.versions.versions} if self.versions else {}
+        byId = {v["id"]: v for v in self.versions.versions} if self.versions else {}
         stats = None
         for g in self.groups:
-            version = byTs.get(g.ts)
+            version = byId.get(g.id)
             if version is None:
                 continue  # Evicted from the pool; refresh() re-picks next iteration
             ended = g.gameIdx[envSet.terminals[g.gameIdx] == 1]

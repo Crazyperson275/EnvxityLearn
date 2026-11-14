@@ -39,9 +39,9 @@ def makeEnv(idx):
     env.obsBuilder = sim.AdvancedObs()
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.2),
-        (sim.RandomMutator(True, True, False), 0.4),
-        (sim.RandomMutator(True, True, True), 0.4)
+        (sim.KickoffMutator(), 0.4),
+        (sim.RandomMutator(True, True, False), 0.6),
+        #(sim.RandomMutator(True, True, True), 0.4)
 
     ])
     return env
@@ -78,7 +78,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 3_000_000
+    ts_itr = 1_000_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -92,7 +92,7 @@ def main():
     # This is the scale for normalized entropy, it doesn't need changing if you add more actions
     # Starting point for the entropy controller below, it takes over from here
     cfg.ppo.entropyScale = 0.035
-    cfg.ppo.gaeGamma = 0.997
+    cfg.ppo.gaeGamma = 0.99
     cfg.ppo.policyLR = 1e-4
     cfg.ppo.criticLR = 2e-4
 
@@ -112,8 +112,8 @@ def main():
     # it down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
     ent.enabled = True
-    ent.targetStart = 0.65
-    ent.targetEnd = 0.65
+    ent.targetStart = 0.5
+    ent.targetEnd = 0.5
 
     cfg.skillTracker.enabled = True
 
@@ -134,19 +134,19 @@ def main():
     # too (this 1v1 model teaching the 2v2 student): the teacher watches a projected
     # obs - itself + the opponent nearest the ball - so its 1s habits become the
     # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
-    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/test/"
-    cfg.transferDistillSteps = 3_000_000          # total env steps of distillation
-    cfg.transferDistillPhaseSteps = 500_000       # steps per phase (budget/this = phase count)
+    cfg.transferFrom = r""
+    cfg.transferDistillSteps = 50_000_000          # total env steps of distillation
+    cfg.transferDistillPhaseSteps = 1_000_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
     cfg.transferDistillLR = 3e-4
     cfg.transferDistillStudentActPortion = 0.25   # last portion: student acts, teacher labels
 
-    # 25% of games: orange side plays a random saved version (blue still trains).
+    # 20% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
-    # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~12.5%
+    # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~10%
     cfg.pastOpponentChance = 0.2
     cfg.tsPerVersion = 100_000_000
-    cfg.maxOldVersion = 64
+    cfg.maxOldVersions = 64
 
     # PFSP: the past-opponent version is now sampled by priority from the agent's
     # tracked win rate against each saved version (measured from these games as they
@@ -154,6 +154,15 @@ def main():
     # dominated ones fade out. See PFSPConfig for the knobs
     cfg.pfsp.enabled = True
     cfg.pfsp.numOpponents = 16
+
+    # External opponents: previously trained models (other runs, other architectures,
+    # even a 1v1 model in this 2v2 env) mixed into the same pool as extra opponents.
+    # Paths point at a models.pt or its checkpoint folder (relative = project
+    # folder) - use frozen checkpoints, not a folder an active run is still writing.
+    # externalFloor reserves a minimum share of the opponent draws for them, so they
+    # don't fade out of the rotation once the agent starts beating them
+    # cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/checkpoints/50000000"]
+    # cfg.pfsp.externalFloor = 0.2
 
     cfg.overlapCollectAndLearn = False
 
@@ -167,7 +176,7 @@ def main():
     }
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = False
+    cfg.renderMode = True
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

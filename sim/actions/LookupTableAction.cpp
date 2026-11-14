@@ -1,4 +1,5 @@
 #include "LookupTableAction.h"
+#include <cstring>
 
 RLGC::LookupTableAction::LookupTableAction() {
 	constexpr float
@@ -110,6 +111,28 @@ RLGC::LookupTableAction::LookupTableAction() {
 			for (int i = 0; i < actions.size(); i++)
 				result[i] |= jumpMask[i];
 	}
+
+	// Hash the exact contents (float bit patterns + mask combos), not the generator
+	// code, so it only changes when the table a model was trained on actually changes
+	uint64_t hash = 14695981039346656037ull;
+	auto fnv = [&hash](const void* data, size_t size) {
+		auto bytes = (const uint8_t*)data;
+		for (size_t i = 0; i < size; i++) {
+			hash ^= bytes[i];
+			hash *= 1099511628211ull;
+		}
+	};
+	for (const Action& action : actions) {
+		const float* vals = action.begin();
+		for (size_t i = 0; i < Action::ELEM_AMOUNT; i++) {
+			uint32_t bits;
+			memcpy(&bits, vals + i, sizeof(bits));
+			fnv(&bits, sizeof(bits));
+		}
+	}
+	for (const auto& combo : maskCombos)
+		fnv(combo.data(), combo.size() * sizeof(combo[0]));
+	tableHash = hash;
 }
 
 void RLGC::LookupTableAction::GetActionMaskInto(const Player& player, const GameState& state, std::vector<uint8_t>& out) {

@@ -57,7 +57,10 @@ void RLGC::AttentionObs::BuildObsInto(const Player& player, const GameState& sta
 
 	AddTokenToObs(obs, BALL, ball, self, ball, NULL);
 
-	FList teammates = {}, opponents = {};
+	auto& teammates = teammatesScratch;
+	auto& opponents = opponentsScratch;
+	teammates.clear();
+	opponents.clear();
 	int numTeammates = 0, numOpponents = 0;
 	for (auto& otherPlayer : state.players) {
 		if (otherPlayer.carId == player.carId)
@@ -75,7 +78,9 @@ void RLGC::AttentionObs::BuildObsInto(const Player& player, const GameState& sta
 		RG_ERR_CLOSE("AttentionObs: Too many opponents for obs, maximum is " << maxPlayers);
 
 	obs += teammates;
-	obs += FList((maxPlayers - 1 - numTeammates) * GetTokenSize());
+	padScratch.assign((maxPlayers - 1 - numTeammates) * GetTokenSize(), 0.f);
+	obs += padScratch;
 	obs += opponents;
-	obs += FList((maxPlayers - numOpponents) * GetTokenSize());
+	padScratch.assign((maxPlayers - numOpponents) * GetTokenSize(), 0.f);
+	obs += padScratch;
 }

@@ -5,9 +5,9 @@ import math
 import msvcrt
 import os
 import queue
-import random
 import shutil
 import socket
+import sys
 import threading
 import time
 import traceback
@@ -29,6 +29,31 @@ from .versions import PolicyVersions, SkillTrackerConfig
 
 projectFolder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 renderAddress = ("127.0.0.1", 9273)  # RocketSimVis's default port
+
+# Overlap-mode teardown: warn this often while waiting for the collector thread,
+# give up after this long (it's a daemon, the process can exit without it).
+# Module-level constants so tests can shrink them and exercise the give-up path
+_OVERLAP_JOIN_WARN_S = 10
+_OVERLAP_JOIN_GIVEUP_S = 60
+_EMERGENCY_SAVE_TIMEOUT_S = 30
+
+
+# Joins a stuck thread loudly instead of hanging teardown forever. Returns True if
+# the thread exited, False if it was abandoned
+def joinThreadLoud(thread, name):
+	waited = 0
+	while thread.is_alive() and waited < _OVERLAP_JOIN_GIVEUP_S:
+		thread.join(timeout=_OVERLAP_JOIN_WARN_S)
+		if not thread.is_alive():
+			break
+		waited += _OVERLAP_JOIN_WARN_S
+		if waited < _OVERLAP_JOIN_GIVEUP_S:
+			print(f"Learner: {name} thread still running after {waited}s, waiting...")
+	if thread.is_alive():
+		print(f"Learner: {name} thread did not exit within {_OVERLAP_JOIN_GIVEUP_S}s, giving up "
+			  "(daemon thread, its output may interleave with shutdown)")
+		return False
+	return True
 
 
 @dataclass
@@ -81,6 +106,20 @@ class LearnerConfig:
     # uniformly at random - competitive versions dominate the rotation, dominated ones
     # fade out
     pfsp: PFSPConfig = field(default_factory=PFSPConfig)
+
+    # Previously trained models to also play against, alongside the saved versions
+    # of this run (paths to a models.pt or its checkpoint folder, relative paths
+    # resolve from the project folder). They join the same PFSP pool - sampled by
+    # tracked win rate like any past version, with pfsp.externalFloor to keep them
+    # from fading out once beaten. Each keeps its own architecture and obs size: a
+    # 1v1 model in a bigger env plays through an obs projection (each player
+    # independently sees itself + the opponent nearest the ball, no teammate
+    # awareness, so win rates against it aren't comparable with full-team
+    # opponents). Point at frozen checkpoints - a models.pt an active run is still
+    # writing changes its identity (and tracked stats) on every save. Needs
+    # pastOpponentChance > 0; with externals configured, the opponent pool is
+    # non-empty from the first iteration of a fresh run
+    externalOpponents: list = field(default_factory=list)
 
     # Truncates every game's first episode at a random step when a fresh EnvSet is
     # made, spreading episode phases (all arenas start synchronized and near-constant
@@ -274,6 +313,16 @@ class Learner:
             self.load()
             if self.versions:
                 self.versions.load(self.totalTimesteps)
+                # Externals join the pool after the regular versions load (render
+                # mode force-disables the pool above and skips them with it)
+                if cfg.externalOpponents:
+                    if cfg.pastOpponentChance <= 0:
+                        raise ValueError(
+                            "cfg.externalOpponents needs cfg.pastOpponentChance > 0: they play "
+                            "in the past-opponent games, and with none configured they'd never deploy")
+                    self.versions.loadExternal([
+                        p if os.path.isabs(p) else os.path.join(projectFolder, p)
+                        for p in cfg.externalOpponents])
 
         self.transferPath = ""
         if cfg.transferFrom and cfg.transferDistillSteps > 0:
@@ -404,7 +453,7 @@ class Learner:
                 if not self.staggerSchedule:
                     self.staggerSchedule = None
 
-            if self.stepCallback and random.random() <= 0.25:
+            if self.stepCallback and self.collectRng.random() <= 0.25:
                 self.stepCallback(envSet, report)
             if cfg.addRewardsToMetrics and self.collectRng.integers(cfg.rewardSampleRandInterval) == 0:
                 self.addRewardMetrics(report)
@@ -536,9 +585,13 @@ class Learner:
             tLogProbs = upload(exp["logProbs"])
             tTruncObs = torch.from_numpy(exp["truncNextObs"]).to(dev)
 
-        values = valuesGPU.cpu().numpy()  # Waits for the value pass
+        # Queued before the first sync below: the truncation-value kernels run during
+        # the main values' transfer, instead of paying a second round trip + device
+        # sync after it
+        truncValuesGPU = self.ppo.valuesBatched(tTruncObs)
+        values = valuesGPU.cpu().numpy()  # Waits for both queued passes
         truncValues = np.zeros_like(values)
-        truncValues[exp["truncRows"]] = self.ppo.valuesBatched(tTruncObs).cpu().numpy()
+        truncValues[exp["truncRows"]] = truncValuesGPU.cpu().numpy()
 
         t = time.perf_counter()
         returnStd = self.returnStat.std() if self.returnStat else 1
@@ -561,13 +614,20 @@ class Learner:
         report["Episode Length"] = len(exp["terminals"]) / max((exp["terminals"] != 0).sum(), 1)
 
         t = time.perf_counter()
+        # GAE outputs stage through pinned buffers so the host->device copies run
+        # asynchronously (pageable .to(dev) blocks the learner thread), the same
+        # trick as the experience uploads. Fresh tensors each iteration, consumed by
+        # learn() on this same stream
+        def pinUpload(arr):
+            return torch.from_numpy(arr).pin_memory().to(dev, non_blocking=True)
+
         self.ppo.learn({
             "obs": tObs,
             "masks": tMasks,
             "actions": tActions,
             "logProbs": tLogProbs,
-            "advantages": torch.from_numpy(advantages).to(dev),
-            "targetValues": torch.from_numpy(targetValues).to(dev),
+            "advantages": pinUpload(advantages),
+            "targetValues": pinUpload(targetValues),
         }, report)
         report["PPO Learn Time"] = time.perf_counter() - t
         report["Consumption Time"] = time.perf_counter() - consumeStart
@@ -662,12 +722,20 @@ class Learner:
         if cfg.overlapCollectAndLearn and self.device.type == "cuda":
             return self.startOverlapped()
 
-        while True:
-            report, prevTimesteps = self.iteration()
-            if self.presentIteration(report, prevTimesteps):
-                if self.metrics:
-                    self.metrics.finish()
-                return
+        try:
+            while True:
+                report, prevTimesteps = self.iteration()
+                if self.presentIteration(report, prevTimesteps):
+                    return
+        except Exception:
+            # KeyboardInterrupt and friends pass through untouched (fast exit, no
+            # save); a real crash tries to keep the progress since the last save
+            traceback.print_exc()
+            self.emergencySave()
+            raise
+        finally:
+            if self.metrics:
+                self.metrics.finish()
 
     def startOverlapped(self):
         """Two-thread training: the collector gathers the next batch with a frozen
@@ -723,59 +791,74 @@ class Learner:
         collector = threading.Thread(target=collectWorker, daemon=True)
         collector.start()
 
+        # Inner finally stops the collector BEFORE the outer except can save: the
+        # emergency save then runs with no other thread touching the learner state
         try:
-            while True:
-                try:
-                    item = expQueue.get(timeout=0.5)
-                except queue.Empty:
-                    if stopEvent.is_set():
+            try:
+                while True:
+                    try:
+                        item = expQueue.get(timeout=0.5)
+                    except queue.Empty:
+                        if stopEvent.is_set():
+                            break
+                        continue
+                    if item is None:
                         break
-                    continue
-                if item is None:
-                    break
-                stepsCollected, exp, report = item
+                    stepsCollected, exp, report = item
 
-                self.ppo.applyLRDecay(self.totalTimesteps, report,
-                                      self.klController.factor if self.klController else 1)
-                if self.rewardScheduler:
-                    # Applies while the collector is already gathering the next batch,
-                    # so weights are one iteration (~timestepsPerIteration) behind the
-                    # schedule anchor - negligible against schedules spanning billions
-                    self.rewardScheduler.apply(self.totalTimesteps, report)
+                    self.ppo.applyLRDecay(self.totalTimesteps, report,
+                                          self.klController.factor if self.klController else 1)
+                    if self.rewardScheduler:
+                        # Applies while the collector is already gathering the next batch,
+                        # so weights are one iteration (~timestepsPerIteration) behind the
+                        # schedule anchor - negligible against schedules spanning billions
+                        self.rewardScheduler.apply(self.totalTimesteps, report)
 
-                self.consume(exp, report)
+                    self.consume(exp, report)
 
-                # Publish the fresh weights to the snapshot the collector acts with,
-                # ordered on the collector's stream: after the learn kernels that
-                # produced them and before the next replay, so a replay never sees a
-                # half-updated weight set. The wait back keeps the next learn's
-                # optimizer writes from racing these copies
-                learnerStream = torch.cuda.current_stream()
-                collectorStream.wait_stream(learnerStream)
-                with torch.cuda.stream(collectorStream), torch.no_grad():
-                    for name, snap in snapModels.items():
-                        for pSnap, pLive in zip(snap.parameters(), self.ppo.models[name].parameters()):
-                            pSnap.copy_(pLive, non_blocking=True)
-                learnerStream.wait_stream(collectorStream)
+                    # Publish the fresh weights to the snapshot the collector acts with,
+                    # ordered on the collector's stream: after the learn kernels that
+                    # produced them and before the next replay, so a replay never sees a
+                    # half-updated weight set. The wait back keeps the next learn's
+                    # optimizer writes from racing these copies
+                    learnerStream = torch.cuda.current_stream()
+                    collectorStream.wait_stream(learnerStream)
+                    with torch.cuda.stream(collectorStream), torch.no_grad():
+                        for name, snap in snapModels.items():
+                            for pSnap, pLive in zip(snap.parameters(), self.ppo.models[name].parameters()):
+                                pSnap.copy_(pLive, non_blocking=True)
+                    learnerStream.wait_stream(collectorStream)
 
-                wall = time.perf_counter()
-                report["Collection Steps/Second"] = stepsCollected / report["Collection Time"]
-                report["Consumption Steps/Second"] = stepsCollected / report["Consumption Time"]
-                # Wall rate between iteration completions: the honest throughput
-                # measure while collection and consumption overlap
-                report["Overall Steps/Second"] = stepsCollected / max(wall - self.lastIterWall, 1e-9)
-                self.lastIterWall = wall
+                    wall = time.perf_counter()
+                    report["Collection Steps/Second"] = stepsCollected / report["Collection Time"]
+                    report["Consumption Steps/Second"] = stepsCollected / report["Consumption Time"]
+                    # Wall rate between iteration completions: the honest throughput
+                    # measure while collection and consumption overlap
+                    report["Overall Steps/Second"] = stepsCollected / max(wall - self.lastIterWall, 1e-9)
+                    self.lastIterWall = wall
 
-                prevTimesteps = self.endIteration(report, stepsCollected)
-                if self.presentIteration(report, prevTimesteps):
-                    break
-        finally:
-            stopEvent.set()
-            collector.join(timeout=10)
-            if self.metrics:
-                self.metrics.finish()
-            if collectorErrors:
-                raise RuntimeError("Collector thread failed:\n" + collectorErrors[0])
+                    prevTimesteps = self.endIteration(report, stepsCollected)
+                    if self.presentIteration(report, prevTimesteps):
+                        break
+            finally:
+                stopEvent.set()
+                collectorExited = joinThreadLoud(collector, "collector")
+                if self.metrics:
+                    self.metrics.finish()
+                if collectorErrors:
+                    if sys.exc_info()[1] is None:
+                        # No learner exception in flight: the collector failure is
+                        # the root cause; raising here would mask it otherwise
+                        raise RuntimeError("Collector thread failed:\n" + collectorErrors[0])
+                    print("Learner: collector also failed (original exception is the one raised):\n"
+                          + collectorErrors[0])
+        except Exception:
+            traceback.print_exc()
+            if collectorExited:
+                self.emergencySave()
+            else:
+                print("Learner: collector was abandoned mid-shutdown, skipping the emergency save")
+            raise
 
     # Plays the newest save from any build folder in RocketSimVis, start RocketSimVis first
     def render(self):
@@ -805,11 +888,20 @@ class Learner:
                     newest = None  # Training deleted an old save mid-check, looks again next reset
                 if newest:
                     if newest != self.renderSave:
-                        self.renderSave = newest
+                        savedFolder = cfg.checkpointFolder
                         cfg.checkpointFolder = os.path.dirname(newest)
-                        with contextlib.redirect_stdout(None):
-                            self.load()
-                        print(f"\rWatching: {self.totalTimesteps:,} steps", end="", flush=True)
+                        try:
+                            with contextlib.redirect_stdout(None):
+                                self.load()
+                        except Exception as e:
+                            # Pruned mid-read, truncated stats.json, mismatched model
+                            # config...: keep the previous save playing and retry at
+                            # the next reset instead of crashing the render loop
+                            cfg.checkpointFolder = savedFolder
+                            print(f"\nRender: failed to load \"{newest}\" ({e!r}), keeping the previous save")
+                        else:
+                            self.renderSave = newest
+                            print(f"\rWatching: {self.totalTimesteps:,} steps", end="", flush=True)
 
             self.envSet.reset()
             obs, masks = self.envSet.obs.copy(), self.envSet.actionMasks.copy()
@@ -853,8 +945,8 @@ class Learner:
         # Saves still being written have no models.pt yet
         return sorted(int(name) for name in os.listdir(folder) if name.isdigit() and os.path.exists(os.path.join(folder, name, "models.pt")))
 
-    def save(self):
-        folder = os.path.join(self.cfg.checkpointFolder, str(self.totalTimesteps))
+    def save(self, folder=None, prune=True):
+        folder = folder or os.path.join(self.cfg.checkpointFolder, str(self.totalTimesteps))
         print(f'Saving to folder "{folder}"...')
         os.makedirs(folder, exist_ok=True)
         stats = {
@@ -870,17 +962,79 @@ class Learner:
             stats["entropyController"] = self.entropyController.state()
         if self.klController:
             stats["klController"] = self.klController.state()
-        with open(os.path.join(folder, "stats.json"), "w") as f:
+        # Both files renamed into place: a crash mid-save can leave a folder missing
+        # a file, but never a truncated one (the root cause of corrupt stats.jsons)
+        with open(os.path.join(folder, "stats.json.tmp"), "w") as f:
             json.dump(stats, f, indent=4)
-        # Written last and renamed into place, so render mode never reads half a file
-        torch.save(self.ppo.state(), os.path.join(folder, "models.pt.tmp"))
+        os.replace(os.path.join(folder, "stats.json.tmp"), os.path.join(folder, "stats.json"))
+        # Written last, so render mode never reads a save without its stats.
+        # envVersions records the obs layout + action table identity this model was
+        # trained on, so loading it as a teacher/external opponent against a
+        # different environment is a startup error instead of silent garbage
+        state = self.ppo.state()
+        state["envVersions"] = {"obs": self.envSet.obsVersion, "actionTable": self.envSet.actionTableHash}
+        torch.save(state, os.path.join(folder, "models.pt.tmp"))
         os.replace(os.path.join(folder, "models.pt.tmp"), os.path.join(folder, "models.pt"))
 
-        saved = self.checkpointDirs()
-        if self.cfg.checkpointsToKeep != -1:
-            for ts in saved[:-self.cfg.checkpointsToKeep]:
-                shutil.rmtree(os.path.join(self.cfg.checkpointFolder, str(ts)))
+        if prune and self.cfg.checkpointsToKeep > 0:  # 0 and -1 both mean keep all
+            for ts in self.checkpointDirs()[:-self.cfg.checkpointsToKeep]:
+                try:
+                    shutil.rmtree(os.path.join(self.cfg.checkpointFolder, str(ts)))
+                except OSError as e:
+                    # Windows: a file held open (render mode reading it) can't be
+                    # deleted - warn and retry at the next save instead of dying
+                    print(f"Learner: couldn't prune old checkpoint {ts} ({e!r}), will retry next save")
         print(" > Done.")
+
+    # Crash-path save: a distinct folder (non-digit name, so checkpointDirs() and
+    # normal pruning never see it), time-bounded so a hung save can't stall
+    # teardown, and capped so a crash loop can't fill the disk. Files land through
+    # save()'s atomic writes, so an abandoned attempt is missing-file at worst
+    def emergencySave(self):
+        if not self.cfg.checkpointFolder:
+            return
+        folder = os.path.join(self.cfg.checkpointFolder, f"emergency-{int(time.time())}")
+        print(f"Learner: crash detected, attempting emergency save to \"{folder}\"...")
+
+        def run():
+            try:
+                self.save(folder, prune=False)
+            except Exception:
+                print("Learner: emergency save failed:\n" + traceback.format_exc())
+
+        # Daemon + join: the timeout can actually be honored because nothing has
+        # to interrupt the save thread, only stop waiting for it
+        saveThread = threading.Thread(target=run, daemon=True)
+        saveThread.start()
+        saveThread.join(timeout=_EMERGENCY_SAVE_TIMEOUT_S)
+        if saveThread.is_alive():
+            print(f"Learner: emergency save to \"{folder}\" didn't finish in "
+                  f"{_EMERGENCY_SAVE_TIMEOUT_S}s, abandoning it "
+                  "(the folder may be incomplete - check it before relying on it)")
+
+        # Cap: keep the 3 newest emergency saves
+        try:
+            emergencies = sorted(name for name in os.listdir(self.cfg.checkpointFolder)
+                                 if name.startswith("emergency-"))
+            for old in emergencies[:-3]:
+                shutil.rmtree(os.path.join(self.cfg.checkpointFolder, old))
+        except OSError as e:
+            print(f"Learner: couldn't prune old emergency saves ({e!r})")
+
+    # Moves a corrupt checkpoint folder out of checkpointDirs()'s view (non-digit
+    # suffix), so it can't be picked again or collide with a future save at the
+    # same timestep
+    def quarantineCheckpoint(self, folder):
+        target = folder + "-corrupt"
+        n = 1
+        while os.path.exists(target):
+            target = f"{folder}-corrupt{n}"
+            n += 1
+        try:
+            os.rename(folder, target)
+            print(f" > Checkpoint had an unreadable stats.json, moved to \"{target}\"")
+        except OSError as e:
+            print(f" > Checkpoint \"{folder}\" is corrupt and couldn't be moved ({e!r}), skipping it")
 
     def load(self):
         print(f'Loading most recent checkpoint in "{self.cfg.checkpointFolder}"...')
@@ -889,21 +1043,31 @@ class Learner:
             if not self.cfg.renderMode:
                 print(" > No checkpoints found, starting new model.")
             return
-        folder = os.path.join(self.cfg.checkpointFolder, str(saved[-1]))
-        print(f' > Loading checkpoint "{folder}"...')
-        self.ppo.loadState(torch.load(os.path.join(folder, "models.pt"), map_location=self.device))
-        self.loadedCheckpoint = True  # Suppresses the transferFrom distillation
-        with open(os.path.join(folder, "stats.json")) as f:
-            stats = json.load(f)
-        self.totalTimesteps = stats["totalTimesteps"]
-        self.totalIterations = stats["totalIterations"]
-        self.runId = stats["runId"]
-        if self.returnStat and "returnStat" in stats:
-            vars(self.returnStat).update(stats["returnStat"])
-        if self.versions and "skillRatings" in stats:
-            self.versions.curRatings = stats["skillRatings"]
-        if self.entropyController and "entropyController" in stats:
-            self.entropyController.loadState(stats["entropyController"])
-        if self.klController and "klController" in stats:
-            self.klController.loadState(stats["klController"])
-        print(" > Done.")
+        # Newest first: a corrupt newest save is quarantined and the next-oldest
+        # loads instead (counters restore from it, i.e. slightly earlier progress).
+        # Model-config mismatches still raise: falling back to an older
+        # architecture silently would be worse than failing
+        for ts in reversed(saved):
+            folder = os.path.join(self.cfg.checkpointFolder, str(ts))
+            print(f' > Loading checkpoint "{folder}"...')
+            self.ppo.loadState(torch.load(os.path.join(folder, "models.pt"), map_location=self.device))
+            try:
+                with open(os.path.join(folder, "stats.json")) as f:
+                    stats = json.load(f)
+                self.totalTimesteps = stats["totalTimesteps"]
+                self.totalIterations = stats["totalIterations"]
+                self.runId = stats["runId"]
+            except (json.JSONDecodeError, KeyError, FileNotFoundError):
+                self.quarantineCheckpoint(folder)
+                continue
+            self.loadedCheckpoint = True  # Suppresses the transferFrom distillation
+            if self.returnStat and "returnStat" in stats:
+                vars(self.returnStat).update(stats["returnStat"])
+            if self.versions and "skillRatings" in stats:
+                self.versions.curRatings = stats["skillRatings"]
+            if self.entropyController and "entropyController" in stats:
+                self.entropyController.loadState(stats["entropyController"])
+            if self.klController and "klController" in stats:
+                self.klController.loadState(stats["klController"])
+            print(" > Done.")
+            return

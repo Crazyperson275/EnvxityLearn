@@ -1,13 +1,18 @@
+import hashlib
 import json
 import os
 import shutil
+import time
 from dataclasses import dataclass
+from uuid import uuid4
 
 import numpy as np
 import torch
 
 import sim
-from .ppo import policyProbs, sampleActions
+from .distill import makeObsAdapter
+from .opponents import shortTs
+from .ppo import loadPPO, policyProbs, sampleActions
 
 
 @dataclass
@@ -45,7 +50,10 @@ class PolicyVersions:
         self.curRatings = {}
         self.iterationsSinceRan = 0
         self.curGoals = 0
-        self.continuation = None  # (old version index, new team, sim time) when the last run needs more goals
+        # (old version dict, new team, sim time) when the last run needs more goals.
+        # The dict itself, not an index - pruning shifts indices and would silently
+        # credit the resumed match to a different version
+        self.continuation = None
 
         if self.skill.enabled:
             def skillMakeEnv(idx):
@@ -66,11 +74,22 @@ class PolicyVersions:
 
     def add(self, timesteps):
         # winRate/games: the live agent's head-to-head vs this snapshot (PFSP;
-        # None = unmeasured, the PastOpponentManager fills them in as games finish)
-        self.versions.append({"timesteps": timesteps, "models": self.ppo.copyPolicy(),
+        # None = unmeasured, the PastOpponentManager fills them in as games finish).
+        # id: lineage marker - versions recreated at a reused timestep (resume from
+        # an older checkpoint, manual rollback) carry a new id, so save() rewrites
+        # their policy.pt instead of trusting the stale one
+        self.versions.append({"timesteps": timesteps, "id": uuid4().hex, "models": self.ppo.copyPolicy(),
                               "ratings": dict(self.curRatings), "winRate": None, "games": 0})
-        self.versions.sort(key=lambda v: v["timesteps"])
-        del self.versions[:-self.learner.cfg.maxOldVersions]
+        # External opponents (which carry no "timesteps") stay in front in config
+        # order; they're never sorted against the regular versions and the pruning
+        # below only ever cuts regulars - externals are an explicit config choice,
+        # not run history
+        externals = [v for v in self.versions if v.get("external")]
+        regular = [v for v in self.versions if not v.get("external")]
+        regular.sort(key=lambda v: v["timesteps"])
+        if self.learner.cfg.maxOldVersions > 0:  # 0 keeps everything
+            del regular[:-self.learner.cfg.maxOldVersions]
+        self.versions = externals + regular
 
     def onIteration(self, report, totalTimesteps, prevTimesteps):
         cfg = self.learner.cfg
@@ -92,19 +111,34 @@ class PolicyVersions:
     @torch.no_grad()
     def runSkillMatches(self, report):
         skill, envSet, rng = self.skill, self.envSet, self.learner.rng
+        old = None
         if self.continuation:
-            oldIdx, newTeam, totalSimTime = self.continuation
-        else:
-            oldIdx, newTeam, totalSimTime = rng.integers(len(self.versions)), int(rng.integers(2)), 0
+            cand, newTeam, totalSimTime = self.continuation
+            # Identity, not ==: the dicts hold tensors, equality would raise on them
+            if any(cand is v for v in self.versions):
+                old = cand
+            else:
+                print(" > Continuation version left the pool, starting a fresh match")
+        if old is None:
+            # Only this run's own snapshots get rated: externals would make the live
+            # agent's rating history depend on which extra models were configured,
+            # and their obs may need a projection this match loop doesn't apply
+            cands = [v for v in self.versions if not v.get("external")]
+            if not cands:
+                print(" > Only external opponents in the pool, skipping skill matches")
+                return
+            old = cands[int(rng.integers(len(cands)))]
+            newTeam = int(rng.integers(2))
+            totalSimTime = 0
             envSet.reset()
         self.continuation = None
 
-        old = self.versions[oldIdx]
         isNew = self.teams == newTeam
         dev = self.ppo.device
         newMask = torch.from_numpy(isNew).to(dev)
         temp = self.ppo.cfg.policyTemperature
         print(f"Running skill matches (simTime={skill.simTime})...")
+        matchStart = time.perf_counter()
         prevRatings = dict(self.curRatings)
 
         stepTime = self.learner.cfg.tickSkip / 120
@@ -139,33 +173,62 @@ class PolicyVersions:
             delta = rating - prevRatings.get(mode, skill.initialRating)
             print(f" > {mode} = {rating:.2f} ({delta:+.2f})")
             report["Rating/" + mode] = rating
+        print(f" > Skill matches took {time.perf_counter() - matchStart:.1f}s")
 
         if self.curGoals < envSet.numGames and totalSimTime < skill.maxSimTime:
             # Not enough goals yet, the same versions keep playing from here next time
             print(f" > Forcing continuation ({self.curGoals}/{envSet.numGames})")
-            self.continuation = (oldIdx, newTeam, totalSimTime)
+            self.continuation = (old, newTeam, totalSimTime)
         else:
             self.curGoals = 0
 
     def save(self):
         os.makedirs(self.folder, exist_ok=True)
-        kept = {v["timesteps"] for v in self.versions}
+        kept = {v["timesteps"] for v in self.versions if not v.get("external")}
         for name in os.listdir(self.folder):
             if name.isdigit() and int(name) not in kept:
-                shutil.rmtree(os.path.join(self.folder, name))
+                try:
+                    shutil.rmtree(os.path.join(self.folder, name))
+                except OSError as e:
+                    # Locked file etc.: warn and retry at the next save, not a crash
+                    print(f"PolicyVersions: couldn't prune old version {name} ({e!r}), will retry next save")
 
         for version in self.versions:
+            if version.get("external"):
+                continue  # Weights live wherever the config points; only stats are ours (below)
             folder = os.path.join(self.folder, str(version["timesteps"]))
             os.makedirs(folder, exist_ok=True)
-            # Renamed into place so a crash mid-save (or render mode reading at the
-            # same time) can never see a half-written file
-            path = os.path.join(folder, "policy.pt")
-            torch.save({name: model.state_dict() for name, model in version["models"].items()}, path + ".tmp")
-            os.replace(path + ".tmp", path)
-            with open(os.path.join(folder, "stats.json.tmp"), "w") as f:
-                json.dump({"skillRatings": version["ratings"], "winRate": version["winRate"],
-                           "games": version["games"]}, f, indent=4)
-            os.replace(os.path.join(folder, "stats.json.tmp"), os.path.join(folder, "stats.json"))
+            statsPath = os.path.join(folder, "stats.json")
+            # policy.pt is the expensive write (large state dicts) and its weights
+            # never change for a given version id: skip it when the folder already
+            # holds the same lineage. stats.json always refreshes (win rates move)
+            rewrite = True
+            try:
+                with open(statsPath) as f:
+                    rewrite = json.load(f).get("id") != version["id"]
+            except (OSError, json.JSONDecodeError):
+                pass  # Missing/corrupt stats: rewrite everything below
+
+            if rewrite:
+                # Renamed into place so a crash mid-save (or render mode reading at
+                # the same time) can never see a half-written file
+                path = os.path.join(folder, "policy.pt")
+                torch.save({name: model.state_dict() for name, model in version["models"].items()}, path + ".tmp")
+                os.replace(path + ".tmp", path)
+            with open(statsPath + ".tmp", "w") as f:
+                json.dump({"id": version["id"], "skillRatings": version["ratings"],
+                           "winRate": version["winRate"], "games": version["games"]}, f, indent=4)
+            os.replace(statsPath + ".tmp", statsPath)
+
+        # External opponents' PFSP stats, keyed by content hash so they survive
+        # restarts (their weights are never copied in here). Non-digit filename,
+        # invisible to load()'s digit-folder scan and the pruning above
+        extStats = {v["id"]: {"winRate": v["winRate"], "games": v["games"]}
+                    for v in self.versions if v.get("external")}
+        extPath = os.path.join(self.folder, "external_stats.json")
+        with open(extPath + ".tmp", "w") as f:
+            json.dump(extStats, f, indent=4)
+        os.replace(extPath + ".tmp", extPath)
 
     def load(self, curTimesteps):
         if not os.path.isdir(self.folder):
@@ -207,3 +270,80 @@ class PolicyVersions:
                 self.versions.remove(version)
                 shutil.rmtree(folder, ignore_errors=True)
         print(f"Loaded {len(self.versions)} policy versions")
+
+    @staticmethod
+    def fileHash(path):
+        # Identity of an external opponent across restarts: the model file's content,
+        # deliberately not its path, so moving/renaming a model keeps its tracked
+        # win rate and the same model listed twice (or copied) is detected as one
+        hash = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                hash.update(chunk)
+        return hash.hexdigest()
+
+    # Loads the previously trained models from cfg.externalOpponents (paths to a
+    # models.pt or its checkpoint folder) as extra pool entries the
+    # PastOpponentManager mixes into its PFSP sampling. Each keeps its own
+    # architecture and obs size; a 1v1 model in a bigger env plays through the same
+    # obs projection distillation uses (each player independently: self + the
+    # opponent nearest the ball, no teammate awareness). Should point at frozen
+    # checkpoints - a models.pt an active run is still writing changes its content
+    # hash (and with it the attached stats) on every save
+    def loadExternal(self, paths):
+        envSet = self.learner.envSet
+        playersPerGame = envSet.numPlayers // len(envSet.arenaPlayerStartIdx)
+        envVersions = {"obs": envSet.obsVersion, "actionTable": envSet.actionTableHash}
+
+        # PFSP stats tracked against previous externals, keyed by content hash
+        savedStats = {}
+        try:
+            with open(os.path.join(self.folder, "external_stats.json")) as f:
+                savedStats = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            pass  # First run with externals, or a corrupt write: they start unmeasured
+
+        for path in paths:
+            file = os.path.join(path, "models.pt") if os.path.isdir(path) else path
+            id = self.fileHash(file)
+            if any(v.get("external") and v["id"] == id for v in self.versions):
+                print(f'ExternalOpponents: "{path}" is already in the pool, skipping')
+                continue
+
+            ppo = loadPPO(file, self.ppo.device, envSet.numActions,
+                          envSet.obsQuerySize, envSet.obsTokenSize, envVersions,
+                          label=f'External opponent "{path}"')
+
+            # Only an exact obs match or a 1v1->bigger AdvancedObs projection can
+            # play here: a model needing more inputs than the env provides (a 2v2
+            # model in a 1v1 env) can't be fed, and there's no projection for
+            # intermediate team sizes either (makeObsAdapter raises with the sizes)
+            adapter = None
+            if ppo.obsSize != envSet.obsSize:
+                if ppo.obsSize > envSet.obsSize:
+                    raise RuntimeError(
+                        f'External opponent "{path}" needs {ppo.obsSize} obs dims but the env '
+                        f"provides {envSet.obsSize} - a larger-obs model can't play in this env")
+                # Returns an adapter here (sizes differ) or raises: only 1v1 models
+                # have a projection, anything else mismatches the layout math
+                adapter = makeObsAdapter(envSet.obsSize, playersPerGame, ppo.obsSize,
+                                         context="ExternalOpponents")
+                if ppo.cfg.attention:
+                    raise RuntimeError(
+                        f'External opponent "{path}": cross-team-size projection '
+                        "isn't supported for attention obs")
+
+            # Checkpoint folders are timestep-named, which reads nicely as a label
+            base = os.path.basename(os.path.dirname(file)) or os.path.splitext(os.path.basename(file))[0]
+            name = shortTs(int(base)) if base.isdigit() else base
+            saved = savedStats.get(id, {})
+            self.versions.append({
+                "id": id, "models": {k: v for k, v in ppo.models.items() if k != "critic"},
+                "ratings": {},  # Externals never join the skill tracker's Elo matches
+                "winRate": saved.get("winRate"), "games": saved.get("games", 0),
+                "external": True, "name": name, "obsSize": ppo.obsSize,
+                "temperature": ppo.cfg.policyTemperature, "adapter": adapter})
+            rate = ("unmeasured" if saved.get("winRate") is None
+                    else f"agent win rate {saved['winRate']:.0%} over {saved['games']} games")
+            print(f'ExternalOpponents: loaded "{name}" from "{path}" '
+                  f"(obs {ppo.obsSize}, {'projected' if adapter else 'direct'}, {rate})")

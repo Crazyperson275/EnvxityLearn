@@ -1,5 +1,6 @@
 import copy
 import math
+import os
 from dataclasses import asdict, dataclass, field
 
 import torch
@@ -409,6 +410,73 @@ class PPO:
             # Older fp32 checkpoints have no scaler state, it re-calibrates in a few steps
             self.scaler.load_state_dict(state["scaler"])
         self.setLearningRates(self.cfg.policyLR, self.cfg.criticLR)
+
+
+# Rebuilds a saved model (path to a models.pt or its checkpoint folder) as a frozen
+# PPO on `device`, using the architecture config stored in the save itself - so the
+# rebuilt model's shape can differ from the current run's (resized layers, MLP vs
+# attention, different team size via distill's obs adapter). Only what a save can't
+# adapt to is validated against the current env: the action space, the obs builder
+# kind (attention vs flat) and - when both sides record it - the obs layout and
+# action table identity (envVersions, written by Learner.save)
+def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersions=None, label="Save"):
+    if os.path.isdir(path):
+        path = os.path.join(path, "models.pt")
+
+    state = torch.load(path, map_location=device)
+    obsSize = state["obsSize"]
+    if state["numActions"] != numActions:
+        raise RuntimeError(
+            f"{label} \"{path}\" was trained on a different action space "
+            f"({state['numActions']} actions vs {numActions})")
+
+    att = state.get("attention")
+    # Attention presence is checked against the env; the PPO further down is built
+    # with the save's own query/token sizes, which the check below just proved equal
+    if (att is not None) != (obsQuerySize > 0):
+        kind = "an attention" if att is not None else "a flat"
+        raise RuntimeError(
+            f"{label} \"{path}\" uses {kind} obs layout, but the env "
+            f"{'does not' if att is not None else 'does'} - the obs builders don't match")
+    if att is not None and (att["querySize"] != obsQuerySize or att["tokenSize"] != obsTokenSize):
+        raise RuntimeError(
+            f"{label} \"{path}\" has a different attention obs layout "
+            f"(query {att['querySize']} vs {obsQuerySize}, token {att['tokenSize']} vs {obsTokenSize})")
+
+    # envVersions: the obs builder version + action table hash of the env the model
+    # trained in. Older saves predate it, so a missing entry downgrades to a warning
+    # (the size checks above are all that's left to catch a mismatch for those)
+    savedEnv = state.get("envVersions")
+    if envVersions is not None and savedEnv is not None and savedEnv != envVersions:
+        raise RuntimeError(
+            f"{label} \"{path}\" was trained on a different environment "
+            f"(obs {savedEnv.get('obs')} vs {envVersions.get('obs')}, "
+            f"action table hash {savedEnv.get('actionTable')} vs {envVersions.get('actionTable')})")
+    if envVersions is not None and savedEnv is None:
+        print(f"{label} \"{path}\" predates env versioning, its obs layout and "
+              f"action table identity can't be verified")
+
+    # Rebuild the architecture from the save's own config
+    cfg = PPOConfig()
+    cfg.policy = ModelConfig(**state["configs"]["policy"])
+    cfg.critic = ModelConfig(**state["configs"]["critic"])
+    # No shared head entry in the save = attention model (or none configured)
+    cfg.sharedHead = ModelConfig(**state["configs"].get("sharedHead", {"layerSizes": []}))
+    querySize = tokenSize = 0
+    if att is not None:
+        cfg.attention = True
+        cfg.attentionBlocks = att["blocks"]
+        cfg.attentionHeads = att["heads"]
+        cfg.attentionSize = att["size"]
+        querySize, tokenSize = att["querySize"], att["tokenSize"]
+
+    ppo = PPO(obsSize, numActions, cfg, device, querySize, tokenSize)
+    with torch.no_grad():
+        for name, model in ppo.models.items():
+            model.load_state_dict(state["models"][name])
+            model.eval()  # No-op with the current nets (no dropout/running stats), future-proof
+    ppo.cfg.policyTemperature = state.get("policyTemperature", 1)
+    return ppo
 
 
 # Weights are read in place, so optimizer steps and loads show up in the graph without recapturing

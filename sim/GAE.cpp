@@ -43,7 +43,14 @@ float RLGC::GAE::Compute(
 
 		float predReturn = curReward + gamma * nextValPred * (1 - done);
 		float delta = predReturn - values[step];
-		float curReturn = rews[step] + prevRet * gamma * (1 - done) * (1 - trunc);
+		// Returns stay on the RAW reward scale (only the advantage stream above is
+		// standardized): they feed the running returnStd estimate, and feeding them
+		// already-standardized returns would make that estimate oscillate
+		// (D_{n+1} = C*s/D_n has a two-cycle) instead of settling (D_{n+1} = C*s).
+		// A truncated episode bootstraps from its truncation value here, like the
+		// advantage stream does - truncValues predicts on the standardized scale,
+		// so it's converted back with returnStd (a no-op when standardization is off)
+		float curReturn = rews[step] + (1 - done) * gamma * (trunc ? truncValues[step] * returnStd : prevRet);
 		outReturns[step] = curReturn;
 
 		prevLambda = delta + gamma * lambda * (1 - done) * (1 - trunc) * prevLambda;
@@ -51,6 +58,11 @@ float RLGC::GAE::Compute(
 
 		prevRet = curReturn;
 	}
+
+	// Clipping only runs when returns are standardized; without it report "nothing
+	// clipped" instead of ~100%
+	if (returnStd == 0)
+		return 0;
 
 	return (totalRew - totalClippedRew) / RS_MAX(totalRew, 1e-7f);
 }

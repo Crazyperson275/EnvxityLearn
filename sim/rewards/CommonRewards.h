@@ -442,7 +442,7 @@ namespace RLGC {
 			// identical to an uncapped sweep either way
 			minOrange = 9999.f;
 			for (const Player& player : state.players)
-				if (player.team == Team::ORANGE) {
+				if (player.team == Team::ORANGE && !player.isDemoed) {
 					float time = TimeToBall(player, minOrange);
 					orangeTimes.push_back(time);
 					minOrange = RS_MIN(minOrange, time);
@@ -450,7 +450,7 @@ namespace RLGC {
 
 			minBlue = 9999.f;
 			for (const Player& player : state.players)
-				if (player.team != Team::ORANGE) {
+				if (player.team != Team::ORANGE && !player.isDemoed) {
 					float time = TimeToBall(player, RS_MIN(minOrange, minBlue));
 					//std::cout << "time: " << time << "\n";
 					blueTimes.push_back(time);

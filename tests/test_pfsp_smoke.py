@@ -1,7 +1,7 @@
 # End-to-end PFSP smoke test: full Learner loop (real sim, real PPO) in a temp
 # checkpoint folder, versions saved every iteration so PFSP re-picks constantly.
 # Verifies multi-opponent deployment, win-rate recording, persistence and resume.
-# Run: python tests/pfsp_smoke.py [numIterations] [pfspEnabled 0/1]
+# Run: python tests/test_pfsp_smoke.py [numIterations] [pfspEnabled 0/1]
 #      RLMIND_PFSP_OVERLAP=1 runs the overlapped collector/learn path instead
 import json
 import os
@@ -66,9 +66,9 @@ def main():
 
     def refreshWatching(report=None):
         nonlocal sawWinRate, sawRepick, sawMulti
-        before = {g.ts for g in learner.opponents.groups}
+        before = {g.id for g in learner.opponents.groups}
         origRefresh(report)
-        after = {g.ts for g in learner.opponents.groups}
+        after = {g.id for g in learner.opponents.groups}
         sawRepick |= bool(before) and after != before
         if report is not None:
             sawWinRate |= "Opponent Win Rate" in report.data

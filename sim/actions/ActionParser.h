@@ -22,5 +22,9 @@ namespace RLGC {
 		virtual void GetActionMaskInto(const Player& player, const GameState& state, std::vector<uint8_t>& out) {
 			out = GetActionMask(player, state);
 		}
+
+		// Identity of the action set: saved with models and compared whenever a save
+		// is loaded against this env. 0 = no identity to check
+		virtual uint64_t GetTableHash() { return 0; }
 	};
 }
