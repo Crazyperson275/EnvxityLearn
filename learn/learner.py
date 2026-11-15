@@ -251,6 +251,7 @@ displayRows = [
     "-Teacher Pull Weight",
     "SB3 Clip Fraction",
     "Explained Variance",
+    "GAE Gamma",
     "Policy LR",
     "-LR Decay Factor",
     "-KL LR Factor",
@@ -649,11 +650,15 @@ class Learner:
 
         t = time.perf_counter()
         returnStd = self.returnStat.std() if self.returnStat else 1
+        # The gamma ramp (see PPOConfig.gammaEnd): the effective gamma for this
+        # iteration's GAE, reported so the ramp shows in wandb and the console
+        gamma = self.ppo.gaeGammaAt(self.totalTimesteps)
         advantages, returns, clipPortion = sim.gae(
             exp["rewards"], exp["terminals"], values, truncValues,
-            cfg.ppo.gaeGamma, cfg.ppo.gaeLambda, returnStd, cfg.ppo.rewardClipRange
+            gamma, cfg.ppo.gaeLambda, returnStd, cfg.ppo.rewardClipRange
         )
         report["GAE Time"] = time.perf_counter() - t
+        report["GAE Gamma"] = gamma
         report["Clipped Reward Portion"] = clipPortion
 
         if self.returnStat:

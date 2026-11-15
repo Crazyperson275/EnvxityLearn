@@ -22,7 +22,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=1), 0, 1), 0.5),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=1), 0, 1), 0.25),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -93,6 +93,11 @@ def main():
     # Starting point for the entropy controller below, it takes over from here
     cfg.ppo.entropyScale = 0.035
     cfg.ppo.gaeGamma = 0.99
+    # Gamma slider: gaeGamma ramps linearly up to gammaEnd over gammaSteps RL steps
+    # (survives restarts, held at the end afterwards). Shows as "GAE Gamma" in the
+    # printout and graphs in wandb
+    cfg.ppo.gammaEnd = 0.997
+    cfg.ppo.gammaSteps = 10_000_000_000
     cfg.ppo.policyLR = 1e-4
     cfg.ppo.criticLR = 2e-4
 
@@ -142,14 +147,21 @@ def main():
     cfg.transferDistillStudentActPortion = 0.25   # last portion: student acts, teacher labels
 
     # Teacher pull: after distillation, every learn step adds a KL-toward-teacher
-    # term that fades linearly to the end weight over the given RL steps, so early
-    # PPO can't tear the distilled behavior down before rewards confirm it. Watch
-    # "Teacher Pull Loss" next to "Policy Loss"/"Policy Entropy": if the pull
-    # dominates (orders of magnitude larger), lower the weight; if the model still
-    # collapses early, raise it or lengthen the fade
-    cfg.transferPullWeight = 1                      # starting pull weight (0 = no pull)
-    cfg.transferPullEndWeight = 0                   # held after the fade completes
-    cfg.transferPullSteps = 7_000_000_000           # RL steps over which it fades
+    # term, so PPO can't tear the distilled behavior down while rewards take time
+    # to accumulate. Two shapes:
+    #   Constant: end weight == start weight -> the pull holds that strength forever
+    #             (transferPullSteps is ignored; the teacher stays resident for the
+    #             whole run, paying its forward pass every learn step)
+    #   Fade:     end weight < start weight -> linear fade over transferPullSteps
+    #             RL steps, then held at the end weight (teacher freed when it hits
+    #             ~0). Watch "Teacher Pull Loss" next to "Policy Loss"/"Policy
+    #             Entropy": if the pull dominates (orders of magnitude larger),
+    #             lower the weights; if the model drifts off the teacher too fast,
+    #             raise them. A permanent pull also suppresses measured KL, so the
+    #             KL controller may hold LR high - lower klTarget if it pins
+    cfg.transferPullWeight = .3                      # pull weight when RL starts (0 = no pull)
+    cfg.transferPullEndWeight = .3                   # equal to start = constant, no fade
+    cfg.transferPullSteps = 7_000_000_000           # fade length (only used when end < start)
 
     # 20% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
@@ -163,7 +175,7 @@ def main():
     # run) instead of uniformly - competitive versions dominate the rotation while
     # dominated ones fade out. See PFSPConfig for the knobs
     cfg.pfsp.enabled = True
-    cfg.pfsp.numOpponents = 16
+    cfg.pfsp.numOpponents = 4
 
     # External opponents: previously trained models (other runs, other architectures,
     # even a 1v1 model in this 2v2 env) mixed into the same pool as extra opponents.
@@ -172,7 +184,7 @@ def main():
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
     cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/2s 11b", r"out/build/x64-RelWithDebInfo/other models/2s 6b"]
-    cfg.pfsp.externalFloor = 0.2
+    cfg.pfsp.externalFloor = 0.1
 
     cfg.overlapCollectAndLearn = False
 
@@ -186,7 +198,7 @@ def main():
     }
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = True
+    cfg.renderMode = False
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

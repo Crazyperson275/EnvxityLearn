@@ -62,6 +62,14 @@ class PPOConfig:
 
     gaeLambda: float = 0.95
     gaeGamma: float = 0.99
+    # Linear gamma ramp: the effective gaeGamma is interpolated from its configured
+    # value above to gammaEnd over gammaSteps total timesteps (anchored on
+    # totalTimesteps like the LR decay, so it survives restarts), then held at
+    # gammaEnd. gammaSteps = 0 disables the ramp (gamma stays gaeGamma). Shorter
+    # horizons early make credit assignment easier while the rewards are noisy;
+    # lengthening the horizon as the policy stabilizes sees further ahead
+    gammaEnd: float = 0
+    gammaSteps: int = 0
     rewardClipRange: float = 10  # Clip range for normalized rewards, 0 to disable
 
     # (adv - mean) / std per minibatch. Keeps the policy gradient scale independent
@@ -259,6 +267,17 @@ class PPO:
             report["LR Decay Factor"] = decay
             report["Policy LR"] = policyLR
             report["Critic LR"] = criticLR
+
+    # The effective gaeGamma at a given timestep count: linear from the configured
+    # gaeGamma to gammaEnd over gammaSteps (clamped, so it's held at gammaEnd past
+    # the end and at gaeGamma before the start). Same anchor as applyLRDecay -
+    # totalTimesteps restores across restarts, so the ramp survives them
+    def gaeGammaAt(self, totalTimesteps):
+        cfg = self.cfg
+        if cfg.gammaSteps <= 0 or cfg.gammaEnd <= 0:
+            return cfg.gaeGamma
+        progress = min(1.0, max(0.0, totalTimesteps / cfg.gammaSteps))
+        return cfg.gaeGamma + (cfg.gammaEnd - cfg.gaeGamma) * progress
 
     def head(self, obs):
         if "sharedHead" in self.models:

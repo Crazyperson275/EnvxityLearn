@@ -286,6 +286,32 @@ def testLearnWithPull():
     print("learn() with/without pull: OK")
 
 
+def testGammaRamp():
+    from types import SimpleNamespace
+
+    def rampCfg(start, end, steps):
+        cfg = PPOConfig()
+        cfg.gaeGamma = start
+        cfg.gammaEnd = end
+        cfg.gammaSteps = steps
+        return cfg
+
+    def gammaAt(cfg, ts):
+        # gaeGammaAt is a PPO method but pure in its inputs; call it unbound so the
+        # test needs no model construction
+        return PPO.gaeGammaAt(SimpleNamespace(cfg=cfg), ts)
+
+    assert abs(gammaAt(rampCfg(0.993, 0.997, 10**10), 0) - 0.993) < 1e-12      # start
+    assert abs(gammaAt(rampCfg(0.993, 0.997, 10**10), 5 * 10**9) - 0.995) < 1e-12  # midpoint
+    assert abs(gammaAt(rampCfg(0.993, 0.997, 10**10), 10**10) - 0.997) < 1e-12  # end
+    assert abs(gammaAt(rampCfg(0.993, 0.997, 10**10), 10**11) - 0.997) < 1e-12  # held past end
+    assert abs(gammaAt(rampCfg(0.993, 0.997, 10**10), 123) - 0.993) < 1e-9      # near start
+    assert gammaAt(rampCfg(0.993, 0.997, 0), 10**10) == 0.993                   # steps=0: off
+    assert gammaAt(rampCfg(0.993, 0, 10**10), 10**10) == 0.993                  # end=0: off
+    assert abs(gammaAt(rampCfg(0.997, 0.99, 100), 100) - 0.99) < 1e-12          # descending works
+    print("gamma ramp: OK")
+
+
 def main():
     torch.manual_seed(0)
     with tempfile.TemporaryDirectory() as folder:
@@ -298,6 +324,7 @@ def main():
     testTeacherPullGradients()
     testTeacherPullFp16Masks()
     testLearnWithPull()
+    testGammaRamp()
     print("\nAll distill tests passed.")
 
 
