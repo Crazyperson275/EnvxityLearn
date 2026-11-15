@@ -134,12 +134,22 @@ def main():
     # too (this 1v1 model teaching the 2v2 student): the teacher watches a projected
     # obs - itself + the opponent nearest the ball - so its 1s habits become the
     # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
-    cfg.transferFrom = r""
+    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/test"
     cfg.transferDistillSteps = 50_000_000          # total env steps of distillation
     cfg.transferDistillPhaseSteps = 1_000_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
     cfg.transferDistillLR = 3e-4
     cfg.transferDistillStudentActPortion = 0.25   # last portion: student acts, teacher labels
+
+    # Teacher pull: after distillation, every learn step adds a KL-toward-teacher
+    # term that fades linearly to the end weight over the given RL steps, so early
+    # PPO can't tear the distilled behavior down before rewards confirm it. Watch
+    # "Teacher Pull Loss" next to "Policy Loss"/"Policy Entropy": if the pull
+    # dominates (orders of magnitude larger), lower the weight; if the model still
+    # collapses early, raise it or lengthen the fade
+    cfg.transferPullWeight = 1                      # starting pull weight (0 = no pull)
+    cfg.transferPullEndWeight = 0                   # held after the fade completes
+    cfg.transferPullSteps = 7_000_000_000           # RL steps over which it fades
 
     # 20% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
@@ -161,8 +171,8 @@ def main():
     # folder) - use frozen checkpoints, not a folder an active run is still writing.
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
-    # cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/checkpoints/50000000"]
-    # cfg.pfsp.externalFloor = 0.2
+    cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/2s 11b", r"out/build/x64-RelWithDebInfo/other models/2s 6b"]
+    cfg.pfsp.externalFloor = 0.2
 
     cfg.overlapCollectAndLearn = False
 

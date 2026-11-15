@@ -10,7 +10,7 @@ from torch import nn
 
 from .metrics import Report
 from .opponents import StaticPolicy
-from .ppo import loadPPO, makeActorFor
+from .ppo import actionMinProb, loadPPO, makeActorFor
 
 
 # Welford count cap when seeding the learner's return normalizer from the teacher's
@@ -18,6 +18,61 @@ from .ppo import loadPPO, makeActorFor
 # normalizer for the new run. Capped, it stays a prior that still adapts if the
 # reward function changed along with the architecture
 RETURN_STAT_SEED_COUNT_CAP = 100_000
+
+# The RL teacher pull frees its teacher once the faded weight drops to this
+# (with a zero end weight) - a weight this small does nothing, but its teacher
+# forward still costs. A nonzero end weight never frees (the pull is configured
+# to persist)
+TRANSFER_PULL_FREE_WEIGHT = 1e-2
+
+
+# The teacher-pull weight at a given RL timestep count: linear from
+# cfg.transferPullWeight to cfg.transferPullEndWeight over cfg.transferPullSteps
+# starting at `anchor`, held at the end weight afterwards. ts < anchor gives the
+# start weight; steps == 0 gives the end weight immediately (for ts >= anchor,
+# regardless of which weight is higher)
+def transferPullWeightAt(cfg, totalTimesteps, anchor=0):
+	if cfg.transferPullWeight <= 0:
+		return 0
+	if totalTimesteps < anchor:
+		return cfg.transferPullWeight
+	if cfg.transferPullSteps <= 0:
+		return cfg.transferPullEndWeight
+	progress = min(1.0, (totalTimesteps - anchor) / cfg.transferPullSteps)
+	return cfg.transferPullWeight + (cfg.transferPullEndWeight - cfg.transferPullWeight) * progress
+
+
+# The teacher kept alive after distillation: learn() adds a decaying
+# KL-toward-teacher term to every minibatch (the teacher pull), so early PPO
+# updates can't tear down the distilled behavior before real rewards confirm it
+class TeacherPull:
+	def __init__(self, teacher, adapter, valueWeight):
+		self.teacher = teacher
+		self.adapter = adapter
+		self.valueWeight = valueWeight
+		self.useFP16 = teacher.useFP16
+		# Idempotent guarantee (loadPPO already does this): nothing may leave the
+		# teacher in train mode and silently change its targets
+		for model in teacher.models.values():
+			model.eval()
+
+	# KL(teacher || student) over the masked action distribution (plus optional
+	# value MSE). Deliberately NOT under no_grad: the gradient must flow through
+	# the student's probs/values - only the teacher forward is grad-free.
+	# The KL itself runs in plain fp32 OUTSIDE the autocast block: actionMinProb
+	# (1e-11) is below fp16's smallest subnormal, so a half-precision prob can
+	# round to 0 and turn log() into NaN on masked actions
+	def loss(self, sProbs, sValues, obs, masks):
+		with torch.no_grad(), torch.autocast("cuda", enabled=self.useFP16):
+			tObs = obs if self.adapter is None else self.adapter.projectTorch(obs)
+			tProbs = self.teacher.policyProbs(tObs, masks)
+			tValues = self.teacher.values(tObs) if self.valueWeight > 0 else None
+
+		tProbs = tProbs.float().clamp_min(actionMinProb)
+		actionLoss = (tProbs * (tProbs.log() - sProbs.float().clamp_min(actionMinProb).log())).sum(-1).mean()
+		if tValues is not None:
+			actionLoss = actionLoss + self.valueWeight * nn.functional.mse_loss(sValues.float(), tValues.float())
+		return actionLoss
 
 distillDisplayRows = [
 	"Distill Phase",
@@ -120,6 +175,20 @@ def loadTeacher(path, numActions, device, obsQuerySize=0, obsTokenSize=0, envVer
     return teacher, returnStat
 
 
+# Free-memory budget (bytes) for caching the distillation teacher's targets.
+# Half the free VRAM on CUDA (the cache isn't the only thing that needs room),
+# a fixed cap on CPU, and 0 when the query fails - the caller then falls back to
+# recomputing the targets every epoch
+def teacherTargetBudget(ppo):
+	if ppo.device.type == "cuda":
+		try:
+			free, _ = torch.cuda.mem_get_info(ppo.device)
+		except Exception:
+			return 0
+		return free // 2
+	return 8 * 1024 ** 3
+
+
 # One supervised pass over a collected batch: same minibatch/scaler/clip structure
 # as PPO.learn, but the loss is pure imitation of the teacher - forward
 # KL(teacher || student) over the masked action distribution plus MSE between
@@ -133,14 +202,38 @@ def distillLearn(ppo, teacher, obs, masks, epochs, valueWeight, report, adapter=
 	numMinibatches = 0
 	firstMinibatches = 0
 
+	# The teacher is frozen, so its outputs are per-row constants - compute them
+	# once per phase instead of once per epoch (the adapter projection too; at
+	# epochs > 1 that saves (epochs - 1) full teacher passes). Stored fp32: fp16
+	# outputs upcast exactly, while storing fp16 would let near-zero probabilities
+	# flush to 0 and shift the KL targets
+	numRows = len(obs)
+	precompute = numRows * ppo.numActions * 4 <= teacherTargetBudget(ppo)
+	if precompute:
+		tProbsAll = torch.empty(numRows, ppo.numActions, device=ppo.device)
+		tValuesAll = torch.empty(numRows, device=ppo.device)
+		with torch.no_grad(), torch.autocast("cuda", enabled=ppo.useFP16):
+			for mb in torch.arange(numRows, device=ppo.device).split(ppo.cfg.miniBatchSize):
+				tObs = obs[mb] if adapter is None else adapter.projectTorch(obs[mb])
+				# .float(): index-put won't upcast an fp16 autocast output into the
+				# fp32 caches (and fp16 -> fp32 is exact, no precision lost)
+				tProbsAll[mb] = teacher.policyProbs(tObs, masks[mb]).float()
+				tValuesAll[mb] = teacher.values(tObs).float()
+	else:
+		print("Distillation: not enough free memory to cache the teacher's targets, "
+		      "recomputing them every epoch")
+
 	for epoch in range(epochs):
-		order = torch.randperm(len(obs), device=ppo.device)
+		order = torch.randperm(numRows, device=ppo.device)
 		for mb in order.split(ppo.cfg.miniBatchSize):
 			# The teacher may watch a projected view of the obs (smaller-team teacher)
-			tObs = obs[mb] if adapter is None else adapter.projectTorch(obs[mb])
-			with torch.no_grad(), torch.autocast("cuda", enabled=ppo.useFP16):
-				tProbs = teacher.policyProbs(tObs, masks[mb])
-				tValues = teacher.values(tObs)
+			if precompute:
+				tProbs, tValues = tProbsAll[mb], tValuesAll[mb]
+			else:
+				tObs = obs[mb] if adapter is None else adapter.projectTorch(obs[mb])
+				with torch.no_grad(), torch.autocast("cuda", enabled=ppo.useFP16):
+					tProbs = teacher.policyProbs(tObs, masks[mb])
+					tValues = teacher.values(tObs)
 
 			with torch.autocast("cuda", enabled=ppo.useFP16):
 				sProbs = ppo.policyProbs(obs[mb], masks[mb])
@@ -373,6 +466,19 @@ def runDistillation(learner, path):
 					  f"(count {teacherReturnStat['count']:,} capped at {learner.returnStat.count:,})")
 			else:
 				print("Distillation: no teacher return stats, return normalizer starts fresh")
+
+		# Hand the teacher to the learner for the RL pull: learn() keeps adding a
+		# decaying KL toward it, so early PPO updates can't tear the distilled
+		# behavior down before rewards confirm it. Ownership transfer is atomic -
+		# the local goes None so the finally below frees only unclaimed teachers
+		if cfg.transferPullWeight > 0:
+			learner.teacherPull = TeacherPull(teacher, adapter, cfg.transferPullValueWeight)
+			learner.pullAnchor = learner.totalTimesteps
+			learner.pullTeacherPath = path
+			teacher = None
+			print(f"Distillation: teacher kept for the RL pull "
+				  f"(weight {cfg.transferPullWeight:g} -> {cfg.transferPullEndWeight:g} "
+				  f"over {cfg.transferPullSteps:,} RL steps)")
 	finally:
 		cfg.ppo.timestepsPerIteration = savedIterationSteps
 		learner.trainMask[:] = savedTrainMask
@@ -389,6 +495,8 @@ def runDistillation(learner, path):
 		learner.epStart[:] = 0
 		learner.epLen[:] = 0
 		learner.truncNextObs.clear()
-		del teacher, teacherActor
+		if teacher is not None:
+			del teacher  # The learner took ownership when the RL pull is enabled
+		del teacherActor
 		if learner.device.type == "cuda":
 			torch.cuda.empty_cache()

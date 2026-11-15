@@ -10,10 +10,11 @@ use crate::{
         collision::{
             broadphase::{CollisionFilterGroups, GridBroadphase},
             dispatch::{
+                collision_dispatcher::CollisionDispatcher,
                 collision_world::CollisionWorld,
                 quad_ray_callbacks::{QuadRayCallback, QuadRayResultCallback},
             },
-            narrowphase::persistent_manifold::ContactAddedCallback,
+            narrowphase::persistent_manifold::{ContactAddedCallback, PersistentManifold},
         },
         dynamics::rigid_body::Impulse,
     },
@@ -44,6 +45,16 @@ impl DiscreteDynamicsWorld {
 
     pub(crate) fn set_gravity(&mut self, gravity: Vec3A) {
         self.gravity = gravity;
+    }
+
+    /// Build the frozen packed static table for a single-cell broadphase.
+    ///
+    /// Call this after the static bodies exist and before the first dynamic
+    /// body. The table holds shared immutable geometry only.
+    pub(crate) fn finalize_static_broadphase(&mut self) {
+        self.collision_world
+            .broadphase_pair_cache
+            .freeze_static_packed();
     }
 
     pub(crate) fn remove_rigid_body(&mut self, body_idx: usize) {
@@ -122,9 +133,29 @@ impl DiscreteDynamicsWorld {
         &self.collision_world.collision_objs
     }
 
+    /// Retained contact manifolds in dispatcher order.
+    #[inline]
+    pub(crate) fn persistent_manifolds(&self) -> &[PersistentManifold] {
+        &self.collision_world.dispatcher1.persistent_manifolds
+    }
+
+    /// Mutable dispatcher for retained contact updates.
+    pub(crate) fn collision_dispatcher_mut(&mut self) -> &mut CollisionDispatcher {
+        &mut self.collision_world.dispatcher1
+    }
+
     #[inline]
     pub(crate) fn set_ball_only(&mut self, ball_only: bool) {
         self.ball_only = ball_only;
+    }
+
+    /// Exchange the transient solver storage with `other`.
+    ///
+    /// The solver holds temporary buffers between steps. The caller must
+    /// exchange it back before the next step. Use this method for
+    /// caller-owned scratch storage.
+    pub(crate) fn swap_solver(&mut self, other: &mut SeqImpulseConstraintSolver) {
+        core::mem::swap(&mut self.solver, other);
     }
 
     #[inline]
@@ -249,8 +280,9 @@ impl DiscreteDynamicsWorld {
                 return;
             }
 
-            let predicted_trans = body.predict_integration_trans(time_step);
-            body.set_center_of_mass_trans(predicted_trans);
+            let (predicted_trans, predicted_rot) =
+                body.predict_integration_trans_and_rot(time_step);
+            body.set_center_of_mass_trans_and_rot(predicted_trans, predicted_rot);
         });
     }
 

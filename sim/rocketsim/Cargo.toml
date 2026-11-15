@@ -6,11 +6,15 @@ publish = false
 
 [lib]
 path = "bridge.rs"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 rocketsim = { path = "../../RocketSim" }
 arrayvec = "0.7.6"
+
+[dev-dependencies]
+# Lets the equivalence tests in tests/ exercise rocketsim's arena API directly
+rocketsim = { path = "../../RocketSim" }
 
 [profile.release]
 lto = true

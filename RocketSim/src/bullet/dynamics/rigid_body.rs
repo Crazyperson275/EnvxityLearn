@@ -8,8 +8,9 @@ use crate::{
             narrowphase::persistent_manifold::CONTACT_BREAKING_THRESHOLD,
             shapes::collision_shape::CollisionShapes,
         },
-        linear_math::{integrate_trans, integrate_trans_no_rot},
+        linear_math::{bullet_quat_from_basis_columns, integrate_trans, integrate_trans_no_rot},
     },
+    shared::math::powf,
     sim::UserInfoType,
 };
 
@@ -51,11 +52,18 @@ impl RigidBodyConstructionInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Controls whether a body participates in motion integration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ActivationState {
+    /// The body is active. This is the default state.
+    #[default]
     Active,
+    /// The body is asleep. A collision can activate it.
     Sleeping,
+    /// Motion integration is disabled. Demoed cars use this state.
     DisableSimulation,
+    /// The body remains active while its simulation island waits for sleep.
     WantsDeactivation,
 }
 
@@ -227,7 +235,11 @@ impl RigidBody {
 
         Self {
             world_trans: info.start_world_trans,
-            world_quat: Quat::from_mat3a(&info.start_world_trans.matrix3),
+            world_quat: bullet_quat_from_basis_columns(
+                info.start_world_trans.matrix3.x_axis,
+                info.start_world_trans.matrix3.y_axis,
+                info.start_world_trans.matrix3.z_axis,
+            ),
             interp_world_trans: info.start_world_trans,
             contact_processing_threshold: f32::MAX,
             contact_breaking_threshold,
@@ -295,7 +307,11 @@ impl RigidBody {
             world_trans.matrix3 = Mat3A::IDENTITY;
             Quat::IDENTITY
         } else {
-            Quat::from_mat3a(&world_trans.matrix3)
+            bullet_quat_from_basis_columns(
+                world_trans.matrix3.x_axis,
+                world_trans.matrix3.y_axis,
+                world_trans.matrix3.z_axis,
+            )
         };
         self.assert_static_transform_unchanged(&world_trans);
 
@@ -479,16 +495,27 @@ impl RigidBody {
             if self.cached_damping_time_step != time_step
                 || self.cached_linear_damping_value != self.linear_damping
             {
-                self.cached_linear_damping = (1.0 - self.linear_damping).powf(time_step);
+                self.cached_linear_damping = powf((1.0 - self.linear_damping).max(0.0), time_step);
                 self.cached_damping_time_step = time_step;
                 self.cached_linear_damping_value = self.linear_damping;
             }
+
             self.lin_vel *= self.cached_linear_damping;
         }
     }
 
     #[inline]
     pub fn predict_integration_trans(&self, time_step: f32) -> Affine3A {
+        self.predict_integration_trans_and_rot(time_step).0
+    }
+
+    /// Predict the transform and the matching orientation.
+    ///
+    /// `time_step` is in seconds. Keep the returned values together.
+    /// Converting the matrix back to a quaternion can discard low bits of
+    /// the integrated orientation.
+    #[inline]
+    pub(crate) fn predict_integration_trans_and_rot(&self, time_step: f32) -> (Affine3A, Quat) {
         let mut trans = self.world_trans;
         let mut quat = self.world_quat;
 
@@ -498,11 +525,15 @@ impl RigidBody {
             integrate_trans(&mut trans, &mut quat, self.lin_vel, self.ang_vel, time_step);
         }
 
-        trans
+        (trans, quat)
     }
 
-    pub fn set_center_of_mass_trans(&mut self, xform: Affine3A) {
-        self.set_world_trans(xform);
+    /// Set the center-of-mass transform and its matching orientation.
+    ///
+    /// Use this form when the caller already has the exact integrated
+    /// quaternion. It keeps the quaternion and the matrix coherent.
+    pub(crate) fn set_center_of_mass_trans_and_rot(&mut self, xform: Affine3A, quat: Quat) {
+        self.set_world_trans_and_rot(xform, quat);
         self.interp_world_trans = self.world_trans;
 
         self.update_inertia_tensor();
@@ -540,6 +571,14 @@ impl RigidBody {
 
     pub(crate) const fn activation_state(&self) -> ActivationState {
         self.activation
+    }
+
+    /// Set the activation state without the `DisableSimulation` guard.
+    ///
+    /// Use this to restore an exact captured state. It does not change the
+    /// velocity or the deactivation timer.
+    pub(crate) fn restore_activation_state(&mut self, state: ActivationState) {
+        self.activation = state;
     }
 
     pub(crate) fn sleep(&mut self) {

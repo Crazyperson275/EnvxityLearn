@@ -290,7 +290,6 @@ namespace RLGC {
 		float minBlue = 9999.f;
 		float minOrange = 9999.f;
 		float timeSinceTouch = 1.f;
-		float kickoffScale = 10.f;
 		int stepInterval = 1;
 		int stepCount = 0;
 		bool hasComputed = false;
@@ -391,8 +390,8 @@ namespace RLGC {
 			// stepInterval > 1 skips the TimeToBall sweep on some steps and reuses the
 			// previous values, making the possession signal slightly stale but halving
 			// the cost at 2. 1 (default) computes it every step
-			PossessionReward(float kickoff_scale = 0.f, int stepInterval = 1)
-				: kickoffScale(kickoff_scale), stepInterval(RS_MAX(stepInterval, 1)) {};
+			PossessionReward(int stepInterval = 1)
+				: stepInterval(RS_MAX(stepInterval, 1)) {};
 			virtual void Reset(const GameState& state) override {
 				// Compute fresh on the first step after any (re)spawn
 				stepCount = 0;
@@ -480,24 +479,10 @@ namespace RLGC {
 	};
 
 	class AirTouchReward : public Reward {
-	private:
-		std::vector<float> cd;
 	public:
-		AirTouchReward()
-			: cd({ 0, 0 }) {
-		};
-
-		virtual void PreStep(const GameState& state) {
-			for (float i : cd) {
-				i -= state.deltaTime;
-			}
-		}
-
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
-			bool t = player.team == Team::BLUE;
 			if (player.ballTouchedStep) {
 				if (player.pos.z >= 150) {
-					cd[t] = 1.f;
 					const float MAX_TIME_IN_AIR = 1.75;
 					float air_time_frac = RS_MIN(player.airTime, MAX_TIME_IN_AIR) / MAX_TIME_IN_AIR;
 					float height_frac = (state.ball.pos.z / (CommonValues::CEILING_Z - CommonValues::BALL_RADIUS));

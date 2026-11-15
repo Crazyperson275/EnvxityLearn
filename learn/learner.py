@@ -4,6 +4,7 @@ import json
 import math
 import msvcrt
 import os
+import pickle
 import queue
 import shutil
 import socket
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import zipfile
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -23,7 +25,8 @@ from .metrics import Report, Wandb
 from .opponents import PFSPConfig, PastOpponentManager, StaticPolicy
 from .ppo import PPO, PPOConfig, makeActorFor
 from .rewardschedule import RewardScheduler
-from .distill import runDistillation
+from .distill import (TRANSFER_PULL_FREE_WEIGHT, TeacherPull, loadTeacher, makeObsAdapter,
+                      runDistillation, transferPullWeightAt)
 from .versions import PolicyVersions, SkillTrackerConfig
 
 
@@ -36,6 +39,15 @@ renderAddress = ("127.0.0.1", 9273)  # RocketSimVis's default port
 _OVERLAP_JOIN_WARN_S = 10
 _OVERLAP_JOIN_GIVEUP_S = 60
 _EMERGENCY_SAVE_TIMEOUT_S = 30
+
+
+# Stages a numpy array on the device through pinned memory when one exists (CUDA):
+# pageable .to(dev) blocks the learner thread, pinned copies run asynchronously.
+# pin_memory() needs a CUDA backend, so on CPU it's skipped - a plain .to() there
+# is already just a memcpy
+def pinUpload(arr, dev):
+    t = torch.from_numpy(arr)
+    return (t.pin_memory() if dev.type == "cuda" else t).to(dev, non_blocking=True)
 
 
 # Joins a stuck thread loudly instead of hanging teardown forever. Returns True if
@@ -183,6 +195,23 @@ class LearnerConfig:
     # reports the goal score - a sanity check that the transfer actually landed
     transferDistillEval: bool = True
 
+    # Teacher pull: after the distillation phase, learn() keeps adding a
+    # KL-toward-teacher term to every minibatch, so early PPO updates can't tear
+    # down the distilled behavior before real rewards confirm it. The weight fades
+    # linearly from transferPullWeight to transferPullEndWeight over
+    # transferPullSteps of RL timesteps (anchored where RL starts, restored on
+    # resume), held at the end weight afterwards. The teacher is freed once the
+    # weight drops below 1e-2 with a zero end weight - with a NONZERO end weight
+    # it stays resident forever, which is the configured behavior, not a leak
+    transferPullWeight: float = 1
+    transferPullEndWeight: float = 0
+    transferPullSteps: int = 7_000_000_000
+
+    # Critic pull toward the teacher's values. Off by default: the teacher's
+    # critic predicts on its own return scale, which fights the student's fresh
+    # return normalizer during RL
+    transferPullValueWeight: float = 0
+
     sendMetrics: bool = True  # wandb
     metricsProjectName: str = "rlmind"
     metricsGroupName: str = "unnamed-runs"
@@ -218,6 +247,8 @@ displayRows = [
     "-Entropy Scale",
     "-Entropy Target",
     "Mean KL Divergence",
+    "Teacher Pull Loss",
+    "-Teacher Pull Weight",
     "SB3 Clip Fraction",
     "Explained Variance",
     "Policy LR",
@@ -256,6 +287,11 @@ class Learner:
             cfg.numGames = 1
             cfg.sendMetrics = cfg.addRewardsToMetrics = False
             cfg.savePolicyVersions = cfg.skillTracker.enabled = False
+            # The single game is the rendered one, so it stays self-play. Without
+            # this the past-opponent manager would deploy onto 0 games (a 0-player
+            # actor), and externals would trip their pastOpponentChance guard below
+            cfg.pastOpponentChance = 0
+            cfg.externalOpponents = []
 
         sim.init(cfg.collisionMeshesPath, silent=True)
 
@@ -304,6 +340,17 @@ class Learner:
         if cfg.klController.enabled:
             self.klController = KLController(cfg.klController)
 
+        # Teacher pull state, declared BEFORE load(): load() re-arms it from the
+        # saved anchor on resume (runDistillation() arms it on fresh runs), so the
+        # defaults can't clobber what it just armed
+        for pullKnob in ("transferPullWeight", "transferPullEndWeight",
+                         "transferPullSteps", "transferPullValueWeight"):
+            if getattr(cfg, pullKnob) < 0:
+                raise ValueError(f"cfg.{pullKnob} can't be negative")
+        self.teacherPull = None
+        self.pullAnchor = 0
+        self.pullTeacherPath = ""
+
         # Distillation transfer (see transferFrom); a resumed checkpoint takes
         # precedence. Only the path is resolved here - the phase itself runs in
         # start(), after the training actor and its CUDA graph exist (the graph
@@ -332,6 +379,13 @@ class Learner:
                 self.transferPath = cfg.transferFrom
                 if not os.path.isabs(self.transferPath):
                     self.transferPath = os.path.join(projectFolder, self.transferPath)
+
+        # (Pull state itself lives above load(); this warning needs transferPath)
+        if cfg.transferPullWeight > 0 and not self.transferPath and self.teacherPull is None:
+            # Not an error: a resumed checkpoint may arm the pull from its saved
+            # teacherPull anchor. Only fresh runs without transferFrom lose it
+            print("Learner: transferPullWeight > 0 but transferFrom is unset - the pull "
+                  "only arms if this checkpoint saved one")
 
         # Right after load(), so render mode and the first collection both see the
         # weights matching the current step count
@@ -618,19 +672,72 @@ class Learner:
         # asynchronously (pageable .to(dev) blocks the learner thread), the same
         # trick as the experience uploads. Fresh tensors each iteration, consumed by
         # learn() on this same stream
-        def pinUpload(arr):
-            return torch.from_numpy(arr).pin_memory().to(dev, non_blocking=True)
-
+        pullWeight = 0
+        if self.teacherPull is not None:
+            pullWeight = transferPullWeightAt(cfg, self.totalTimesteps, self.pullAnchor)
+            # Fade done: a weight this small does nothing, so stop paying for the
+            # teacher's forward too (only when no permanent end weight is configured)
+            if cfg.transferPullEndWeight == 0 and pullWeight <= TRANSFER_PULL_FREE_WEIGHT:
+                self._freeTeacherPull()
+                pullWeight = 0
+        report["Teacher Pull Weight"] = pullWeight if self.teacherPull is not None else 0
         self.ppo.learn({
             "obs": tObs,
             "masks": tMasks,
             "actions": tActions,
             "logProbs": tLogProbs,
-            "advantages": pinUpload(advantages),
-            "targetValues": pinUpload(targetValues),
-        }, report)
+            "advantages": pinUpload(advantages, dev),
+            "targetValues": pinUpload(targetValues, dev),
+        }, report, self.teacherPull, pullWeight)
         report["PPO Learn Time"] = time.perf_counter() - t
         report["Consumption Time"] = time.perf_counter() - consumeStart
+
+    # Frees the pull teacher (fade complete, teardown). Only ever called between
+    # iterations on the learner thread or after the loops and collector have
+    # stopped, so no learn() can still be using it
+    def _freeTeacherPull(self):
+        if self.teacherPull is None:
+            return
+        self.teacherPull = None
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+        print("Learner: teacher pull ended, teacher freed")
+
+    # Re-arms the teacher pull on resume from the anchor saved in stats.json.
+    # Skips the rebuild entirely when the restored position is already past the
+    # free threshold (never load a teacher just to free it on the first consume),
+    # and drops the pull loudly if the teacher can't be reloaded
+    def _loadTeacherPull(self, stats):
+        cfg = self.cfg
+        if cfg.transferPullWeight <= 0 or "teacherPull" not in stats:
+            return
+        info = stats["teacherPull"]
+        anchor = info["startTimesteps"]
+        weight = transferPullWeightAt(cfg, self.totalTimesteps, anchor)
+        if cfg.transferPullEndWeight == 0 and weight <= TRANSFER_PULL_FREE_WEIGHT:
+            print(" > Teacher pull already faded out, not reloading the teacher")
+            return
+        try:
+            teacher, _ = loadTeacher(
+                info["path"], self.envSet.numActions, self.device,
+                self.envSet.obsQuerySize, self.envSet.obsTokenSize,
+                {"obs": self.envSet.obsVersion, "actionTable": self.envSet.actionTableHash})
+            adapter = makeObsAdapter(
+                self.envSet.obsSize, self.envSet.numPlayers // len(self.envSet.arenaPlayerStartIdx),
+                teacher.obsSize, context="Teacher pull")
+            if adapter is not None and teacher.cfg.attention:
+                raise RuntimeError("Cross-team-size projection isn't supported for attention obs")
+            self.teacherPull = TeacherPull(teacher, adapter, cfg.transferPullValueWeight)
+            self.pullAnchor = anchor
+            self.pullTeacherPath = info["path"]
+            print(f' > Teacher pull re-armed from "{info["path"]}" (weight {weight:.3g})')
+        except Exception:
+            print("!" * 70)
+            print(f"Learner: TEACHER PULL DROPPED - couldn't reload \"{info['path']}\":\n"
+                  + traceback.format_exc()
+                  + "Training continues WITHOUT the pull; Teacher Pull Weight reports 0 "
+                  "from here on, and the next save drops the teacherPull key")
+            print("!" * 70)
 
     # Shared iteration tail: counters, version saves and the adaptive controllers
     def endIteration(self, report, stepsCollected):
@@ -734,6 +841,7 @@ class Learner:
             self.emergencySave()
             raise
         finally:
+            self._freeTeacherPull()
             if self.metrics:
                 self.metrics.finish()
 
@@ -843,6 +951,9 @@ class Learner:
             finally:
                 stopEvent.set()
                 collectorExited = joinThreadLoud(collector, "collector")
+                # After the join: every learn() that used the teacher has finished
+                # (they all run on this thread), so freeing it can't race one
+                self._freeTeacherPull()
                 if self.metrics:
                     self.metrics.finish()
                 if collectorErrors:
@@ -962,6 +1073,10 @@ class Learner:
             stats["entropyController"] = self.entropyController.state()
         if self.klController:
             stats["klController"] = self.klController.state()
+        # Written only while the pull is armed: after a drop (teacher reload
+        # failed) the key disappears, so restarts don't retry a broken path
+        if self.teacherPull is not None:
+            stats["teacherPull"] = {"path": self.pullTeacherPath, "startTimesteps": self.pullAnchor}
         # Both files renamed into place: a crash mid-save can leave a folder missing
         # a file, but never a truncated one (the root cause of corrupt stats.jsons)
         with open(os.path.join(folder, "stats.json.tmp"), "w") as f:
@@ -1032,7 +1147,7 @@ class Learner:
             n += 1
         try:
             os.rename(folder, target)
-            print(f" > Checkpoint had an unreadable stats.json, moved to \"{target}\"")
+            print(f" > Corrupt checkpoint moved to \"{target}\"")
         except OSError as e:
             print(f" > Checkpoint \"{folder}\" is corrupt and couldn't be moved ({e!r}), skipping it")
 
@@ -1050,16 +1165,41 @@ class Learner:
         for ts in reversed(saved):
             folder = os.path.join(self.cfg.checkpointFolder, str(ts))
             print(f' > Loading checkpoint "{folder}"...')
-            self.ppo.loadState(torch.load(os.path.join(folder, "models.pt"), map_location=self.device))
+            # Both files are read fully before anything is applied, so a corrupt
+            # checkpoint can't leave the learner half-restored
+            try:
+                # weights_only=False: these are this project's own checkpoints,
+                # written by save() - torch's default (True since 2.6) would
+                # quarantine valid saves the moment state() ever gains a
+                # non-allowlisted object. cpu first, load_state_dict copies to the
+                # model's device (and deserialization can't hit device OOM here)
+                state = torch.load(os.path.join(folder, "models.pt"),
+                                   map_location="cpu", weights_only=False)
+            except torch.cuda.OutOfMemoryError:
+                raise  # Transient - never quarantine a good checkpoint over it
+            except (pickle.UnpicklingError, RuntimeError, EOFError, zipfile.BadZipFile) as e:
+                # torch's corrupt-file signatures. The type and message go to the
+                # log so a wrongly-quarantined checkpoint is diagnosable (quarantine
+                # renames, it doesn't delete). IO errors (locked files etc.)
+                # intentionally propagate uncaught instead of renaming good files
+                print(f" > models.pt is unreadable ({type(e).__name__}: {e}), quarantining")
+                self.quarantineCheckpoint(folder)
+                continue
             try:
                 with open(os.path.join(folder, "stats.json")) as f:
                     stats = json.load(f)
-                self.totalTimesteps = stats["totalTimesteps"]
-                self.totalIterations = stats["totalIterations"]
-                self.runId = stats["runId"]
+                totalTimesteps = stats["totalTimesteps"]
+                totalIterations = stats["totalIterations"]
+                runId = stats["runId"]
             except (json.JSONDecodeError, KeyError, FileNotFoundError):
                 self.quarantineCheckpoint(folder)
                 continue
+            # Only applied once loadState succeeded: a config-mismatch raise here
+            # leaves the counters untouched, i.e. a clean fresh start
+            self.ppo.loadState(state)
+            self.totalTimesteps = totalTimesteps
+            self.totalIterations = totalIterations
+            self.runId = runId
             self.loadedCheckpoint = True  # Suppresses the transferFrom distillation
             if self.returnStat and "returnStat" in stats:
                 vars(self.returnStat).update(stats["returnStat"])
@@ -1069,5 +1209,8 @@ class Learner:
                 self.entropyController.loadState(stats["entropyController"])
             if self.klController and "klController" in stats:
                 self.klController.loadState(stats["klController"])
+            self._loadTeacherPull(stats)
             print(" > Done.")
             return
+        if not self.cfg.renderMode:
+            print(" > No loadable checkpoint found, starting new model.")

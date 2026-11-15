@@ -26,7 +26,8 @@ void RLGC::AttentionObs::AddTokenToObs(FList& obs, TokenType type, const PhysSta
 		obs += player->hasJumped;
 	}
 	else {
-		obs += FList(12 + 5);
+		// The ball token has no player flags: zero-fill without a temp FList
+		obs.insert(obs.end(), 12 + 5, 0.f);
 	}
 }
 

@@ -357,6 +357,18 @@ PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveR
 
 NB_MODULE(_sim, m) {
 	m.def("init", [](std::string meshesPath, bool silent) { RocketSim::Init(meshesPath, silent); }, "meshesPath"_a = "collision_meshes", "silent"_a = false);
+	// Broadphase memory/perf mode for arenas created after this call: "balanced" (default), "light", "heavy"
+	m.def("setMemWeightMode", [](const std::string& mode) {
+		static const char* MODES[] = { "balanced", "light", "heavy" };
+		for (uint8_t i = 0; i < 3; i++)
+			if (mode == MODES[i]) {
+				RocketSim::SetMemWeightMode(i);
+				return;
+			}
+		RG_ERR_CLOSE("setMemWeightMode(): unknown mode '" << mode << "' (balanced, light, heavy)");
+	}, "mode"_a);
+	// Shares per-step solver/contact scratch per worker thread instead of growing it per arena
+	m.def("setStepBuffersEnabled", [](bool enabled) { RocketSim::SetStepBuffersEnabled(enabled); }, "enabled"_a);
 
 	// Seeds RocketSim's global RNG (kickoff spawns, RandomMutator), for reproducible tests
 	m.def("seedRng", [](int seed) { RocketSim::Math::GetRandEngine().seed(seed); }, "seed"_a);
@@ -512,7 +524,7 @@ NB_MODULE(_sim, m) {
 	nb::class_<StrongTouchReward, Reward>(m, "StrongTouchReward")
 		.def(nb::init<float, float>(), "minSpeedKPH"_a = 20, "maxSpeedKPH"_a = 130);
 	nb::class_<PossessionReward, Reward>(m, "PossessionReward")
-		.def(nb::init<float, int>(), "kickoffScale"_a = 10.f, "stepInterval"_a = 1);
+		.def(nb::init<int>(), "stepInterval"_a = 1);
 	nb::class_<PyZeroSumReward, Reward>(m, "ZeroSumReward")
 		.def(nb::init<Reward*, float, float>(), "child"_a, "teamSpirit"_a, "opponentScale"_a = 1, nb::keep_alive<1, 2>());
 }

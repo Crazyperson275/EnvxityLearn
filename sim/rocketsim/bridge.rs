@@ -1,6 +1,8 @@
 // C functions over RocketSim v3, used by Arena.cpp. The structs here match the Rs* structs there.
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
 use rocketsim::*;
@@ -233,6 +235,17 @@ unsafe fn arena_ref<'a>(arena: *mut Arena) -> &'a mut Arena {
     unsafe { &mut *arena }
 }
 
+// Runtime switches for RocketSim 0.3.6 perf knobs, set from Python before arenas are made.
+// Mem weight: 0 = Balanced (RocketSim default), 1 = Light, 2 = Heavy. Only affects new arenas.
+static MEM_WEIGHT_MODE: AtomicU8 = AtomicU8::new(0);
+// Step scratch shared per worker thread instead of grown per arena (RocketSim's ArenaStepBuffers)
+static STEP_BUFFERS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    // One scratch set per worker thread, reused across every arena that thread steps
+    static STEP_BUFFERS: RefCell<ArenaStepBuffers> = RefCell::new(ArenaStepBuffers::new());
+}
+
 // Loads the meshes ourselves so we can print what got loaded, like RocketSim 2 did
 fn load_meshes(folder: &Path, silent: bool) -> std::io::Result<()> {
     let start = Instant::now();
@@ -302,8 +315,23 @@ pub unsafe extern "C" fn rs_init(meshes_path: *const c_char, silent: bool) -> bo
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rs_set_mem_weight_mode(mode: u8) {
+    MEM_WEIGHT_MODE.store(mode.min(2), Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rs_set_step_buffers_enabled(enabled: bool) {
+    STEP_BUFFERS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rs_arena_new(game_mode: u8) -> *mut Arena {
-    Box::into_raw(Box::new(Arena::new(GAME_MODES[game_mode as usize])))
+    let config = ArenaConfig::new(GAME_MODES[game_mode as usize]).with_mem_weight_mode(match MEM_WEIGHT_MODE.load(Ordering::Relaxed) {
+        1 => ArenaMemWeightMode::Light,
+        2 => ArenaMemWeightMode::Heavy,
+        _ => ArenaMemWeightMode::Balanced,
+    });
+    Box::into_raw(Box::new(Arena::new_with_config(config)))
 }
 
 #[unsafe(no_mangle)]
@@ -329,6 +357,33 @@ pub unsafe extern "C" fn rs_arena_mutators(arena: *mut Arena, out: *mut RsMutato
     };
 }
 
+fn convert_event(event: &ArenaEvent, tick: u64, hits: &mut arrayvec::ArrayVec<RsEvent, 16>) {
+    let ev = match event {
+        ArenaEvent::CarHitBall(e) => RsEvent {
+            kind: EVENT_CAR_HIT_BALL,
+            is_demo: false,
+            car_a: e.car_idx as u32,
+            car_b: 0,
+            tick,
+            contact_point: to_rs(e.contact_point),
+            extra_hit_vel: to_rs(e.extra_hit_vel),
+            ball_pos: RsVec { x: 0., y: 0., z: 0. },
+        },
+        ArenaEvent::CarHitCar(e) => RsEvent {
+            kind: EVENT_CAR_HIT_CAR,
+            is_demo: e.is_demo,
+            car_a: e.bumper_car_idx as u32,
+            car_b: e.victim_car_idx as u32,
+            tick,
+            contact_point: to_rs(e.contact_point),
+            extra_hit_vel: RsVec { x: 0., y: 0., z: 0. },
+            ball_pos: RsVec { x: 0., y: 0., z: 0. },
+        },
+        _ => return,
+    };
+    let _ = hits.try_push(ev);
+}
+
 // Steps with the given controls (one per car), writing car-ball and car-car hits to events
 // Returns the number of events, which can be more than events_cap (the extra ones aren't written)
 #[unsafe(no_mangle)]
@@ -342,35 +397,22 @@ pub unsafe extern "C" fn rs_arena_step(
         arena.set_car_controls(i, controls_from_rs(c));
     }
 
+    let use_buffers = STEP_BUFFERS_ENABLED.load(Ordering::Relaxed);
     let mut num_events = 0u32;
     for _ in 0..ticks {
         let tick = arena.tick_count();
         let mut hits = arrayvec::ArrayVec::<RsEvent, 16>::new();
-        for event in arena.step_tick() {
-            let ev = match event {
-                ArenaEvent::CarHitBall(e) => RsEvent {
-                    kind: EVENT_CAR_HIT_BALL,
-                    is_demo: false,
-                    car_a: e.car_idx as u32,
-                    car_b: 0,
-                    tick,
-                    contact_point: to_rs(e.contact_point),
-                    extra_hit_vel: to_rs(e.extra_hit_vel),
-                    ball_pos: RsVec { x: 0., y: 0., z: 0. },
-                },
-                ArenaEvent::CarHitCar(e) => RsEvent {
-                    kind: EVENT_CAR_HIT_CAR,
-                    is_demo: e.is_demo,
-                    car_a: e.bumper_car_idx as u32,
-                    car_b: e.victim_car_idx as u32,
-                    tick,
-                    contact_point: to_rs(e.contact_point),
-                    extra_hit_vel: RsVec { x: 0., y: 0., z: 0. },
-                    ball_pos: RsVec { x: 0., y: 0., z: 0. },
-                },
-                _ => continue,
-            };
-            let _ = hits.try_push(ev);
+        // The events slice borrows the arena, so it has to be drained inside the borrow
+        if use_buffers {
+            STEP_BUFFERS.with_borrow_mut(|bufs| {
+                for event in arena.step_tick_with_buffers(bufs) {
+                    convert_event(event, tick, &mut hits);
+                }
+            });
+        } else {
+            for event in arena.step_tick() {
+                convert_event(event, tick, &mut hits);
+            }
         }
 
         let ball_pos = to_rs(arena.get_ball_state().phys.pos);
@@ -390,8 +432,15 @@ pub unsafe extern "C" fn rs_arena_step(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_arena_ball_traj(arena: *mut Arena, ticks: u32, out: *mut RsPhys) {
     let arena = unsafe { arena_ref(arena) };
+    let use_buffers = STEP_BUFFERS_ENABLED.load(Ordering::Relaxed);
     for i in 0..ticks {
-        for _ in arena.step_tick() {} // Ball pred arenas have no cars, so no events
+        if use_buffers {
+            STEP_BUFFERS.with_borrow_mut(|bufs| {
+                let _ = arena.step_tick_with_buffers(bufs);
+            });
+        } else {
+            for _ in arena.step_tick() {} // Ball pred arenas have no cars, so no events
+        }
         unsafe { *out.add(i as usize) = phys_to_rs(&arena.get_ball_state().phys) };
     }
 }

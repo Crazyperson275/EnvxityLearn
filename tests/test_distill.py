@@ -12,7 +12,9 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from learn.distill import ADV_HEADER_SIZE, ADV_PLAYER_BLOCK, distillLearn, loadTeacher, makeObsAdapter
+from learn.distill import (ADV_HEADER_SIZE, ADV_PLAYER_BLOCK, TeacherPull, distillLearn,
+                           loadTeacher, makeObsAdapter, transferPullWeightAt)
+from learn.metrics import Report
 from learn.ppo import PPO, PPOConfig
 
 
@@ -160,6 +162,130 @@ def testCrossSizeDistillConverges():
           f"argmax match {initialMatch:.3f} -> {finalMatch:.3f})")
 
 
+def testTransferPullWeightAt():
+    from types import SimpleNamespace
+    def Cfg(w, e, s):
+        return SimpleNamespace(transferPullWeight=w, transferPullEndWeight=e, transferPullSteps=s)
+    def close(a, b):
+        return abs(a - b) < 1e-12
+
+    assert close(transferPullWeightAt(Cfg(1, 0, 100), 0, 0), 1)        # start weight at the anchor
+    assert close(transferPullWeightAt(Cfg(1, 0, 100), 50, 0), 0.5)     # mid-fade
+    assert close(transferPullWeightAt(Cfg(1, 0, 100), 100, 0), 0)      # end weight at steps
+    assert close(transferPullWeightAt(Cfg(1, 0, 100), 500, 0), 0)      # held past the end
+    assert close(transferPullWeightAt(Cfg(1, 0, 100), 10, 50), 1)      # before the anchor
+    assert close(transferPullWeightAt(Cfg(0.5, 0, 100), 0, 0), 0.5)
+    assert close(transferPullWeightAt(Cfg(0, 0, 100), 999, 0), 0)      # pull disabled
+    assert close(transferPullWeightAt(Cfg(1, 0.2, 100), 100, 0), 0.2)  # nonzero end held
+    assert close(transferPullWeightAt(Cfg(1, 0.2, 0), 0, 0), 0.2)      # steps==0 -> end for ts >= anchor
+    assert close(transferPullWeightAt(Cfg(1, 0.2, 0), 5, 10), 1)       # steps==0 before anchor -> start
+    assert close(transferPullWeightAt(Cfg(1, 0.5, 100), 50, 0), 0.75)  # rising schedule allowed
+    print("pull weight schedule: OK")
+
+
+def testTeacherPullGradients():
+    torch.manual_seed(0)
+    teacher = makePPO(1e-3)
+    student = makePPO(3e-3)
+    pull = TeacherPull(teacher, None, 0)
+
+    obs = torch.randn(64, obsSize)
+    masks = torch.ones(64, numActions, dtype=torch.bool)
+    probs = student.policyProbs(obs, masks)  # The live grad tensors learn() would pass
+    values = student.values(obs)
+    loss = pull.loss(probs, values, obs, masks)
+    assert loss.requires_grad, "pull loss must stay connected to the student graph"
+    assert loss.item() > 0
+    loss.backward()
+    gradSum = sum(p.grad.abs().sum().item() for p in student.models["policy"].parameters()
+                  if p.grad is not None)
+    assert gradSum > 0, "no gradient reached the student policy"
+    for model in teacher.models.values():
+        for p in model.parameters():
+            assert p.grad is None, "gradient leaked into the frozen teacher"
+        assert not model.training, "teacher must stay in eval mode"
+
+    # Student == teacher (fp32, exact copy): the KL collapses to ~0
+    student2 = makePPO(1e-3)
+    with torch.no_grad():
+        for name in student2.models:
+            student2.models[name].load_state_dict(teacher.models[name].state_dict())
+    loss2 = pull.loss(student2.policyProbs(obs, masks), student2.values(obs), obs, masks)
+    assert loss2.item() < 1e-6, f"identical nets gave KL {loss2.item()}"
+
+    # Through the obs adapter: cross-team-size pull computes and backprops fine
+    teacher1v1 = makePPO(1e-3, obs1v1)
+    student2v2 = makePPO(3e-3, obs2v2)
+    adapter = makeObsAdapter(obs2v2, 4, obs1v1, context="Pull test")
+    pullAdapted = TeacherPull(teacher1v1, adapter, 0)
+    obs2 = torch.randn(64, obs2v2)
+    loss3 = pullAdapted.loss(student2v2.policyProbs(obs2, masks), student2v2.values(obs2), obs2, masks)
+    assert torch.isfinite(loss3) and loss3.requires_grad
+    loss3.backward()
+    print(f"pull gradients: OK (different nets KL {loss.item():.4f}, identical {loss2.item():.2e})")
+
+
+def testTeacherPullFp16Masks():
+    # The NaN trap the fp32 KL exists to prevent: an fp16 prob clamped at 1e-11
+    # (below fp16's smallest subnormal ~6e-8) rounds to 0, and 0 * log(0) is NaN.
+    # Simulate the fp16 student side directly by passing half-precision probs
+    torch.manual_seed(0)
+    teacher = makePPO(1e-3)
+    student = makePPO(3e-3)
+    pull = TeacherPull(teacher, None, 0)
+
+    obs = torch.randn(64, obsSize)
+    masks = torch.ones(64, numActions, dtype=torch.bool)
+    masks[:, 1:] = False  # All but one action masked: the exact NaN terrain
+    sProbs = student.policyProbs(obs, masks).half()  # Rounds the 1e-11 tail to 0
+
+    loss = pull.loss(sProbs, student.values(obs).half(), obs, masks)
+    assert torch.isfinite(loss), "fp16 student probs + heavy masks produced NaN/inf"
+    loss.backward()
+    for p in student.models["policy"].parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), "NaN/inf grads from the masked pull"
+    print("pull fp16 mask finiteness: OK")
+
+
+def testLearnWithPull():
+    torch.manual_seed(0)
+    teacher = makePPO(1e-3)
+    student = makePPO(3e-3)
+    student.cfg.batchSize = 128
+    student.cfg.miniBatchSize = 64
+    student.cfg.epochs = 1
+    pull = TeacherPull(teacher, None, 0)
+
+    expSize = 128
+    obs = torch.randn(expSize, obsSize)
+    masks = torch.ones(expSize, numActions, dtype=torch.bool)
+    exp = {
+        "obs": obs, "masks": masks,
+        "actions": torch.randint(numActions, (expSize,)),
+        "logProbs": torch.randn(expSize) * 0.01,
+        "advantages": torch.randn(expSize),
+        "targetValues": torch.randn(expSize),
+    }
+    before = {n: {k: v.clone() for k, v in m.state_dict().items()}
+              for n, m in teacher.models.items()}
+
+    report = {}
+    student.learn(exp, report, teacherPull=pull, teacherWeight=1)
+    assert "Teacher Pull Loss" in report, "learn() didn't report the pull loss"
+
+    for name, model in teacher.models.items():
+        for key, val in model.state_dict().items():
+            assert torch.equal(val, before[name][key]), f"teacher mutated at {name}.{key}"
+        assert not model.training
+
+    # No pull: no teacher forward, key absent, learn still works
+    report2 = Report()
+    student.learn(exp, report2)
+    assert "Teacher Pull Loss" not in report2.data
+    print("learn() with/without pull: OK")
+
+
 def main():
     torch.manual_seed(0)
     with tempfile.TemporaryDirectory() as folder:
@@ -168,6 +294,10 @@ def main():
     testObsAdapter()
     testDistillLearnConverges()
     testCrossSizeDistillConverges()
+    testTransferPullWeightAt()
+    testTeacherPullGradients()
+    testTeacherPullFp16Masks()
+    testLearnWithPull()
     print("\nAll distill tests passed.")
 
 

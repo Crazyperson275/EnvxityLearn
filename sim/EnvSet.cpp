@@ -98,7 +98,7 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 			stateMutators.push_back(createResult.stateMutator);
 		}
 		appendMutex.unlock();
-	};
+		};
 		// In order, so arenas[idx] matches the arenaIdx the event callbacks use
 		for (int i = 0; i < config.numArenas; i++)
 			fnCreateArenas(i);
@@ -142,6 +142,8 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 		GameState testState = GameState(arenas[0]);
 		testState.userInfo = userInfos[0];
 		obsBuilders[0]->Reset(testState);
+		if (testState.players.empty())
+			RG_ERR_CLOSE("EnvSet: arena 0 has no players, playersPerTeam must be >= 1");
 		obsSize = obsBuilders[0]->BuildObs(testState.players[0], testState).size();
 		state.obs = DimList2<float>(state.numPlayers, obsSize);
 

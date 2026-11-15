@@ -291,11 +291,12 @@ class PPO:
             return torch.cat([self.values(part) for part in obs.split(self.cfg.miniBatchSize)]).float()
 
     # exp: dict of device tensors (obs, masks, actions, logProbs, advantages, targetValues)
-    def learn(self, exp, report):
+    def learn(self, exp, report, teacherPull=None, teacherWeight=0):
         cfg = self.cfg
         before = {name: paramVec(model) for name, model in self.models.items()}
-        sums = {"entropy": 0, "kl": 0, "policyLoss": 0, "criticLoss": 0, "clip": 0}
+        sums = {"entropy": 0, "kl": 0, "policyLoss": 0, "criticLoss": 0, "clip": 0, "pull": 0}
         numMinibatches = 0
+        pullActive = teacherPull is not None and teacherWeight > 0
 
         expSize = len(exp["actions"])
         assert expSize >= cfg.batchSize, "Collected less experience than batchSize"
@@ -332,7 +333,9 @@ class PPO:
 
                     entropy = -(logProbsAll * probs).sum(-1)
                     if cfg.maskEntropy:
-                        entropy = entropy / masks.sum(-1).float().log()
+                        # clamp: a row with <= 1 valid action would divide by
+                        # log(1) = 0 (0/0 NaN); real masks sit far above it
+                        entropy = entropy / masks.sum(-1).float().clamp(min=2).log()
                     else:
                         entropy = entropy / math.log(masks.shape[-1])
                     entropy = entropy.mean()
@@ -343,7 +346,14 @@ class PPO:
 
                     criticLoss = nn.functional.mse_loss(values.float(), exp["targetValues"][mb])
 
-                    loss = (policyLoss - entropy * cfg.entropyScale + criticLoss) * sizeRatio
+                    # Teacher pull: a decaying KL toward the transfer teacher, on the
+                    # same obs the PPO update runs on. Same scaled backward as the
+                    # other terms; the gradient flows through the student probs/values
+                    # computed above (teacherPull.loss keeps them live)
+                    pullTerm = teacherPull.loss(probs, values, obs, masks) if pullActive else 0
+
+                    loss = (policyLoss - entropy * cfg.entropyScale + criticLoss
+                            + teacherWeight * pullTerm) * sizeRatio
                     self.scaler.scale(loss).backward()
 
                     with torch.no_grad():
@@ -352,7 +362,9 @@ class PPO:
                         sums["clip"] += ((ratio - 1).abs() > cfg.clipRange).float().mean()
                         sums["entropy"] += entropy.detach()
                         sums["policyLoss"] += policyLoss.detach()
-                        sums["criticLoss"] += criticLoss.detach() * sizeRatio
+                        sums["criticLoss"] += criticLoss.detach()
+                        if pullActive:
+                            sums["pull"] += pullTerm.detach()
                     numMinibatches += 1
 
                 # Unscale before clipping, then step. With fp16 off the scaler is a
@@ -373,6 +385,8 @@ class PPO:
         report["Policy Loss"] = (sums["policyLoss"] / numMinibatches).item()
         report["Critic Loss"] = (sums["criticLoss"] / numMinibatches).item()
         report["SB3 Clip Fraction"] = (sums["clip"] / numMinibatches).item()
+        if pullActive:
+            report["Teacher Pull Loss"] = (sums["pull"] / numMinibatches).item()
         magnitudeNames = {"policy": "Policy", "critic": "Critic", "sharedHead": "Shared Head"}
         for name, model in self.models.items():
             report[magnitudeNames[name] + " Update Magnitude"] = (paramVec(model) - before[name]).norm().item()
@@ -402,6 +416,14 @@ class PPO:
         attention = self.attentionConfig()
         if state["configs"] != configs or state.get("attention", attention) != attention:
             raise RuntimeError(f"Save has different model settings\nSave: {state['configs']} {state.get('attention')}\nNow: {configs} {attention}")
+        # policyTemperature is static config (never mutated at runtime), so the
+        # config wins over the save's value - but silently changing the acting
+        # sharpness on resume is worth surfacing. loadPPO() does restore it: a
+        # rebuilt teacher/external opponent carries the save's own identity
+        savedTemp = state.get("policyTemperature")
+        if savedTemp is not None and savedTemp != self.cfg.policyTemperature:
+            print(f"PPOLearner: checkpoint was trained with policyTemperature={savedTemp}, "
+                  f"keeping the configured {self.cfg.policyTemperature}")
         for name, model in self.models.items():
             model.load_state_dict(state["models"][name])
         for name, optim in self.optims.items():

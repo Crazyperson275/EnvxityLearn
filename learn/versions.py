@@ -155,16 +155,22 @@ class PolicyVersions:
                 actions[players] = sampleActions(probs, skill.deterministic)[0].int().cpu().numpy()
             envSet.stepSecondHalf(actions)
 
-            stats = envSet.getStats()
-            for g in np.flatnonzero(stats["goalScored"]):
-                ballY = stats["ballPos"][g, 1]
-                concededTeam = 0 if ballY < 0 else 1
-                mode = self.gameModes[g]
-                if concededTeam != newTeam:
-                    self.updateRatings(self.curRatings, old["ratings"], mode)
-                else:
-                    self.updateRatings(old["ratings"], self.curRatings, mode)
-                self.curGoals += 1
+            # getStats allocates ~20 arrays per call; only pay it on the rare
+            # passes where a goal actually ended a game (the same lazy pattern as
+            # recordOutcomes). Skill envs carry exactly [GoalScoreCondition()]
+            # (skillMakeEnv above), so terminal==1 rows are precisely the
+            # goalScored games - keep that in sync if the terminal list ever grows
+            if np.any(envSet.terminals == 1):
+                stats = envSet.getStats()
+                for g in np.flatnonzero(stats["goalScored"]):
+                    ballY = stats["ballPos"][g, 1]
+                    concededTeam = 0 if ballY < 0 else 1
+                    mode = self.gameModes[g]
+                    if concededTeam != newTeam:
+                        self.updateRatings(self.curRatings, old["ratings"], mode)
+                    else:
+                        self.updateRatings(old["ratings"], self.curRatings, mode)
+                    self.curGoals += 1
 
             t += stepTime
             totalSimTime += stepTime

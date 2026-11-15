@@ -104,6 +104,21 @@ impl Default for SeqImpulseConstraintSolver {
 }
 
 impl SeqImpulseConstraintSolver {
+    /// Clear the temporary step storage and reset the per-step scalars.
+    ///
+    /// Keep vector capacity for the next step. Use this method on a
+    /// caller-owned scratch solver after each step and after panic unwinding.
+    pub(crate) fn reset_transient(&mut self) {
+        self.tmp_solver_body_pool.clear();
+        self.tmp_solver_contact_constraint_pool.clear();
+        self.tmp_solver_contact_friction_constraint_pool.clear();
+        self.tmp_special_accumulators.clear();
+        self.tmp_split_should_run.clear();
+        self.fixed_body_id = None;
+        self.least_squares_residual = 0.0;
+        self.skip_separated_special_rows = false;
+    }
+
     fn get_or_init_solver_body(&mut self, rb: &mut RigidBody) -> usize {
         if rb.is_static_obj() {
             return if let Some(fixed_body_id) = self.fixed_body_id {
@@ -582,6 +597,7 @@ impl SeqImpulseConstraintSolver {
 
             if solver.push_vel.length_squared() != 0.0 || solver.turn_vel.length_squared() != 0.0 {
                 let mut world_trans = *body.get_world_trans();
+                let mut world_rot = body.get_world_rot();
                 if body.collision_flags & CollisionFlags::NoAngularMotion != 0 {
                     integrate_trans_no_rot(
                         &mut world_trans.translation,
@@ -589,7 +605,6 @@ impl SeqImpulseConstraintSolver {
                         time_step,
                     );
                 } else {
-                    let mut world_rot = body.get_world_rot();
                     integrate_trans(
                         &mut world_trans,
                         &mut world_rot,
@@ -599,7 +614,7 @@ impl SeqImpulseConstraintSolver {
                     );
                 }
 
-                body.set_world_trans(world_trans);
+                body.set_world_trans_and_rot(world_trans, world_rot);
             }
 
             let lin_vel = solver.lin_vel + solver.external_force_impulse;

@@ -49,8 +49,10 @@ float RLGC::GAE::Compute(
 		// (D_{n+1} = C*s/D_n has a two-cycle) instead of settling (D_{n+1} = C*s).
 		// A truncated episode bootstraps from its truncation value here, like the
 		// advantage stream does - truncValues predicts on the standardized scale,
-		// so it's converted back with returnStd (a no-op when standardization is off)
-		float curReturn = rews[step] + (1 - done) * gamma * (trunc ? truncValues[step] * returnStd : prevRet);
+		// so it's converted back with returnStd (raw as-is when standardization is
+		// off, i.e. returnStd == 0 - multiplying by it would zero the bootstrap)
+		float truncReturn = returnStd != 0 ? truncValues[step] * returnStd : truncValues[step];
+		float curReturn = rews[step] + (1 - done) * gamma * (trunc ? truncReturn : prevRet);
 		outReturns[step] = curReturn;
 
 		prevLambda = delta + gamma * lambda * (1 - done) * (1 - trunc) * prevLambda;

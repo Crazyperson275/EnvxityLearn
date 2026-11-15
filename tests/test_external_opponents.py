@@ -267,9 +267,11 @@ try:
     pv.runSkillMatches({})
     check("runSkillMatches skips with externals only", True)  # reached = returned cleanly
 
-    # Externals update through the same recordOutcomes path as regular versions
-    mgr, envSet = makeManager(versions=[version("ext", external=True)],
+    # Externals update through the same recordOutcomes path as regular versions,
+    # and get per-external wandb series (win rate + games) whether deployed or not
+    mgr, envSet = makeManager(versions=[version("ext", external=True), version("idle", external=True)],
                               pastChance=0.1, numOpponents=1, enabled=True)
+    mgr.deploy(mgr.versions.versions[:1])  # deterministic: only "ext" deployed
     envSet.ballY[:] = 5000
     envSet.terminals[:] = 1
     report = {}
@@ -278,6 +280,10 @@ try:
     check("externals record outcomes like regular versions",
           ext["winRate"] == 1.0 and ext["games"] == 1)
     check("externals are labeled by name in reports", report["Opponent Versions"] == "ext")
+    check("deployed external logs its wandb series",
+          report.get("External/ext Win Rate") == 1.0 and report.get("External/ext Games") == 1)
+    check("undeployed external logs games but no win rate yet",
+          report.get("External/idle Games") == 0 and "External/idle Win Rate" not in report)
 
     # --- priorities(): the external floor ---------------------------------------
 

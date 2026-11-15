@@ -44,6 +44,8 @@ struct RsEvent {
 
 extern "C" {
 	bool rs_init(const char* meshesPath, bool silent);
+	void rs_set_mem_weight_mode(uint8_t mode); // 0 = Balanced (default), 1 = Light, 2 = Heavy
+	void rs_set_step_buffers_enabled(bool enabled);
 	void* rs_arena_new(uint8_t gameMode);
 	void rs_arena_free(void* arena);
 	uint32_t rs_arena_add_car(void* arena, uint8_t team);
@@ -163,6 +165,16 @@ static RsCar ToRs(const CarState& s) {
 }
 
 static RocketSimStage stage = RocketSimStage::UNINITIALIZED;
+
+// Broadphase memory/perf mode, applies to arenas created after this call
+void SetMemWeightMode(uint8_t mode) {
+	rs_set_mem_weight_mode(mode);
+}
+
+// Shares per-step solver/contact scratch per worker thread instead of growing it per arena
+void SetStepBuffersEnabled(bool enabled) {
+	rs_set_step_buffers_enabled(enabled);
+}
 
 void Init(std::filesystem::path collisionMeshesFolder, bool silent) {
 	stage = RocketSimStage::INITIALIZING;

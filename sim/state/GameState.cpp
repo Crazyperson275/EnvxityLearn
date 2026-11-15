@@ -4,10 +4,7 @@
 
 using namespace RLGC;
 
-static int boostPadIndexMap[CommonValues::BOOST_LOCATIONS_AMOUNT] = {};
-static bool boostPadIndexMapBuilt = false;
-static std::mutex boostPadIndexMapMutex = {};
-void _BuildBoostPadIndexMap(Arena* arena) {
+static int* _BuildBoostPadIndexMap(Arena* arena) {
 	constexpr const char* ERROR_PREFIX = "_BuildBoostPadIndexMap(): ";
 #ifdef RG_VERBOSE
 	RG_LOG("Building boost pad index map...");
@@ -19,7 +16,8 @@ void _BuildBoostPadIndexMap(Arena* arena) {
 			"(" << arena->_boostPads.size() << "/" << CommonValues::BOOST_LOCATIONS_AMOUNT << ")"
 		);
 	}
-	
+
+	int* boostPadIndexMap = new int[CommonValues::BOOST_LOCATIONS_AMOUNT];
 	bool found[CommonValues::BOOST_LOCATIONS_AMOUNT] = {};
 	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++) {
 		Vec targetPos = CommonValues::BOOST_LOCATIONS[i];
@@ -46,7 +44,17 @@ void _BuildBoostPadIndexMap(Arena* arena) {
 #ifdef RG_VERBOSE
 	RG_LOG(" > Done");
 #endif
-	boostPadIndexMapBuilt = true;
+	return boostPadIndexMap;
+}
+
+// The only way to reach the index map: its magic static ([stmt.dcl]) builds once,
+// thread-safely, on the first call - concurrent callers block until the build is
+// done, so every read is ordered after every write (the old flag+mutex
+// double-checked locking read the flag unsynchronized). All arenas share the same
+// pad layout, so whichever arena arrives first provides the geometry
+static const int* _BoostPadIndexMap(Arena* arena) {
+	static const int* boostPadIndexMap = _BuildBoostPadIndexMap(arena);
+	return boostPadIndexMap;
 }
 
 void RLGC::GameState::ResetBeforeStep() {
@@ -78,15 +86,7 @@ void RLGC::GameState::UpdateFromArena(Arena* arena, const std::vector<Action>& a
 		carItr++;
 	}
 
-	if (!boostPadIndexMapBuilt) {
-		boostPadIndexMapMutex.lock();
-		// Check again? This seems stupid but also makes sense to me
-		//	Without this, we could lock as the index map is building, then go build again
-		//	I would like to keep the mutex inside the if statement so it is only checked a few times
-		if (!boostPadIndexMapBuilt) 
-			_BuildBoostPadIndexMap(arena);
-		boostPadIndexMapMutex.unlock();
-	}
+	const int* boostPadIndexMap = _BoostPadIndexMap(arena);
 
 	int numBoostPads = arena->_boostPads.size();
 	boostPads.resize(numBoostPads);

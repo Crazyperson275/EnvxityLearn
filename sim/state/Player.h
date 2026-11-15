@@ -22,8 +22,10 @@ namespace RLGC {
 
 		PlayerEventState eventState = {};
 
-		bool ballTouchedStep; // True if the player touched the ball during any of tick of the step
-		bool ballTouchedTick; // True if the player is touching the ball on the final tick of the step
+		// Both are set on every UpdateFromCar; the defaults only cover the window
+		// between a reset and the first update (custom parsers may read them there)
+		bool ballTouchedStep = false; // True if the player touched the ball during any of tick of the step
+		bool ballTouchedTick = false; // True if the player is touching the ball on the final tick of the step
 
 		Action prevAction = {};
 

@@ -131,6 +131,9 @@ class PastOpponentManager:
         self.gamePlayers = learner.playerGame[self.playerIdx]
         print(f"PastOpponents: {numPastGames}/{numGames} games train against saved versions "
               f"({len(self.playerIdx)} opponent players)")
+        if numPastGames == 0:
+            print(f"PastOpponents: WARNING: pastOpponentChance={cfg.pastOpponentChance} rounds to "
+                  f"0 games at numGames={numGames}, no past opponents will ever play")
 
         self.ppo = learner.ppo
         self.refresh()
@@ -212,6 +215,10 @@ class PastOpponentManager:
         groups = []
         for chunk, version in zip(chunks, picked):
             playerIdx = self.playerIdx[np.isin(self.gamePlayers, chunk)]
+            if not len(playerIdx):
+                # A chunk can round down to 0 games (pastOpponentChance too small
+                # for numGames); deploying it would build a 0-player actor
+                continue
             if not version.get("external"):
                 prev = next((g for g in self.groups if g.id == version["id"]
                              and np.array_equal(g.gameIdx, chunk)), None)
@@ -242,6 +249,18 @@ class PastOpponentManager:
                  if g.id in byId and byId[g.id]["winRate"] is not None]
         if rates:
             report["Opponent Win Rate"] = float(np.mean(rates))
+        # Per-external series for wandb: the live agent's tracked win rate against
+        # each external opponent. Logged for the whole external pool, not just the
+        # deployed ones, so the lines stay continuous across PFSP rotations. Win
+        # rate only once measured (None just means not played yet); games always,
+        # as the sample count behind the estimate. The "External/" prefix makes
+        # wandb group these into their own panel section
+        for v in (self.versions.versions if self.versions else []):
+            if not v.get("external"):
+                continue
+            if v["winRate"] is not None:
+                report[f"External/{v['name']} Win Rate"] = v["winRate"]
+            report[f"External/{v['name']} Games"] = v["games"]
         if announce:
             parts = []
             for g in self.groups:

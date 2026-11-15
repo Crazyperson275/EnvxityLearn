@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from learn.opponents import PFSPConfig
 from learn.versions import PolicyVersions, SkillTrackerConfig
 
-from fakes import actorBuilds, makeManager, patchActor, version
+from fakes import FakeEnvSet, actorBuilds, makeManager, patchActor, version
 
 passed = failed = 0
 
@@ -51,6 +51,22 @@ mgr3, _ = makeManager(numVersions=3, pastChance=0.0, numOpponents=4, enabled=Tru
 check("no past games + PFSP deploys nothing", mgr3.groups == [])
 mgr4, _ = makeManager(numVersions=3, pastChance=0.0, enabled=False)
 check("no past games + uniform survives", isinstance(mgr4.groups, list))
+
+# chance > 0 but it rounds to 0 games (a single game like render mode): versions
+# ARE picked, so deploy() must skip the empty chunks instead of building 0-player
+# actors for them
+patchActor()
+mgr5, _ = makeManager(numVersions=3, pastChance=0.2, numOpponents=4, enabled=True,
+                     envSet=FakeEnvSet(1))
+check("rounds-to-0-games + PFSP deploys nothing, builds no actors",
+      mgr5.groups == [] and len(actorBuilds) == 0)
+mgr6, _ = makeManager(numVersions=3, pastChance=0.2, enabled=False, envSet=FakeEnvSet(1))
+check("rounds-to-0-games + uniform deploys nothing, builds no actors",
+      mgr6.groups == [] and len(actorBuilds) == 0)
+
+# Empty pool (fresh run before the first version is saved)
+mgr7, _ = makeManager(versions=[], pastChance=0.5, numOpponents=2, enabled=True)
+check("empty pool deploys nothing", mgr7.groups == [] and len(actorBuilds) == 0)
 
 # --- priorities() ------------------------------------------------------------
 
