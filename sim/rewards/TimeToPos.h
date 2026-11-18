@@ -1,9 +1,10 @@
 #pragma once
 
 // Driving/aerial time estimators used by rewards (PossessionReward's TimeToBall).
-// Simulate RocketSim's physics tick-by-tick at 120 Hz, so their predictions closely
-// match actual Arena rollouts. tests/time_to_pos_test.cpp validates both against
-// several hundred real rollouts (ground driving + scripted straight aerials).
+// Integrate a simplified RocketSim physics model (60 Hz drive / aerial steps, 30 Hz turn
+// pursuit) so their predictions closely match actual Arena rollouts. bench/ttp_bench.cpp
+// scores them against real rollouts (ground facing/off-facing, airborne spawns, aerials,
+// end-to-end chases) and against the frozen baseline in bench/legacy/TimeToPos_v0.h.
 
 #include "../rocketsim/MathTypes.h"
 
@@ -15,6 +16,10 @@ namespace RLGC {
 
 	namespace DriveEstimator {
 		constexpr float TICK_INTERVAL = 1 / 120.f;
+		// Step of the ground drive integration (timeToPos): the model is smooth enough that
+		// coarser steps than the 120 Hz physics tick lose nothing measurable
+		constexpr float DRIVE_STEP = 2 / 120.f;
+		constexpr int AERIAL_STEP_TICKS = 2;   // aerial route integration step in physics ticks (even: jump hold is 20 ticks)
 
 		// Engine force follows DRIVE_SPEED_TORQUE_FACTOR ([(0, 1), (1400, 0.1), (1410, 0)]):
 		// 1600 uu/s^2 at standstill, tapering linearly to 160 at 1400 uu/s and 0 at 1410 uu/s
@@ -35,17 +40,21 @@ namespace RLGC {
 		// Jump hold (3 ticks) + wheels keep suspension contact for ~9 ticks of rise,
 		// and a dodge only registers once airborne (empirically validated, see the test)
 		constexpr float FLIP_DELAY = 10 / 120.f;
-		constexpr float FLIP_AIR_TIME = 1.5f;         // airborne from dodge until landing (~measured 1.8s)
-		// The dodge's tumbling arc bounces off the ground nose-first and lands scraped:
-		// rollouts show the post-landing cruise at ~85% of the pre-landing speed
-		constexpr float FLIP_LANDING_KEEP_FACTOR = 0.85f;
+		constexpr float FLIP_AIR_TIME = 1.15f;        // airborne from the dodge kick until landing (rollouts: 1.23s from jump)
+		// Net speed lost across a dodge on top of the air throttle credit: rollouts show a
+		// dodge from v ends 0.2s after landing at v + 500 - 78 uu/s for every v (1410-1700),
+		// i.e. the airborne phase costs ~155 on top of the +66.7/s air throttle
+		constexpr float FLIP_LANDING_LOSS = 155.f;
 		// A dodge only pays past the drive speed cap (throttling does nothing there),
 		// and only while the +500 kick doesn't just clamp against MAX_SPEED
 		constexpr float FLIP_MIN_SPEED = DRIVE_MAX_SPEED;
 		// A dodge must also beat simply boosting: the kick's one-time +500 loses to
-		// 991.7/s of boost accel over the 1.5s airborne plus the 0.85 landing scrape
-		// once there is meaningful boost left. Break-even sits around ~15 boost
+		// 991.7/s of boost accel over the airborne time plus the landing loss once there
+		// is meaningful boost left. Re-swept against rollouts (12/30/60): 12 is best
 		constexpr float FLIP_BOOST_MAX = 12;
+		// The throttle taper only approaches 1410 asymptotically in the tick model, so a
+		// car cruising on throttle counts as "at the cap" this far below it
+		constexpr float FLIP_SPEED_TOL = 8;
 
 		// Whether a forward dodge at this speed gains more than the airborne phase costs
 		inline bool ShouldFlip(float vel, float boost = 0) {
@@ -72,6 +81,8 @@ namespace RLGC {
 		constexpr float PITCH_BOOST_DOT = 0.85f;
 		// Closest-approach credit for positions the aerial grazes without cleanly entering
 		constexpr float AERIAL_GRAZE_PENALTY = 0.15f;
+		// Give up an aerial this long after its closest approach (it is flying away)
+		constexpr float AERIAL_DIVERGE_TIME = 0.5f;
 
 		constexpr float UNREACHABLE = 9999.f;
 		constexpr float AERIAL_MAX_TIME = 6.f;          // give up aerials after this long
@@ -105,6 +116,7 @@ namespace RLGC {
 		if (dist <= 0)
 			return 0;
 
+		const float DT = DRIVE_STEP;
 		const float throttleTaper = THROTTLE_ACCEL - THROTTLE_ACCEL_AT_1400;
 
 		float t = 0;
@@ -112,11 +124,10 @@ namespace RLGC {
 		float curBoost = (float)boost;
 		float remaining = dist;
 		float flipAirTime = 0;
-		bool flipDecided = false;
-		bool flipPlanned = false;
+		float flipAt = -1;      // time the planned dodge fires (-1 = none planned)
 
 		// Can't stall (throttle accel > 0 at v = 0), bound just guards pathological inputs
-		for (int tick = 0; tick < 60 * 120 && t < maxTime; tick++) {
+		for (int tick = 0; tick < 3600 && t < maxTime; tick++) {
 			if (curVel >= MAX_SPEED)
 				return t + remaining / curVel; // supersonic: exact constant-speed tail
 
@@ -131,11 +142,10 @@ namespace RLGC {
 			if (misaligned)
 				rotAlign = std::cos(rotAng * RS_MAX(1.f - t / rotTime, 0.f));
 
-			// Decide whether to dodge based on the speed when the car faces the target
-			if (hasRotated && !flipDecided) {
-				flipDecided = true;
-				flipPlanned = ShouldFlip(curVel, curBoost);
-			}
+			// Dodge whenever it pays: a car that crosses the drive speed cap mid-run (or lands
+			// from a dodge still above it) dodges again, like a player chaining flips
+			if (hasRotated && flipAirTime <= 0 && flipAt < 0 && ShouldFlip(curVel + FLIP_SPEED_TOL, curBoost))
+				flipAt = t + FLIP_DELAY;
 
 			// Engine force for this tick (none from the wheels while flipping in air)
 			float accel;
@@ -167,17 +177,17 @@ namespace RLGC {
 			// Boost is held from the moment the car faces the target
 			if (hasRotated && curBoost > 0) {
 				accel += BOOST_ACCEL;
-				curBoost -= BOOST_USED_PER_SEC * TICK_INTERVAL;
+				curBoost -= BOOST_USED_PER_SEC * DT;
 				if (curBoost < 0) curBoost = 0;
 			}
 
-			curVel += accel * TICK_INTERVAL;
+			curVel += accel * DT;
 			if (curVel < -MAX_SPEED)
 				curVel = -MAX_SPEED; // driving away along the nose: total speed is capped too
 
 			// Forward dodge kicks 500 uu/s (clamped at max speed) after the jump + air delay
-			if (flipPlanned && t >= rotTime + FLIP_DELAY) {
-				flipPlanned = false;
+			if (flipAt >= 0 && t >= flipAt) {
+				flipAt = -1;
 				if (curVel < MAX_SPEED) {
 					curVel += FLIP_IMPULSE;
 					flipAirTime = FLIP_AIR_TIME;
@@ -188,17 +198,17 @@ namespace RLGC {
 				curVel = MAX_SPEED;
 
 			if (flipAirTime > 0) {
-				flipAirTime -= TICK_INTERVAL;
+				flipAirTime -= DT;
 				if (flipAirTime <= 0)
-					curVel *= FLIP_LANDING_KEEP_FACTOR; // landing scrape from the tumbling dodge
+					curVel -= FLIP_LANDING_LOSS; // net speed lost across the airborne dodge
 			}
 
 			// Integrate and interpolate the tick the position is crossed
-			float step = curVel * TICK_INTERVAL;
+			float step = curVel * DT;
 			if (step >= remaining)
-				return t + TICK_INTERVAL * (remaining / step);
+				return t + DT * (remaining / step);
 			remaining -= step;
-			t += TICK_INTERVAL;
+			t += DT;
 		}
 
 		return t;
@@ -220,22 +230,129 @@ namespace RLGC {
 	};
 
 	inline float interpolateCurvature(float v) {
-		// Clamp to the table bounds outside of it
-		if (v <= curvatureData[0].velocity) return curvatureData[0].curvature;
-		if (v >= curvatureData[5].velocity) return curvatureData[5].curvature;
-
-		for (int i = 0; i < 5; i++) {
-			if (v >= curvatureData[i].velocity && v <= curvatureData[i + 1].velocity) {
-				float v1 = curvatureData[i].velocity, v2 = curvatureData[i + 1].velocity;
-				float k1 = curvatureData[i].curvature, k2 = curvatureData[i + 1].curvature;
-				return k1 + (k2 - k1) * ((v - v1) / (v2 - v1));
-			}
-		}
-		return 0; // Should never reach here
+		// Piecewise-linear through curvatureData (clamped outside), unrolled
+		if (v <= 0) return 0.0069f;
+		if (v < 500) return 0.0069f + (0.00398f - 0.0069f) * (v * (1.f / 500.f));
+		if (v < 1000) return 0.00398f + (0.00235f - 0.00398f) * ((v - 500.f) * (1.f / 500.f));
+		if (v < 1500) return 0.00235f + (0.001375f - 0.00235f) * ((v - 1000.f) * (1.f / 500.f));
+		if (v < 1750) return 0.001375f + (0.0011f - 0.001375f) * ((v - 1500.f) * (1.f / 250.f));
+		if (v < 2300) return 0.0011f + (0.00088f - 0.0011f) * ((v - 1750.f) * (1.f / 550.f));
+		return 0.00088f;
 	}
 
 	inline float computeTurningRate(float v) {
 		return v * interpolateCurvature(v);
+	}
+
+	// Facing error below which the car counts as lined up and the rest is a straight drive
+	constexpr float TURN_ALIGN_TAN = 0.0903f; // tan(0.09 rad)
+	// Cars already facing within this cosine of the target skip the turn simulation
+	constexpr float TURN_SKIP_COS = 0.996f;
+	// The car boosts while turning once its nose is this close to the target (rad)
+	constexpr float TURN_BOOST_TAN = 0.5463f; // tan(0.5 rad), applied while the target is ahead
+	constexpr float TURN_DT = 1.f / 30.f;
+	// Real cars steer a little under the table's max curvature (steering is never perfect and
+	// the table is measured at full lock): fitted against rollouts, see bench/ttp_bench.cpp
+	constexpr float TURN_RATE_SCALE = 0.92f;
+
+	// Throttle engine acceleration along the nose at forward speed s (see DriveEstimator)
+	inline float throttleAccel(float s) {
+		using namespace DriveEstimator;
+		if (s < 0) return BRAKE_ACCEL;
+		if (s < THROTTLE_TAPER_START)
+			return THROTTLE_ACCEL - (THROTTLE_ACCEL - THROTTLE_ACCEL_AT_1400) * s / THROTTLE_TAPER_START;
+		if (s < DRIVE_MAX_SPEED)
+			return THROTTLE_ACCEL_AT_1400 * (DRIVE_MAX_SPEED - s) / (DRIVE_MAX_SPEED - THROTTLE_TAPER_START);
+		return 0;
+	}
+
+	// Time to reach a flat target (`toTarget` from the car, nose along `fwd`, speed s0
+	// along the nose) by steering greedily at it: yaw rate = v*k(v), capped by the error.
+	// Runs until lined up, then timeToPos finishes the straight run with the leftover boost
+	inline float pursuitTurnTime(RocketSim::Vec toTarget, RocketSim::Vec fwd, float s0, float reach,
+		float boost, float maxTime, bool brakeAway) {
+		using namespace DriveEstimator;
+
+		float hx = fwd.x, hy = fwd.y;       // heading
+		float px = 0, py = 0;               // car position relative to start
+		float tx = toTarget.x, ty = toTarget.y;
+		float s = s0, curBoost = boost, t = 0;
+		const float DT = TURN_DT;
+		const float reach2 = reach * reach;
+		const float boostDrain = BOOST_USED_PER_SEC * DT;
+		bool braking = false;               // brake-away latches until the car has slowed
+
+		for (int it = 0; it < 180 && t < maxTime; it++) {
+			float rx = tx - px, ry = ty - py;
+			float dist2 = rx * rx + ry * ry;
+			if (dist2 <= reach2)
+				return t;
+
+			float along = hx * rx + hy * ry;   // target distance ahead
+			float cross = hx * ry - hy * rx;   // target to the left (+) / right (-)
+			float absCross = std::abs(cross);
+
+			// Lined up (|error| < ~TURN_ALIGN_ERR): the rest is a straight drive
+			if (s >= 0 && along > 0 && absCross < TURN_ALIGN_TAN * along)
+				return t + timeToPos(std::sqrt(dist2) - reach, s, 0.f, (int)curBoost, 0.f, maxTime - t);
+
+			// Yaw rate follows the speed (a car at rest barely turns, but it accelerates)
+			float aS = std::abs(s);
+			float k = interpolateCurvature(aS);
+			float dpsi = aS * k * DT * TURN_RATE_SCALE;
+			// Error within one step's turn: snap onto the target (error ~ tan(error) ~ cross/along)
+			bool snap = along > 0 && absCross <= along * dpsi;
+			float nx, ny;
+			if (snap) {
+				float inv = 1.f / std::sqrt(dist2);
+				nx = rx * inv; ny = ry * inv;
+			} else {
+				if (cross < 0) dpsi = -dpsi;
+				float c = 1.f - 0.5f * dpsi * dpsi;
+				nx = hx * c - hy * dpsi; ny = hx * dpsi + hy * c;
+				float inv = 1.f / std::sqrt(nx * nx + ny * ny);
+				nx *= inv; ny *= inv;
+			}
+			hx = nx; hy = ny;
+
+			// Throttle / brake decision (nose "close enough to boost" ~ cross small vs along)
+			bool boostOk = along > 0 && absCross < TURN_BOOST_TAN * along;
+			float accel;
+			if (s < 0) {
+				accel = BRAKE_ACCEL; // reversing: brake to a stop first (boost still adds)
+				if (boostOk && curBoost > 0) {
+					accel += BOOST_ACCEL;
+					curBoost -= boostDrain;
+					if (curBoost < 0) curBoost = 0;
+				}
+			} else {
+				bool brake = false;
+				if (brakeAway && (braking || along < 0) && s > 60.f) {
+					brake = braking = true;
+				} else if (s > 150.f) {
+					// Target inside the turn circle at this speed: brake to tighten it
+					float R = 1.f / k;
+					float lx = absCross - R;
+					if (lx * lx + along * along < 0.9604f * R * R) brake = true;
+				}
+				if (brake) accel = -BRAKE_ACCEL;
+				else {
+					accel = throttleAccel(s);
+					if (boostOk && curBoost > 0) {
+						accel += BOOST_ACCEL;
+						curBoost -= boostDrain;
+						if (curBoost < 0) curBoost = 0;
+					}
+				}
+			}
+			s += accel * DT;
+			if (s > MAX_SPEED) s = MAX_SPEED;
+			px += hx * s * DT;
+			py += hy * s * DT;
+			t += DT;
+		}
+		// Never lined up inside the horizon: report the time spent (callers cap on maxTime)
+		return t;
 	}
 
 	// Ground-drive time from a grounded state at `pos` (z ~ CAR_REST_Z) toward `target`,
@@ -251,6 +368,30 @@ namespace RLGC {
 		Vec toTarget = target - pos;
 		Vec flatDir = toTarget.To2D();
 		float flatLen = flatDir.Length2D();
+
+		// Cars that are off-facing and rolling forward turn along an arc whose radius grows
+		// with speed (curvature table), so a target to the side of a fast car can need a
+		// loop. Simulate the turn with a greedy-steering pursuit (the car throttles and
+		// boosts while turning, brakes when the target sits inside its turn circle or
+		// when it is driving away), then hand the straight remainder to timeToPos
+		{
+			Vec fwd2 = forward.To2D();
+			float fwdLen = fwd2.Length2D();
+			if (flatLen > reachRadius && fwdLen > FLT_EPSILON) {
+				fwd2 /= fwdLen;
+				float s0 = vel.To2D().Dot(fwd2);
+				float cosE = flatDir.Dot(fwd2) / flatLen;
+				if (cosE < TURN_SKIP_COS || s0 < 0) {
+					float t1 = pursuitTurnTime(flatDir, fwd2, s0, reachRadius, boost, maxTime, false);
+					// Facing away at speed: braking to a crawl first can beat the wide arc
+					if (cosE < 0.f && s0 > 300.f) {
+						float t2 = pursuitTurnTime(flatDir, fwd2, s0, reachRadius, boost, RS_MIN(maxTime, t1), true);
+						t1 = RS_MIN(t1, t2);
+					}
+					return t1;
+				}
+			}
+		}
 		float velToward = 0, rotTime = 0, rotAng = 0;
 		if (flatLen > 1) {
 			flatDir /= flatLen;
@@ -341,13 +482,19 @@ namespace RLGC {
 		bool airborne = car.airborne;
 		bool canDoubleJump = car.canDoubleJump;
 
-		// Initial velocity split toward the target's plane
+		// Initial velocity split toward the target's plane. A car already in the air keeps
+		// its sideways velocity (it cannot redirect it, only boost against it), so it drifts
+		// out of the target's vertical plane at vLat and has to be brought back by the
+		// aerial; grounded cars shed sideways slip on the ground before they jump
+		float vLat = 0, lat = 0;
 		{
 			Vec flatDir = toTarget.To2D();
 			float flatLen = flatDir.Length2D();
 			if (flatLen > 1) {
 				flatDir /= flatLen;
 				vxy = car.vel.Dot(flatDir);
+				if (car.airborne)
+					vLat = std::abs(car.vel.x * flatDir.y - car.vel.y * flatDir.x);
 			} else {
 				vxy = 0; // directly overhead: no horizontal progress possible
 			}
@@ -409,7 +556,8 @@ namespace RLGC {
 		float cutoffSpeed = std::sqrt(2.f * GRAVITY * l3dir);
 		// t < landDriveT: past that horizon the land-then-drive route already wins the
 		// min() at every exit, so further aerial ticks cannot change the result
-		for (int tick = 0; tick < 720 && t < AERIAL_MAX_TIME && t < maxTime && t < landDriveT; tick++) {
+		const float DTA = AERIAL_STEP_TICKS * TICK_INTERVAL; // aerial integration step
+		for (int tick = 0; tick < 360 && t < AERIAL_MAX_TIME && t < maxTime && t < landDriveT; tick++) {
 			if (prevL3 < minL3) { minL3 = prevL3; tAtMin = t; }
 			if (prevL3 <= reachRadius)
 				return t;
@@ -429,30 +577,30 @@ namespace RLGC {
 				}
 				if (boost > 0) {
 					accel += BOOST_ACCEL;
-					boost -= BOOST_USED_PER_SEC * DT;
+					boost -= BOOST_USED_PER_SEC * DTA;
 					if (boost < 0) boost = 0;
 				}
-				vxy += accel * DT;
+				vxy += accel * DTA;
 				if (vxy > MAX_SPEED) vxy = MAX_SPEED;
 
-				xy -= vxy * DT;
-				t += DT;
+				xy -= vxy * DTA;
+				t += DTA;
 
 				if (t >= jumpDelayT) {
 					// Jump (the ground run doubles as the yaw-facing period, extended for
 					// off-facing cars by the turn arc above)
 					airborne = true;
-					jumpHold = JUMP_SUSTAIN_TICKS;
+					jumpHold = JUMP_SUSTAIN_TICKS / AERIAL_STEP_TICKS;
 					vz += JUMP_IMMEDIATE_VEL;
 					airTicks = 0;
 				}
 			} else {
 				airTicks++;
-				float airTime = airTicks * DT;
+				float airTime = airTicks * DTA;
 
 				// Jump sustain, then possibly the second jump while still far below the target
 				if (jumpHold > 0) {
-					vz += JUMP_SUSTAIN_ACCEL * DT;
+					vz += JUMP_SUSTAIN_ACCEL * DTA;
 					jumpHold--;
 					if (jumpHold == 0 && canDoubleJump && z > DOUBLE_JUMP_MIN_HEIGHT) {
 						vz += JUMP_IMMEDIATE_VEL;
@@ -460,12 +608,12 @@ namespace RLGC {
 					}
 				}
 
-				vz -= GRAVITY * DT;
+				vz -= GRAVITY * DTA;
 
 				// The nose chases the line to the target with angular momentum (pitch
 				// input is dead while the suspension still has contact). The line
 				// direction is refreshed every 4 ticks; the nose rotates incrementally.
-				if ((airTicks & 3) == 1) {
+				if ((airTicks & 1) == 1) {
 					l3dir = std::sqrt(xy * xy + z * z) + FLT_EPSILON;
 					dirX = xy / l3dir;
 					dirZ = z / l3dir;
@@ -475,19 +623,19 @@ namespace RLGC {
 				if (airTime > AERIAL_ORIENT_DELAY) {
 					float err = elevToTarget - noseElev;
 					float input = std::clamp(err * PITCH_ALIGN_GAIN, -1.f, 1.f);
-					pitchOmega += (input * PITCH_ALIGN_ACCEL - PITCH_ALIGN_DAMP * pitchOmega) * DT;
+					pitchOmega += (input * PITCH_ALIGN_ACCEL - PITCH_ALIGN_DAMP * pitchOmega) * DTA;
 					pitchOmega = std::clamp(pitchOmega, -PITCH_ALIGN_RATE, PITCH_ALIGN_RATE);
 				}
-				noseElev += pitchOmega * DT; // exact integration for the chase error
+				noseElev += pitchOmega * DTA; // exact integration for the chase error
 				{
-					float ang = pitchOmega * DT;
+					float ang = pitchOmega * DTA;
 					float c = 1.f - 0.5f * ang * ang;  // small-angle rotation, renormalized below
 					float s = ang;
 					float nx = noseX * c - noseZ * s;
 					float nz = noseX * s + noseZ * c;
 					noseX = nx;
 					noseZ = nz;
-					if ((airTicks & 15) == 0) {
+					if ((airTicks & 7) == 0) {
 						float inv = 1.f / (std::sqrt(noseX * noseX + noseZ * noseZ) + FLT_EPSILON);
 						noseX *= inv;
 						noseZ *= inv;
@@ -501,11 +649,11 @@ namespace RLGC {
 					&& vAlong < cutoffSpeed;
 				float align = boostTick ? BOOST_ACCEL : AIR_THROTTLE_ACCEL;
 				if (boostTick) {
-					boost -= BOOST_USED_PER_SEC * DT;
+					boost -= BOOST_USED_PER_SEC * DTA;
 					if (boost < 0) boost = 0;
 				}
-				vxy += align * noseX * DT;
-				vz += align * noseZ * DT;
+				vxy += align * noseX * DTA;
+				vz += align * noseZ * DTA;
 
 				// Global speed cap
 				float speed = std::sqrt(vxy * vxy + vz * vz);
@@ -515,18 +663,19 @@ namespace RLGC {
 					vz *= scale;
 				}
 
-				xy -= vxy * DT;
-				z -= vz * DT;
-				t += DT;
+				xy -= vxy * DTA;
+				z -= vz * DTA;
+				lat += vLat * DTA;
+				t += DTA;
 			}
 
-			float l3 = std::sqrt(xy * xy + z * z);
-			if (aerialTrace && tick % 12 == 0)
+			float l3 = std::sqrt(xy * xy + z * z + lat * lat);
+			if (aerialTrace && tick % 6 == 0)
 				printf("    model t=%5.3f xy=%7.1f z=%7.1f vxy=%7.0f vz=%6.0f L3=%7.1f\n", t, xy, z, vxy, vz, l3);
 			// Interpolate the tick we first come within the reach radius
 			if (l3 <= reachRadius && prevL3 > reachRadius && l3 < prevL3) {
 				float frac = (prevL3 - reachRadius) / (prevL3 - l3);
-				return std::min(t - DT + DT * frac, landDriveT);
+				return std::min(t - DTA + DTA * frac, landDriveT);
 			}
 			if (l3 < minL3) {
 				minL3 = l3;
@@ -534,9 +683,20 @@ namespace RLGC {
 			}
 			prevL3 = l3;
 
+			// Cannot arrive by maxTime even at the optimistic rate (current closing speed,
+			// full boost ramp, gravity-assisted fall slack, speed cap): stop simulating
+			if (maxTime < AERIAL_MAX_TIME && (airTicks & 3) == 0) {
+				float T = maxTime - t;
+				float vClose = RS_MAX((vxy * xy + vz * z) / (l3 + 1.f), 0.f);
+				float tb = RS_MIN(T, boost * (1.f / BOOST_USED_PER_SEC));
+				float cover = vClose * T + 0.5f * BOOST_ACCEL * tb * (2.f * T - tb) + 0.5f * GRAVITY * T * T;
+				if (l3 - reachRadius > RS_MIN(cover, MAX_SPEED * T + 0.5f * GRAVITY * T * T))
+					break;
+			}
+
 			// Physically hopeless: out of boost while falling short of the target, or
 			// drifting away from the closest approach for over a second
-			if (boost <= 0 && ((z > reachRadius * 2 && vz < 0) || t - tAtMin > 1.f))
+			if (boost <= 0 && ((z > reachRadius * 2 && vz < 0) || t - tAtMin > AERIAL_DIVERGE_TIME))
 				break;
 		}
 
@@ -718,5 +878,48 @@ namespace RLGC {
 				bound = 0; // no prune information; caller keeps the sample
 		}
 		return bound;
+	}
+	// Earliest time (seconds) a car can touch a ball whose predicted path is read through
+	// `pred` (SamplePos(i) = ball position at sampleTicks[i]; PosAtTime(sec) for refining).
+	// This is PossessionReward::TimeToBall's scan, shared so benches test the real code.
+	// A touch at sample time T means the car gets within `reach` of the ball's position
+	// B(T) by time T. The scan finds the FIRST sample satisfying that, then refines the
+	// meeting between the previous sample and this one. cap: a time already known to be
+	// at or below this player's result; returns the true time whenever it beats the cap
+	// and the cap otherwise.
+	template <class Pred>
+	inline float timeToBallScan(const EstimateCar& car, Pred& pred, const int* sampleTicks, int numSamples, float cap, float reach = 150.f) {
+		const float secondsPerTick = 1.0f / 120.0f;
+
+		float best = RS_MIN(9999.f, cap);
+		float prevSampleTime = 0.f;
+		for (int i = 0; i < numSamples; i++) {
+			float sampleTime = sampleTicks[i] * secondsPerTick;
+			if (i > 0 && best <= prevSampleTime)
+				break;
+
+			RocketSim::Vec ballPos = pred.SamplePos(i);
+
+			float bound = arrivalLowerBound(car, ballPos, reach, sampleTime);
+			if (bound > sampleTime) {
+				prevSampleTime = sampleTime;
+				continue;
+			}
+
+			float r = timeToPos3D(car, ballPos, reach, sampleTime);
+			if (r <= sampleTime) {
+				float lo = (r <= prevSampleTime) ? 0.f : prevSampleTime;
+				float hi = sampleTime;
+				while (hi - lo > 2.f / 120.f) {
+					float mid = 0.5f * (lo + hi);
+					float rm = timeToPos3D(car, pred.PosAtTime(mid), reach, mid);
+					if (rm <= mid) hi = mid; else lo = mid;
+				}
+				best = RS_MIN(best, hi);
+				break;
+			}
+			prevSampleTime = sampleTime;
+		}
+		return best;
 	}
 }

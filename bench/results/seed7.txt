@@ -1,0 +1,35 @@
+seed 7
+
+== G: ground, facing target (160 scenarios) ==
+  ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
+  v0     160   0.0504  +0.0272   0.0137   0.2242   0.8510      0      0        693
+  v1     160   0.0266  -0.0266   0.0149   0.0887   0.1263      0      0        333
+
+== O: ground, off-facing (160 scenarios) ==
+  ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
+  v0     160   0.2681  +0.0133   0.1623   0.8865   1.2269      0      0       1932
+  v1     160   0.1037  -0.0381   0.0776   0.3046   0.4319      0      0        834
+
+== A: airborne spawn, low target (land then drive) (160 scenarios) ==
+  ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
+  v0     160   0.4226  -0.2654   0.1047   2.9280   4.2279      0      0       6556
+  v1     160   0.2120  -0.1541   0.0653   0.6060   4.2759      0      0       4234
+
+== H: aerial heights (120 scenarios) ==
+  ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
+  v0       6   0.2657  +0.2595   0.2600   0.6746   0.6746      1     47       6647
+  v1       6   0.2689  +0.2622   0.2607   0.6913   0.6913      1     47       4531
+
+== E: end-to-end random states, real ball + chase truth (260 states, 2 cars each) ==
+  ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
+  v0     220   1.0269  -0.9695   0.9266   2.6250   3.7581     14    226      34976
+  v1     228   0.9873  -0.9789   0.7493   2.5973   3.7581      6    236      16639
+  -- subset: grounded car, ball low (z<=227) --
+  v0      27   0.6112  -0.4655   0.2469   2.0404   2.1979      2      2          0
+  v1      27   0.6191  -0.5998   0.2458   2.0250   2.0404      2      2          0
+  decision agreement vs true first contact: v0 115/162 (71.0%)   v1 111/162 (68.5%)
+  possession label (orange<blue) differs v0 vs v1 in 19/260 states; both-unreachable status differs in 6
+  (ns/call here = one full TimeToBall scan, uncapped, per car)
+
+== R: production PossessionReward vs shared scan: 80/80 states identical ==
+   (informational: the capped sweep missed a touch the uncapped sweep finds in 0 states)

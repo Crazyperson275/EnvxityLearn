@@ -233,3 +233,57 @@ weakness; the model is an OPTIMISTIC estimator by design):
 
 If iteration speed is the real goal, the speed-roadmap items (overlap collect/learn
 ~1.4×, safe batch ~10–13%) dwarf anything in the possession code.
+
+## Round 2: faster + more accurate (2026-11-18, `bench/ttp_bench.cpp`)
+
+New benchmark `bench/ttp_bench.cpp` (build `bench\build_ttp_bench.bat`, run `out\ttp_bench.exe [GOAHER]`,
+`TTP_SEED=n` for other scenario sets, `TTP_DUMP=1` for per-case rows) compares the frozen previous
+estimator (`bench/legacy/TimeToPos_v0.h`, namespace `RLGC_v0`) against the current
+`sim/rewards/TimeToPos.h` on identical scenarios graded against real RocketSim rollouts.
+Static-target truth = best of several scripted policies (dodge / no dodge, boost-while-turning
+variants, brake-away, brake-to-tighten-turn), so estimators are graded on "best achievable time".
+Raw outputs for three seeds are in `bench/results/`.
+
+Changes (all in `TimeToPos.h`, plus `TimeToBall` now calls the shared `timeToBallScan`):
+1. **Off-facing ground model**: tick-level greedy-steering pursuit (yaw rate = v*k(v)*0.92,
+   boosts while turning, brakes when the target is inside the turn circle or the car drives
+   away; hands the straight remainder to `timeToPos`). Replaces the rotTime/cos(angle) model,
+   which let a fast car "arrive" at a target it cannot turn onto (0.4s predicted, ~3s real).
+2. **Dynamic dodging**: the drive model dodges whenever `ShouldFlip` holds (incl. crossing 1410
+   mid-run, chained flips) instead of deciding once at t=0. Dodge constants re-fit from rollouts:
+   air time 1.15s, net speed cost 155 uu/s (was 1.5s and x0.85, which double-counted).
+3. **Aerial route keeps an airborne car's sideways velocity** (it drifted off-line for free
+   before, claiming touches ~0.5s away that were >700uu off-line).
+4. **Speed**: 60 Hz drive/aerial integration steps, 30 Hz turn pursuit, unrolled curvature
+   table, sound "cannot cover remaining distance by maxTime" aerial early-out.
+
+Results (mean |error| in seconds vs rollouts, ns per call; seed 1337, held-out seeds 7 / 2024 agree):
+
+| suite | v0 error | v1 error | v0 ns | v1 ns |
+|---|---|---|---|---|
+| G ground, facing (160) | 0.054 (p95 0.33, max 0.88) | 0.026 (p95 0.10, max 0.13) | 646 | 312 |
+| O ground, off-facing (160) | 0.244 (p95 0.72, max 1.17) | 0.097 (p95 0.27, max 0.52) | 1890 | 850 |
+| A airborne spawn, low target (160) | 0.506 (p95 2.92) | 0.207 (p95 0.85) | 7217 | 4691 |
+| H aerial heights | unchanged (truth bot reaches only ~6-11 of 120) | | 6810 | 4664 |
+| E full TimeToBall scan, per car | see below | | 31.1us | 14.6us |
+
+Seeds 7 / 2024: G 0.050/0.051 -> 0.027/0.028, O 0.268/0.249 -> 0.104/0.104, A 0.423/0.555 -> 0.212/0.316;
+scan 35.0/33.0us -> 16.6/16.1us. `PossessionReward` output verified identical to the shared scan
+(suite R, 80/80 states on every seed).
+
+Caveats found while measuring:
+- **End-to-end (suite E) shows no accuracy gain.** Its truth is a naive chase bot; ~230 of 520
+  car-states are ones the bot never reaches although the model says reachable, so errors are
+  dominated by bot weakness. Per-car error moves within noise (1.07->1.04, 1.03->0.99, 0.84->0.85)
+  and agreement with the true first-toucher is 65-79%, not reliably better or worse (nominally
+  -2..-4 points in two seeds, within the ~+-4 point sampling noise). Expect the possession label
+  to change in ~10-13% of random 1v1 states.
+- **Aerials are not improved or validated** beyond the sideways-velocity fix: the scripted aerial
+  controller only reaches a small fraction of targets, so Suite H is weak evidence. Hard-landing
+  tumbles (A suite max error 3-4s) are still unmodelled.
+- The old `tests/time_to_pos_test.cpp` Suite 1 gets worse (0.082 -> 0.149) because its truth
+  dodges once at t=0 and never mid-run, while the model now chains dodges as players do. Its
+  aerial Suite 4 is unchanged (0.189) and Suite 5 improves (0.170 -> 0.093).
+- Pre-existing quirk surfaced by the parity suite: the capped sweep can miss a touch the uncapped
+  sweep finds when refinement lands before the previous sample (0-2 of 80 states).
+- `_sim` needs a rebuild to pick up the new estimator (not done: training may hold the `.pyd`).

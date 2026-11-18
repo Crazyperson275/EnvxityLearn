@@ -327,7 +327,6 @@ namespace RLGC {
 		// true time whenever it beats the cap, and the cap otherwise, so a caller
 		// computing a minimum gets the exact value while doing far less work
 		float TimeToBall(const Player& player, float cap = 9999.f) {
-			const float secondsPerTick = 1.0f / 120.0f;
 			// Ball radius + car nose: contact happens at roughly this center distance
 			constexpr float BALL_TOUCH_REACH = 150;
 
@@ -339,51 +338,14 @@ namespace RLGC {
 			car.airborne = !player.isOnGround;
 			car.canDoubleJump = player.HasFlipOrJump();
 
-			float best = RS_MIN(9999.f, cap);
-			float prevSampleTime = 0.f;
-			for (int i = 0; i < NUM_SAMPLES; i++) {
-				float sampleTime = SAMPLE_TICKS[i] * secondsPerTick;
-				// Any later touch is after prevSampleTime: once the cap is at or below
-				// that, nothing further can beat it
-				if (i > 0 && best <= prevSampleTime)
-					break;
-
-				const BallState& ballPredState = GetPredSample(i);
-
-				// A touch at sampleTime requires arriving at the ball's position by then.
-				// The optimistic arrival bound (instant facing, boost from tick 0, no
-				// gravity) being past sampleTime means the ball is gone before the car
-				// could possibly get there: skip. The bound gates i = 0 too, whose
-				// sampleTime is 0: an unguarded i = 0 would call timeToPos3D with
-				// maxTime = 0, skip its whole simulation, and spuriously report a
-				// touch for any grounded car and low ball
-				float bound = arrivalLowerBound(car, ballPredState.pos, BALL_TOUCH_REACH, sampleTime);
-				if (bound > sampleTime) {
-					prevSampleTime = sampleTime;
-					continue;
-				}
-
-				// Capped at sampleTime: past it the car has failed to touch the ball here
-				float reach = timeToPos3D(car, ballPredState.pos, BALL_TOUCH_REACH, sampleTime);
-				if (reach <= sampleTime) {
-					// The car beats the ball here: the true meeting is at or before
-					// sampleTime. Refine between the previous sample and this one where
-					// the chase catches up (r(T) = T)
-					float lo = (reach <= prevSampleTime) ? 0.f : prevSampleTime;
-					float hi = sampleTime;
-					while (hi - lo > 2.f / 120.f) {
-						float mid = 0.5f * (lo + hi);
-						Vec midPos = bpt->GetBallStateForTime(mid).pos; // mid is in seconds
-						float r = timeToPos3D(car, midPos, BALL_TOUCH_REACH, mid);
-						if (r <= mid) hi = mid; else lo = mid;
-					}
-					best = RS_MIN(best, hi);
-					break;
-				}
-				prevSampleTime = sampleTime;
-			}
-
-			return best;
+			// The scan itself lives in TimeToPos.h (timeToBallScan) so benches test the
+			// exact code that runs here; this only supplies the cached ball predictions
+			struct PredView {
+				PossessionReward* self;
+				Vec SamplePos(int i) { return self->GetPredSample(i).pos; }
+				Vec PosAtTime(float sec) { return self->bpt->GetBallStateForTime(sec).pos; }
+			} view{ this };
+			return timeToBallScan(car, view, SAMPLE_TICKS, NUM_SAMPLES, cap, BALL_TOUCH_REACH);
 		}
 
 		public:

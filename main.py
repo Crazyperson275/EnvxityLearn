@@ -159,14 +159,14 @@ def main():
     #             lower the weights; if the model drifts off the teacher too fast,
     #             raise them. A permanent pull also suppresses measured KL, so the
     #             KL controller may hold LR high - lower klTarget if it pins
-    cfg.transferPullWeight = .3                      # pull weight when RL starts (0 = no pull)
-    cfg.transferPullEndWeight = .3                   # equal to start = constant, no fade
+    cfg.transferPullWeight = .1
+    cfg.transferPullEndWeight = 0
     cfg.transferPullSteps = 7_000_000_000           # fade length (only used when end < start)
 
     # 20% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~10%
-    cfg.pastOpponentChance = 0.2
+    cfg.pastOpponentChance = 0.1
     cfg.tsPerVersion = 100_000_000
     cfg.maxOldVersions = 64
 
@@ -183,8 +183,8 @@ def main():
     # folder) - use frozen checkpoints, not a folder an active run is still writing.
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
-    cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/2s 11b", r"out/build/x64-RelWithDebInfo/other models/2s 6b"]
-    cfg.pfsp.externalFloor = 0.1
+    cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/2s 6b"]
+    cfg.pfsp.externalFloor = 0.00
 
     cfg.overlapCollectAndLearn = False
 
