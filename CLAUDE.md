@@ -51,6 +51,7 @@ There is no pytest/unittest harness and no lint config. The `tests/` folder (sta
 
 - Rust equivalence tests: `cargo test --manifest-path sim/rocketsim/Cargo.toml`.
 - Estimator accuracy/speed: the TimeToPos benchmark above.
+- Consumption (value pass + GAE + PPO learn) equivalence/speed: `bench/consume_equiv.py` runs the real `Learner.consume()` on a synthetic main.py-shaped iteration. `--save out/consume_base.pt` records a reference, `--compare` checks post-step params/metrics against it; `--stock-ln` (autocast fp32 LayerNorm) and `--fp32` are the baselines/yardsticks. Run with the Python313 exe.
 
 ## Architecture
 

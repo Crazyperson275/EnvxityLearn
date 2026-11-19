@@ -23,7 +23,7 @@ from .entropy import EntropyController, EntropyControllerConfig
 from .kl import KLController, KLControllerConfig
 from .metrics import Report, Wandb
 from .opponents import PFSPConfig, PastOpponentManager, StaticPolicy
-from .ppo import PPO, PPOConfig, makeActorFor
+from .ppo import PPO, PPOConfig, PhaseTimer, makeActorFor
 from .rewardschedule import RewardScheduler
 from .distill import (TRANSFER_PULL_FREE_WEIGHT, TeacherPull, loadTeacher, makeObsAdapter,
                       runDistillation, transferPullWeightAt)
@@ -247,6 +247,9 @@ displayRows = [
     "-Entropy Scale",
     "-Entropy Target",
     "Mean KL Divergence",
+    "Post-Update KL",
+    "-KL Smoothed",
+    "-LR Brake",
     "Teacher Pull Loss",
     "-Teacher Pull Weight",
     "SB3 Clip Fraction",
@@ -608,6 +611,7 @@ class Learner:
         cfg = self.cfg
         dev = self.device
         consumeStart = time.perf_counter()
+        timer = PhaseTimer(dev)
 
         def upload(arr):
             # Pinned tensors from takeEpisodes() copy across asynchronously
@@ -616,7 +620,9 @@ class Learner:
             return torch.from_numpy(arr).to(dev)
 
         tObs = upload(exp["obs"])
+        timer.mark("Obs Upload")
         valuesGPU = self.ppo.valuesBatched(tObs)  # Queued on the main stream, runs while we upload below
+        timer.mark("Value Pass")
 
         # Upload the learn inputs that don't depend on the values (GAE's advantages do)
         # on a side stream, so the copies overlap the value pass instead of running after it
@@ -644,9 +650,13 @@ class Learner:
         # the main values' transfer, instead of paying a second round trip + device
         # sync after it
         truncValuesGPU = self.ppo.valuesBatched(tTruncObs)
+        timer.mark("Trunc Value Pass")
+        t = time.perf_counter()
         values = valuesGPU.cpu().numpy()  # Waits for both queued passes
         truncValues = np.zeros_like(values)
         truncValues[exp["truncRows"]] = truncValuesGPU.cpu().numpy()
+        report["Timing/Values Wait"] = time.perf_counter() - t
+        timer.collect(report)
 
         t = time.perf_counter()
         returnStd = self.returnStat.std() if self.returnStat else 1
@@ -661,6 +671,7 @@ class Learner:
         report["GAE Gamma"] = gamma
         report["Clipped Reward Portion"] = clipPortion
 
+        t = time.perf_counter()
         if self.returnStat:
             report["GAE/Returns STD"] = returnStd
             self.returnStat.increment(returns[self.rng.integers(len(returns), size=min(cfg.maxReturnSamples, len(returns)))])
@@ -671,6 +682,7 @@ class Learner:
         report["Explained Variance"] = 1 - np.var(targetValues - values) / max(np.var(targetValues), 1e-8)
         report["Average Step Reward"] = exp["rewards"].mean()
         report["Episode Length"] = len(exp["terminals"]) / max((exp["terminals"] != 0).sum(), 1)
+        report["Timing/Report Stats"] = time.perf_counter() - t
 
         t = time.perf_counter()
         # GAE outputs stage through pinned buffers so the host->device copies run
@@ -762,10 +774,11 @@ class Learner:
                 self.opponents.refreshDue = True
             else:
                 self.opponents.refresh(report)
-        if self.klController:
-            self.klController.onIteration(report)
+        # Entropy first: the LR controller reads its target for the growth gate
         if self.entropyController:
             self.entropyController.onIteration(report, self.totalTimesteps)
+        if self.klController:
+            self.klController.onIteration(report)
         return prevTimesteps
 
     def iteration(self):

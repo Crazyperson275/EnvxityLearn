@@ -12,6 +12,9 @@ class Report:
     def __setitem__(self, key, val):
         self.data[key] = val
 
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
     def addAvg(self, key, val):
         avg = self.avgs.setdefault(key, [0.0, 0])
         avg[0] += float(val)

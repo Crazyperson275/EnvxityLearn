@@ -85,14 +85,43 @@ class PPOConfig:
     # tensor-core GPUs. Probabilities, ratios and losses are always computed in fp32
     useFP16: bool = True
 
+    # After the optimizer step(s), a read-only forward pass over this many random samples
+    # measures the real update size (Post-Update KL / Clip Fraction / Entropy) for the
+    # LR controller. The in-loop KL is taken before the step, so with one step per
+    # iteration it only shows numerical noise. 0 = use all the experience
+    klEvalSamples: int = 100_000
+
+
+# LayerNorm that stays in fp16 under autocast. Autocast runs layer_norm in fp32, so
+# every hidden layer paid fp16 -> fp32 LN -> fp32 activation -> fp16 cast for the
+# next matmul: ~2.5x the memory traffic, which dominated fwd+bwd at width 1024.
+# Statistics still accumulate in fp32 inside the kernel; only gamma/beta are rounded
+# to fp16 (the output gets rounded to fp16 before the next matmul either way).
+# Same parameters/state_dict keys as nn.LayerNorm, fp32 inputs take the stock path
+class HalfLayerNorm(nn.LayerNorm):
+    def forward(self, x):
+        if x.dtype != torch.float16:
+            return super().forward(x)
+        with torch.autocast("cuda", enabled=False):
+            return nn.functional.layer_norm(
+                x, self.normalized_shape, self.weight.half(), self.bias.half(), self.eps)
+
+
+# In-place is safe here: every activation follows a Linear or LayerNorm, and neither
+# needs its own output for backward
+inplaceActivations = {"relu", "leakyRelu"}
+
 
 def makeModel(numInputs, cfg, numOutputs=None):
     layers = []
     for size in cfg.layerSizes:
         layers.append(nn.Linear(numInputs, size))
         if cfg.layerNorm:
-            layers.append(nn.LayerNorm(size))
-        layers.append(activations[cfg.activation]())
+            layers.append(HalfLayerNorm(size))
+        if cfg.activation in inplaceActivations:
+            layers.append(activations[cfg.activation](inplace=True))
+        else:
+            layers.append(activations[cfg.activation]())
         numInputs = size
     if numOutputs:
         layers.append(nn.Linear(numInputs, numOutputs))
@@ -167,6 +196,38 @@ def sampleActions(probs, deterministic):
 
 def paramVec(model):
     return torch.cat([p.detach().flatten() for p in model.parameters()])
+
+
+# Per-phase GPU timing without extra syncs: mark(name) records a CUDA event and
+# books the time since the previous mark under `name`. Durations are only read in
+# collect(), after the caller's own sync, so timing never stalls the pipeline.
+# No-op off CUDA
+class PhaseTimer:
+    def __init__(self, device):
+        self.enabled = device.type == "cuda"
+        self.marks = []
+        if self.enabled:
+            self.last = torch.cuda.Event(enable_timing=True)
+            self.last.record()
+
+    def mark(self, name):
+        if not self.enabled:
+            return
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        self.marks.append((name, self.last, event))
+        self.last = event
+
+    def collect(self, report, prefix="Timing/"):
+        if not self.enabled or not self.marks:
+            return
+        self.last.synchronize()
+        totals = {}
+        for name, start, end in self.marks:
+            totals[name] = totals.get(name, 0) + start.elapsed_time(end) / 1000
+        for name, secs in totals.items():
+            report[prefix + name] = secs
+        self.marks = []
 
 
 # Returns act() for numpy obs/masks, as one CUDA graph on GPU (far less launch overhead
@@ -312,10 +373,13 @@ class PPO:
     # exp: dict of device tensors (obs, masks, actions, logProbs, advantages, targetValues)
     def learn(self, exp, report, teacherPull=None, teacherWeight=0):
         cfg = self.cfg
+        timer = PhaseTimer(self.device)
         before = {name: paramVec(model) for name, model in self.models.items()}
+        timer.mark("Learn Snapshot")
         sums = {"entropy": 0, "kl": 0, "policyLoss": 0, "criticLoss": 0, "clip": 0, "pull": 0}
         numMinibatches = 0
-        pullActive = teacherPull is not None and teacherWeight > 0
+        gradNorms = {name: [] for name in self.models}
+        pullActive =teacherPull is not None and teacherWeight > 0
 
         expSize = len(exp["actions"])
         assert expSize >= cfg.batchSize, "Collected less experience than batchSize"
@@ -329,12 +393,14 @@ class PPO:
                     batch = order[batchIdx * cfg.batchSize:]
 
                 for mb in batch.split(cfg.miniBatchSize):
+                    timer.mark("Learn Other")
                     obs, masks = exp["obs"][mb], exp["masks"][mb]
                     advantages = exp["advantages"][mb]
                     if cfg.normalizeAdvantages:
                         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
                     oldLogProbs = exp["logProbs"][mb]
                     sizeRatio = len(mb) / len(batch)
+                    timer.mark("Learn Gather")
 
                     # Matmuls run in fp16 under autocast; everything after the heads
                     # (probabilities, ratios, losses) is computed in fp32 so the PPO
@@ -344,8 +410,9 @@ class PPO:
                         headObs = self.head(obs)
                         logits = self.models["policy"](headObs) / cfg.policyTemperature
                         values = self.models["critic"](headObs).flatten()
+                    timer.mark("Learn Forward")
 
-                    probs = torch.softmax(logits.float() + actionDisabledLogit * (~masks), -1).clamp(actionMinProb, 1)
+                    probs =torch.softmax(logits.float() + actionDisabledLogit * (~masks), -1).clamp(actionMinProb, 1)
                     logProbsAll = probs.log()  # Reused for the gathered log probs and entropy
 
                     logProbs = logProbsAll.gather(-1, exp["actions"][mb].unsqueeze(-1)).flatten()
@@ -364,16 +431,19 @@ class PPO:
                     policyLoss = -torch.min(ratio * advantages, clipped * advantages).mean()
 
                     criticLoss = nn.functional.mse_loss(values.float(), exp["targetValues"][mb])
+                    timer.mark("Learn Loss")
 
                     # Teacher pull: a decaying KL toward the transfer teacher, on the
                     # same obs the PPO update runs on. Same scaled backward as the
                     # other terms; the gradient flows through the student probs/values
                     # computed above (teacherPull.loss keeps them live)
                     pullTerm = teacherPull.loss(probs, values, obs, masks) if pullActive else 0
+                    timer.mark("Learn Teacher")
 
                     loss = (policyLoss - entropy * cfg.entropyScale + criticLoss
                             + teacherWeight * pullTerm) * sizeRatio
                     self.scaler.scale(loss).backward()
+                    timer.mark("Learn Backward")
 
                     with torch.no_grad():
                         logRatio = logProbs - oldLogProbs
@@ -388,16 +458,18 @@ class PPO:
 
                 # Unscale before clipping, then step. With fp16 off the scaler is a
                 # no-op pass-through, so this is exactly the old fp32 code path
+                timer.mark("Learn Other")
                 for optim in self.optims.values():
                     self.scaler.unscale_(optim)
                 for name, model in self.models.items():
-                    nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+                    gradNorms[name].append(nn.utils.clip_grad_norm_(model.parameters(), 0.5))
                 for optim in self.optims.values():
                     self.scaler.step(optim)
                     optim.zero_grad()
                 # One update per step cycle keeps GradScaler's per-optimizer
                 # "stepped since last update" bookkeeping happy
                 self.scaler.update()
+                timer.mark("Learn Optimizer")
 
         report["Policy Entropy"] = (sums["entropy"] / numMinibatches).item()
         report["Mean KL Divergence"] = (sums["kl"] / numMinibatches).item()
@@ -409,6 +481,50 @@ class PPO:
         magnitudeNames = {"policy": "Policy", "critic": "Critic", "sharedHead": "Shared Head"}
         for name, model in self.models.items():
             report[magnitudeNames[name] + " Update Magnitude"] = (paramVec(model) - before[name]).norm().item()
+        timer.mark("Learn Snapshot")
+
+        # Grad norms (pre-clip) and whether any step saw non-finite grads (GradScaler
+        # skips those steps; the controller treats it as a health warning)
+        nonFinite = 0.0
+        for name, norms in gradNorms.items():
+            norms = torch.stack([n.float() for n in norms])
+            report[magnitudeNames[name] + " Grad Norm"] = norms[torch.isfinite(norms)].mean().item() if torch.isfinite(norms).any() else float("nan")
+            nonFinite = max(nonFinite, float((~torch.isfinite(norms)).any().item()))
+        report["Non-Finite Grad"] = nonFinite
+
+        self.postUpdateStats(exp, report)
+        timer.mark("Learn Post-Update Eval")
+        timer.collect(report)
+
+    # Read-only forward pass with the just-updated policy over a random subsample,
+    # against the collection-time log probs: the true size of this iteration's update
+    @torch.no_grad()
+    def postUpdateStats(self, exp, report):
+        cfg = self.cfg
+        expSize = len(exp["actions"])
+        n = expSize if cfg.klEvalSamples <= 0 else min(cfg.klEvalSamples, expSize)
+        idx = torch.randperm(expSize, device=self.device)[:n]
+        klSum = clipSum = entSum = 0
+        for mb in idx.split(cfg.miniBatchSize):
+            obs, masks = exp["obs"][mb], exp["masks"][mb]
+            with torch.autocast("cuda", enabled=self.useFP16):
+                logits = self.models["policy"](self.head(obs)) / cfg.policyTemperature
+            probs = torch.softmax(logits.float() + actionDisabledLogit * (~masks), -1).clamp(actionMinProb, 1)
+            logProbsAll = probs.log()
+            logProbs = logProbsAll.gather(-1, exp["actions"][mb].unsqueeze(-1)).flatten()
+            logRatio = logProbs - exp["logProbs"][mb]
+            ratio = torch.exp(logRatio)
+            ent = -(logProbsAll * probs).sum(-1)
+            if cfg.maskEntropy:
+                ent = ent / masks.sum(-1).float().clamp(min=2).log()
+            else:
+                ent = ent / math.log(masks.shape[-1])
+            klSum += ((ratio - 1) - logRatio).sum()
+            clipSum += ((ratio - 1).abs() > cfg.clipRange).float().sum()
+            entSum += ent.sum()
+        report["Post-Update KL"] = (klSum / n).item()
+        report["Post-Update Clip Fraction"] = (clipSum / n).item()
+        report["Post-Update Entropy"] = (entSum / n).item()
 
     def attentionConfig(self):
         cfg = self.cfg

@@ -112,24 +112,27 @@ def main():
     cfg.ppo.useTF32 = False
     cfg.ppo.useFP16 = True
 
-    # Entropy controller: holds normalized entropy at a flat 0.5 target (the last run
-    # drifted to 0.54 by ~10B with a fixed scale). Set targetStart/targetEnd to anneal
-    # it down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
+    # Entropy controller: keeps normalized entropy ABOVE 0.5 (floorMode: only pushes when
+    # below it, otherwise the scale slowly relaxes). Set targetStart/targetEnd to anneal
+    # the floor down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
     ent.enabled = True
+    ent.floorMode = True
     ent.targetStart = 0.5
     ent.targetEnd = 0.5
 
     cfg.skillTracker.enabled = True
 
-    # KL-adaptive LR: grows LR while updates are timid (KL under target) and reins it in
-    # when they turn aggressive, holding iteration KL near 0.01 (measured 0.002-0.004 at
-    # fixed LR recently, i.e. updates have been too conservative). Bounded [0.25, 3]
-    # around the decayed LR: the decay stays the long-term trend, this keeps each
-    # update near-optimal on top of it
+    # Health-aware LR controller: holds the real update size (Post-Update KL, measured
+    # after the optimizer step) near klTarget with smoothing, a deadband and capped steps,
+    # brakes on KL/clip spikes or non-finite grads, and won't raise the LR while the
+    # critic's explained variance drops or entropy is under its floor. Bounded
+    # [0.25, 3] around the decayed LR. (The old pre-step "Mean KL Divergence" was only
+    # numerical noise with one optimizer step per iteration, so the old 0.03 target was
+    # never reachable.) Watch "Post-Update KL" for a few iterations and adjust klTarget
     kl = cfg.klController
     kl.enabled = True
-    kl.klTarget = 0.03
+    kl.klTarget = 0.015
 
     # Transfer learning: load the model this path points to as a frozen teacher and
     # pre-train the fresh model by distillation - it learns to reproduce the
@@ -198,7 +201,7 @@ def main():
     }
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = False
+    cfg.renderMode = True
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 
