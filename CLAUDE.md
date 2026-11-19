@@ -8,7 +8,7 @@ RLMind: a personal rework of GigaLearnCPP, a Rocket League PPO training framewor
 
 ## Requirements
 
-Python 3.11, VS2022 C++ build tools, Rust 1.95+, CMake + Ninja, and (for GPU training) an NVIDIA GPU; Python packages are in `requirements.txt`. `collision_meshes` come from RLArenaCollisionDumper.
+Python 3.11 per the README (the working interpreter here is `C:\Users\tyler\AppData\Local\Programs\Python\Python313\python.exe`; the default `python` on PATH is 3.10 and cannot load `_sim`), VS2022 C++ build tools, Rust 1.95+, CMake + Ninja, and (for GPU training) an NVIDIA GPU; Python packages are in `requirements.txt`. `collision_meshes` come from RLArenaCollisionDumper.
 
 ## Build
 
@@ -30,19 +30,27 @@ python main.py        # training: edit makeEnv() and the LearnerConfig values in
 
 `main.py` is the config file: rewards, terminals, obs builder, action parser, mutators, and all hyperparameters live there. There is no CLI or config file. Checkpoints go to `cfg.checkpointFolder` (`checkpoints/`, gitignored; the paths in `main.py` like `out/build/x64-RelWithDebInfo/...` are relative to the repo root). `cfg.renderMode = True` plays the newest save into RocketSimVis (`RocketSim/rocketsim-vis`, UDP port 9273) instead of training.
 
-Two reward-viz scripts live at the repo root rather than in `tests/`: `test_reward_viz.py` checks that `getRewardViz()` values sum to the aggregated rewards; `test_reward_viz_gui.py` sends render/reward packets to a running RocketSimVis (start it first). Both are headed "run with the Python313 exe".
+Two reward-viz scripts live at the repo root: `test_reward_viz.py` checks that `getRewardViz()` values sum to the aggregated rewards; `test_reward_viz_gui.py` sends render/reward packets to a running RocketSimVis (start it first). Both are headed "run with the Python313 exe".
 
 ## TimeToPos benchmark
 
-`bench/ttp_bench.cpp` scores `sim/rewards/TimeToPos.h` against real RocketSim rollouts and against the frozen baseline `bench/legacy/TimeToPos_v0.h`, and times both. Build with `benchuild_ttp_bench.bat` (needs the prebuilt `rsbridge.lib`), run `out	tp_bench.exe [GOAHER]` (suites), `TTP_SEED=n` for a different scenario set. Results of the last run are in `bench/results/`.
+`bench/ttp_bench.cpp` scores `sim/rewards/TimeToPos.h` (row `v1`) against real RocketSim rollouts and against two frozen baselines, `bench/legacy/TimeToPos_v0.h` (`v0`) and `bench/legacy/TimeToPos_v1.h` (`pre`, commit d8c1662 before the aerial rework), and times them. Build with `bench\build_ttp_bench.bat` from the repo root (needs the prebuilt `rsbridge.lib`), then run:
+
+```powershell
+out\ttp_bench.exe GOAXER      # suites: G ground, O off-facing, A airborne spawn, X aerials, E end-to-end (+ pruning check), R reward parity
+$env:TTP_SEED=7; out\ttp_bench.exe G   # other scenario set; TTP_DUMP=1 prints per-case rows
+```
+
+Suite X (`bench/suite_x.inc`) is the aerial benchmark: per scenario it searches strong arrival-time aerial policies in RocketSim; its truth is cached in `out/ttp_cache_X_<seed>_<n>_v<version>.bin` (bump `X_CACHE_VERSION` after changing the harness). Suite H is the old scripted aerial suite and does not grade aerials (its controller reaches few targets). Tools: `Y` traces one X case (`TTP_XI`), `J`/`Q` probe the jump profile and air rotation the aerial model's constants come from. `docs/aerial_timetopos_plan.md` has the aerial test plan, findings and results. Rollout gotchas: `SetState` leaves `flipTime = 0`, which pitch-locks air control for 0.3s (set it high), dead boost pads re-arm after their normal cooldown (re-kill them), and keep cars away from the ball's default spawn at the center.
+
+Last results are in `bench/results/`; `TimeToBall` calls the shared `timeToBallScan` in `TimeToPos.h`, so the bench exercises the production code path.
 
 ## Tests
 
-There is no pytest/unittest harness and no lint config.
+There is no pytest/unittest harness and no lint config. The `tests/` folder (standalone Python test scripts, C++ probes, `build_sim.bat`) was deleted from the working tree by the user; it is still in git history (`git show HEAD:tests/<file>`) but treat it as absent unless restored.
 
-- Python tests in `tests/test_*.py` are standalone scripts that count their own pass/fail and need the built `_sim`: `python tests/test_gae.py`. Run a single test by running its file. `test_pfsp*.py` / `test_external_opponents.py` use `tests/fakes.py` (fake EnvSet/PPO, no GPU or env stepping).
-- C++ probes/benchmarks in `tests/*.cpp` are built by matching `tests/build_<name>.bat` (each compiles directly with `cl` against the prebuilt `out/build/x64-RelWithDebInfo/cargo/release/rsbridge.lib`, so build the project first) and produce `out/<name>.exe`.
 - Rust equivalence tests: `cargo test --manifest-path sim/rocketsim/Cargo.toml`.
+- Estimator accuracy/speed: the TimeToPos benchmark above.
 
 ## Architecture
 

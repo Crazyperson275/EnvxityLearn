@@ -1,7 +1,8 @@
 // TimeToPos / possession accuracy + speed benchmark.
-// Compares the frozen baseline estimator (bench/legacy/TimeToPos_v0.h, namespace
-// RLGC_v0) against the current one (sim/rewards/TimeToPos.h, namespace RLGC) on the
-// SAME scenarios, scored against REAL RocketSim rollouts.
+// Compares the frozen baseline estimators (bench/legacy/TimeToPos_v0.h, namespace
+// RLGC_v0; bench/legacy/TimeToPos_v1.h = "pre", commit d8c1662 before the aerial rework,
+// namespace RLGC_v1) against the current one (sim/rewards/TimeToPos.h, namespace RLGC)
+// on the SAME scenarios, scored against REAL RocketSim rollouts.
 //
 // Truth for static-target suites = earliest arrival of a scripted car under the best of
 // several policies (dodge / no dodge x boost-while-turning variants), so the estimate is
@@ -9,9 +10,18 @@
 // Suite E (end to end) uses real ball physics: truth is a lead-pursuit chase's first
 // contact; also scores the 1v1 possession decision (who touches first).
 //
+// Suite X (suite_x.inc) is the aerial benchmark: strong arrival-time aerial policies
+// searched per scenario, truth cached in out/ttp_cache_X_*.bin. H is the old scripted
+// aerial suite, kept for history only: its controller reaches few targets (see
+// docs/aerial_timetopos_plan.md), so its numbers don't grade aerials.
+//
 // Build (repo root): bench\build_ttp_bench.bat      Run: out\ttp_bench.exe [suite letters]
-// Suites: G ground-facing, O off-facing ground, A airborne spawn, H aerial heights,
-//         E end-to-end random states + scan speed.
+// Suites: G ground-facing, O off-facing ground, A airborne spawn, H old aerial suite,
+//         E end-to-end random states + scan speed + pruning soundness, R reward parity,
+//         X aerial truth (TTP_XN = scenarios per category).
+// Tools:  Y trace one X case (TTP_XI index, TTP_XBEST=1 replays the best truth policy),
+//         J jump profile probe, Q air rotation probe, C air-control sign probe.
+// Build with `set CL=/DTTP_COUNT` to print the aerial route's gap evaluations per call.
 
 #include <cstdio>
 #include <cstring>
@@ -25,6 +35,7 @@
 #include "../sim/rocketsim/RocketSim.h"
 #include "../sim/rocketsim/BallPredTracker.h"
 #include "legacy/TimeToPos_v0.h"
+#include "legacy/TimeToPos_v1.h"
 #include "../sim/rewards/TimeToPos.h"
 #include "../sim/rewards/CommonRewards.h"
 
@@ -43,8 +54,10 @@ struct NAME { \
 	static constexpr const char* name = #NAME; \
 	static float pos3D(const Car& c, Vec t, float reach, float maxT) { return NS::timeToPos3D(c, t, reach, maxT); } \
 	template <class P> static float scan(const Car& c, P& p, const int* ticks, int n, float cap) { return NS::timeToBallScan(c, p, ticks, n, cap); } \
+	static float bound(const Car& c, Vec t, float reach, float h) { return NS::arrivalLowerBound(c, t, reach, h); } \
 };
 DEFINE_EST(V0, RLGC_v0)
+DEFINE_EST(VP, RLGC_v1) // "pre": d8c1662, before the aerial-model rework
 DEFINE_EST(V1, RLGC)
 
 template <class E>
@@ -60,6 +73,8 @@ typename E::Car ToEst(const Vec& pos, const Vec& vel, const Vec& fwd, float boos
 static float forwardDodgePitch = -1;
 constexpr int DODGE_PRESS_TICK = 10;
 
+// RocketSim converts a pad cooldown into "picked up just now", so a dead pad re-arms
+// after its normal 4s/10s cooldown: long rollouts call this again every 3s
 static void KillPads(Arena* arena) {
 	for (BoostPad* pad : arena->GetBoostPads()) {
 		BoostPadState s;
@@ -100,6 +115,7 @@ static float Rollout(const Scn& sc, const Policy& pol, float maxT) {
 	st.vel = sc.vel;
 	st.boost = sc.boost;
 	st.isOnGround = !sc.airborne;
+	st.flipTime = 10; // SetState leaves flipTime = 0, which pitch-locks air control for 0.3s
 	car->SetState(st);
 
 	const int MAX_TICKS = (int)(maxT * 120);
@@ -111,6 +127,7 @@ static float Rollout(const Scn& sc, const Policy& pol, float maxT) {
 	int jumpHold = 0;
 
 	for (int tick = 0; tick < MAX_TICKS; tick++) {
+		if (tick > 0 && tick % 360 == 0) KillPads(arena); // pads re-arm after their normal 4s/10s cooldown
 		CarState s = car->GetState();
 		Vec toT = sc.target - s.pos;
 		float l3 = toT.Length();
@@ -311,20 +328,24 @@ static bool MakeScn(Scn& sc, float dist, float targetZ, float vTow, float yawDeg
 
 static void RunSuite(const char* title, std::vector<Case>& cases, int reps) {
 	printf("\n== %s (%zu scenarios) ==\n", title, cases.size());
-	Stats s0, s1; double n0, n1;
+	Stats s0, sp, s1; double n0, np, n1;
 	RunStatic<V0>(cases, s0, n0, reps);
+	RunStatic<VP>(cases, sp, np, reps);
 	RunStatic<V1>(cases, s1, n1, reps);
 	PrintStatsHeader();
 	PrintStats("v0", s0, n0);
+	PrintStats("pre", sp, np);
 	PrintStats("v1", s1, n1);
 	if (getenv("TTP_DUMP")) {
 		for (const Case& c : cases) {
 			auto car = ToEst<V0>(c.sc.pos, c.sc.vel, c.sc.fwd, c.sc.boost, c.sc.airborne, true);
+			auto carP = ToEst<VP>(c.sc.pos, c.sc.vel, c.sc.fwd, c.sc.boost, c.sc.airborne, true);
 			auto car1 = ToEst<V1>(c.sc.pos, c.sc.vel, c.sc.fwd, c.sc.boost, c.sc.airborne, true);
 			Vec d = c.sc.target - c.sc.pos;
 			float yawA = std::acos(std::clamp(c.sc.fwd.To2D().Normalized().Dot(d.To2D().Normalized()), -1.f, 1.f)) * 180.f / PI_F;
-			printf("   dist %6.0f dz %5.0f yaw %4.0f vN %6.0f vz %5.0f boost %5.1f air %d  truth %7.3f  v0 %7.3f  v1 %7.3f\n", d.Length2D(), d.z, yawA,
-				c.sc.vel.Dot(c.sc.fwd), c.sc.vel.z, c.sc.boost, c.sc.airborne, c.truth, V0::pos3D(car, c.sc.target, REACH, FLT_MAX), V1::pos3D(car1, c.sc.target, REACH, FLT_MAX));
+			printf("   dist %6.0f dz %5.0f yaw %4.0f vN %6.0f vz %5.0f boost %5.1f air %d  truth %7.3f  v0 %7.3f  pre %7.3f  v1 %7.3f\n", d.Length2D(), d.z, yawA,
+				c.sc.vel.Dot(c.sc.fwd), c.sc.vel.z, c.sc.boost, c.sc.airborne, c.truth, V0::pos3D(car, c.sc.target, REACH, FLT_MAX),
+				VP::pos3D(carP, c.sc.target, REACH, FLT_MAX), V1::pos3D(car1, c.sc.target, REACH, FLT_MAX));
 		}
 	}
 }
@@ -400,12 +421,14 @@ static float ChaseTruth(const Vec& cpos, const Vec& cvel, const Vec& cfwd, float
 	CarState st;
 	st.pos = cpos; st.rotMat = RotMat::LookAt(cfwd, { 0, 0, 1 });
 	st.vel = cvel; st.boost = cboost; st.isOnGround = !cair;
+	st.flipTime = 10; // no artificial 0.3s pitch lock after SetState
 	car->SetState(st);
 
 	float contact = -1;
 	bool landed = !cair, jumpStarted = false, doubleArmed = false, doubleUsed = false;
 	int jumpHold = 0, flipTick = -1;
 	for (int tick = 0; tick < 600; tick++) {
+		if (tick > 0 && tick % 360 == 0) KillPads(arena);
 		CarState cs = car->GetState();
 		BallState ball = arena->ball->GetState();
 		float dev = ball.pos.Dist(pred[tick].pos);
@@ -550,18 +573,21 @@ static void SuiteE() {
 	};
 
 	printf("\n== E: end-to-end random states, real ball + chase truth (%zu states, 2 cars each) ==\n", states.size());
-	Stats a, b, la, lb; double na, nb; int ag0 = 0, dc0 = 0, ag1 = 0, dc1 = 0;
-	std::vector<float> pv0, pv1;
+	Stats a, p, b, la, lp, lb; double na, np, nb; int ag0 = 0, dc0 = 0, agp = 0, dcp = 0, ag1 = 0, dc1 = 0;
+	std::vector<float> pv0, pvp, pv1;
 	runVer(V0{}, "v0", a, la, na, ag0, dc0, 20, pv0);
+	runVer(VP{}, "pre", p, lp, np, agp, dcp, 20, pvp);
 	runVer(V1{}, "v1", b, lb, nb, ag1, dc1, 20, pv1);
 	PrintStatsHeader();
 	PrintStats("v0", a, na);
+	PrintStats("pre", p, np);
 	PrintStats("v1", b, nb);
 	printf("  -- subset: grounded car, ball low (z<=227) --\n");
 	PrintStats("v0", la, 0);
+	PrintStats("pre", lp, 0);
 	PrintStats("v1", lb, 0);
-	printf("  decision agreement vs true first contact: v0 %d/%d (%.1f%%)   v1 %d/%d (%.1f%%)\n",
-		ag0, dc0, 100.0 * ag0 / std::max(dc0, 1), ag1, dc1, 100.0 * ag1 / std::max(dc1, 1));
+	printf("  decision agreement vs true first contact: v0 %d/%d (%.1f%%)   pre %d/%d (%.1f%%)   v1 %d/%d (%.1f%%)\n",
+		ag0, dc0, 100.0 * ag0 / std::max(dc0, 1), agp, dcp, 100.0 * agp / std::max(dcp, 1), ag1, dc1, 100.0 * ag1 / std::max(dc1, 1));
 	{
 		int flips = 0, both = 0;
 		for (size_t i = 0; i < states.size(); i++) {
@@ -572,10 +598,42 @@ static void SuiteE() {
 		printf("  possession label (orange<blue) differs v0 vs v1 in %d/%zu states; both-unreachable status differs in %d\n", flips, states.size(), both);
 	}
 	printf("  (ns/call here = one full TimeToBall scan, uncapped, per car)\n");
+	{
+		// Pruning soundness: the scan skips a sample when arrivalLowerBound exceeds its time.
+		// Unsound = the bound says "can't arrive by st" but timeToPos3D arrives strictly
+		// before st (r == st is the estimator's "stopped at maxTime" return, not an arrival)
+		auto check = [&](auto tag, const char* name) {
+			using E = decltype(tag);
+			int bad[2] = { 0, 0 }, n[2] = { 0, 0 };
+			for (size_t i = 0; i < states.size(); i++) {
+				for (int c = 0; c < 2; c++) {
+					TrackerPred tp{ trackers[i], TICKS };
+					tp.Reset();
+					auto car = ToEst<E>(states[i].pos[c], states[i].vel[c], states[i].fwd[c], states[i].boost[c], states[i].air[c], true);
+					for (int k = 0; k < NS; k++) {
+						float st = TICKS[k] * TICK;
+						Vec bp = tp.SamplePos(k);
+						bool ground = !car.airborne && (bp.z - car.pos.z) <= REACH + 60;
+						float lbv = E::bound(car, bp, REACH, st), r = E::pos3D(car, bp, REACH, st);
+						n[ground]++;
+						if (lbv > st && r < st - 1e-4f) {
+							bad[ground]++;
+							if (getenv("TTP_PRUNE_DBG"))
+								printf("    %s unsound: car %zu/%d sample %d st %.3f bound %.3f r %.3f air %d z %.0f\n", name, i, c, k, st, lbv, r, (int)car.airborne, bp.z);
+						}
+					}
+				}
+			}
+			printf("  pruning check %-3s: unsound samples aerial/land routes %d/%d, ground route %d/%d\n", name, bad[0], n[0], bad[1], n[1]);
+		};
+		check(VP{}, "pre");
+		check(V1{}, "v1");
+	}
 	for (auto* t : trackers) delete t;
 }
 
 #include "suite_r.inc"
+#include "suite_x.inc"
 
 int main(int argc, char** argv) {
 	RocketSim::Init("collision_meshes", true);
@@ -623,7 +681,31 @@ int main(int argc, char** argv) {
 		auto car = ToEst<V1>(sc.pos, sc.vel, sc.fwd, sc.boost, false, true);
 		printf("truth %.3f  v0 %.3f\n", t, V0::pos3D(ToEst<V0>(sc.pos, sc.vel, sc.fwd, sc.boost, false, true), sc.target, REACH, FLT_MAX));
 	}
+	if (has('C')) { // control sign calibration: hold one air input from rest, report orientation change
+		const char* names[] = { "pitch", "yaw", "roll" };
+		for (int ax = 0; ax < 3; ax++) {
+			Arena* arena = Arena::Create(GameMode::SOCCAR);
+			Car* car = arena->AddCar(Team::BLUE);
+			CarState st; st.pos = { 0, 0, 1000 }; st.rotMat = RotMat::LookAt({ 0, 1, 0 }, { 0, 0, 1 }); st.isOnGround = false; st.flipTime = 10;
+			car->SetState(st);
+			for (int t = 0; t < 12; t++) {
+				CarControls& c = car->controls; c = CarControls();
+				(ax == 0 ? c.pitch : ax == 1 ? c.yaw : c.roll) = 1;
+				arena->Step();
+			}
+			CarState s = car->GetState();
+			printf("%s=+1: fwd=(%.2f,%.2f,%.2f) right=(%.2f,%.2f,%.2f) up=(%.2f,%.2f,%.2f) angVel=(%.2f,%.2f,%.2f) w.right=%.2f w.up=%.2f w.fwd=%.2f\n", names[ax],
+				s.rotMat.forward.x, s.rotMat.forward.y, s.rotMat.forward.z, s.rotMat.right.x, s.rotMat.right.y, s.rotMat.right.z,
+				s.rotMat.up.x, s.rotMat.up.y, s.rotMat.up.z, s.angVel.x, s.angVel.y, s.angVel.z,
+				s.angVel.Dot(s.rotMat.right), s.angVel.Dot(s.rotMat.up), s.angVel.Dot(s.rotMat.forward));
+			delete arena;
+		}
+	}
 	if (has('E')) SuiteE();
 	if (has('R')) SuiteR();
+	if (has('X')) SuiteX();
+	if (has('Y')) SuiteXTrace();
+	if (has('J')) ProbeJump();
+	if (has('Q')) ProbeRotate();
 	return 0;
 }
