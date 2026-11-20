@@ -98,8 +98,8 @@ def main():
     # printout and graphs in wandb
     cfg.ppo.gammaEnd = 0.997
     cfg.ppo.gammaSteps = 10_000_000_000
-    cfg.ppo.policyLR = 1e-4
-    cfg.ppo.criticLR = 2e-4
+    cfg.ppo.policyLR = 1.5e-4
+    cfg.ppo.criticLR = 1.5e-4
 
     # (adv - mean) / std per minibatch: decouples update size from reward drift.
     # Last run averaged |adv| = 0.23, this centers it to ~0.8 and mean-centers each batch
@@ -123,6 +123,13 @@ def main():
 
     cfg.skillTracker.enabled = True
 
+    # Early stop: saves and quits once the smoothed skill-tracker Elo hasn't beaten its
+    # best by minDelta for patienceSteps. Each new best is copied to checkpoints/best.
+    # A stopped run stops again on resume: raise patienceSteps or set resetOnStart
+    cfg.earlyStop.enabled = True
+    cfg.earlyStop.patienceSteps = 500_000_000
+    cfg.earlyStop.minDelta = 10.0
+
     # Health-aware LR controller: holds the real update size (Post-Update KL, measured
     # after the optimizer step) near klTarget with smoothing, a deadband and capped steps,
     # brakes on KL/clip spikes or non-finite grads, and won't raise the LR while the
@@ -131,7 +138,7 @@ def main():
     # numerical noise with one optimizer step per iteration, so the old 0.03 target was
     # never reachable.) Watch "Post-Update KL" for a few iterations and adjust klTarget
     kl = cfg.klController
-    kl.enabled = True
+    kl.enabled = False
     kl.klTarget = 0.015
 
     # Transfer learning: load the model this path points to as a frozen teacher and
@@ -162,7 +169,7 @@ def main():
     #             lower the weights; if the model drifts off the teacher too fast,
     #             raise them. A permanent pull also suppresses measured KL, so the
     #             KL controller may hold LR high - lower klTarget if it pins
-    cfg.transferPullWeight = .1
+    cfg.transferPullWeight = .0
     cfg.transferPullEndWeight = 0
     cfg.transferPullSteps = 7_000_000_000           # fade length (only used when end < start)
 
@@ -201,7 +208,7 @@ def main():
     }
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = True
+    cfg.renderMode = False
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 import sim
+from .earlystop import EarlyStopConfig, EarlyStopper, poolFingerprint
 from .entropy import EntropyController, EntropyControllerConfig
 from .kl import KLController, KLControllerConfig
 from .metrics import Report, Wandb
@@ -159,6 +160,9 @@ class LearnerConfig:
     # as a bounded multiplier on top of the decay-scheduled LR
     klController: KLControllerConfig = field(default_factory=KLControllerConfig)
 
+    # Saves and quits once the skill-tracker Elo stops improving (see EarlyStopConfig)
+    earlyStop: EarlyStopConfig = field(default_factory=EarlyStopConfig)
+
     # Transfer learning: transferFrom points at a previous run's model (path to a
     # models.pt or its checkpoint folder, relative paths resolve from the project
     # folder). It's loaded as a frozen teacher and the fresh model is pre-trained by
@@ -279,6 +283,9 @@ displayRows = [
     "Total Iterations",
     "Opponent Versions",
     "Opponent Win Rate",
+    "EarlyStop/Steps Since Best",
+    "-EarlyStop/2v2 Smoothed",
+    "-EarlyStop/2v2 Best",
 ]
 
 
@@ -296,6 +303,7 @@ class Learner:
             # actor), and externals would trip their pastOpponentChance guard below
             cfg.pastOpponentChance = 0
             cfg.externalOpponents = []
+            cfg.earlyStop.enabled = False
 
         sim.init(cfg.collisionMeshesPath, silent=True)
 
@@ -344,6 +352,15 @@ class Learner:
         if cfg.klController.enabled:
             self.klController = KLController(cfg.klController)
 
+        # Restored after the version pool is rebuilt below (its state is only valid
+        # against the pool it was saved with)
+        self.earlyStop = None
+        self.savedEarlyStop = None
+        if cfg.earlyStop.enabled:
+            assert cfg.skillTracker.enabled, "cfg.earlyStop needs cfg.skillTracker.enabled (it reads the Elo)"
+            assert cfg.checkpointFolder, "cfg.earlyStop needs a checkpoint folder"
+            self.earlyStop = EarlyStopper(cfg.earlyStop, os.path.join(cfg.checkpointFolder, "best"))
+
         # Teacher pull state, declared BEFORE load(): load() re-arms it from the
         # saved anchor on resume (runDistillation() arms it on fresh runs), so the
         # defaults can't clobber what it just armed
@@ -374,6 +391,9 @@ class Learner:
                     self.versions.loadExternal([
                         p if os.path.isabs(p) else os.path.join(projectFolder, p)
                         for p in cfg.externalOpponents])
+            if self.earlyStop:
+                self.earlyStop.restore(self.savedEarlyStop, poolFingerprint(self.versions), self.totalTimesteps)
+                self.savedEarlyStop = None
 
         self.transferPath = ""
         if cfg.transferFrom and cfg.transferDistillSteps > 0:
@@ -767,6 +787,9 @@ class Learner:
 
         if self.versions:
             self.versions.onIteration(report, self.totalTimesteps, prevTimesteps)
+        # After the skill matches, which write this iteration's Rating/* keys
+        if self.earlyStop:
+            self.earlyStop.onIteration(report, self.totalTimesteps)
         if self.opponents:
             if self.overlapped:
                 # Opponent actor rebuilds capture CUDA graphs, which belongs on the
@@ -820,6 +843,18 @@ class Learner:
         if self.metrics:
             self.metrics.send(report)
         report.display(displayRows)
+
+        # Same weights the skill matches just rated: nothing learns between
+        # endIteration and here, in either loop
+        es = self.earlyStop
+        if es and es.bestDue:
+            es.bestDue = False
+            print(f"EarlyStop: new best Elo ({es.bestInfo}), saving to \"{es.bestFolder}\"")
+            self.save(es.bestFolder, prune=False)
+        if es and es.stopDue:
+            es.stopDue = False
+            print(es.stopBanner(self.totalTimesteps))
+            quit = True
 
         if cfg.checkpointFolder and (quit or self.totalTimesteps // cfg.tsPerSave > prevTimesteps // cfg.tsPerSave):
             self.save()
@@ -1091,6 +1126,8 @@ class Learner:
             stats["entropyController"] = self.entropyController.state()
         if self.klController:
             stats["klController"] = self.klController.state()
+        if self.earlyStop:
+            stats["earlyStop"] = self.earlyStop.state(poolFingerprint(self.versions))
         # Written only while the pull is armed: after a drop (teacher reload
         # failed) the key disappears, so restarts don't retry a broken path
         if self.teacherPull is not None:
@@ -1227,6 +1264,8 @@ class Learner:
                 self.entropyController.loadState(stats["entropyController"])
             if self.klController and "klController" in stats:
                 self.klController.loadState(stats["klController"])
+            if self.earlyStop:
+                self.savedEarlyStop = stats.get("earlyStop")  # Applied once the pool is rebuilt
             self._loadTeacherPull(stats)
             print(" > Done.")
             return
