@@ -511,7 +511,7 @@ class Learner:
                 if not self.staggerSchedule:
                     self.staggerSchedule = None
 
-            if self.stepCallback and self.collectRng.random() <= 0.25:
+            if self.stepCallback and self.collectRng.random() <= 0.125:  # Metrics only, sampled like the reward metrics
                 self.stepCallback(envSet, report)
             if cfg.addRewardsToMetrics and self.collectRng.integers(cfg.rewardSampleRandInterval) == 0:
                 self.addRewardMetrics(report)

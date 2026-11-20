@@ -191,7 +191,7 @@ def main():
 
     cfg.overlapCollectAndLearn = False
 
-    # Reward weight schedules: {name: (start, end, startSteps, endSteps)} 
+    # Reward weight schedules: {name: (start, end, endSteps)}, linear from step 0
     # cfg.rewardSchedules = {
     #     "WavedashReward": (100, 0, 5_000_000_000),        # fade the shaping out
     #     "KickoffProximityReward": (6, 1, 5_000_000_000),  # keep a floor of it

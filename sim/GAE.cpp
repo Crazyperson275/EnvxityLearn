@@ -20,16 +20,16 @@ float RLGC::GAE::Compute(
 		float curReward;
 		if (returnStd != 0) {
 			curReward = rews[step] / returnStd;
-			totalRew += abs(curReward);
+			totalRew += fabsf(curReward);
 
 			// We only clip if returns are standardized
 			if (clipRange > 0)
 				curReward = RS_CLAMP(curReward, -clipRange, clipRange);
 
-			totalClippedRew += abs(curReward);
+			totalClippedRew += fabsf(curReward);
 		} else {
 			curReward = rews[step];
-			totalRew += abs(curReward);
+			totalRew += fabsf(curReward);
 		}
 
 		float nextValPred;

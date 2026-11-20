@@ -38,7 +38,6 @@ void RLGC::RandomMutator::ResetArena(Arena* arena) {
 		cs.pos = Math::RandVec(Vec(-X_MAX, -Y_MAX, CAR_Z_MIN), Vec(X_MAX, Y_MAX, Z_MAX));
 
 		if (randCarSpeed) {
-			Vec randVelDir = Math::RandVec(Vec(-1, -1, -1), Vec(1, 1, 1)).Normalized();
 			cs.vel = RandNormVec() * RandFloat(0, RLConst::CAR_MAX_SPEED);
 			cs.angVel = RandNormVec() * ANGVEL_MAX;
 		}

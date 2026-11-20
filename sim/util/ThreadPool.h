@@ -1,5 +1,7 @@
 #pragma once
 #include "Framework.h"
+#include <exception>
+#include <mutex>
 
 #include "thread_pool.h"
 
@@ -8,6 +10,8 @@ namespace RLGC {
 	struct ThreadPool {
 
 		dp::thread_pool<>* _tp;
+		std::mutex _errMutex;
+		std::exception_ptr _firstError;
 
 		ThreadPool() {
 			_tp = new dp::thread_pool();
@@ -21,7 +25,18 @@ namespace RLGC {
 
 		template <typename Function, typename... Args> requires std::invocable<Function, Args...>
 		void StartJobAsync(Function&& func, Args &&...args) {
-			_tp->enqueue_detach(func, args...);
+			// The pool swallows exceptions from detached tasks, which used to leave the
+			// rest of a job's arena range stale with training carrying on. Capture the
+			// first one here and rethrow it from WaitUntilDone() on the calling thread
+			_tp->enqueue_detach([this, f = std::forward<Function>(func), ...a = std::forward<Args>(args)]() mutable {
+				try {
+					std::invoke(f, a...);
+				} catch (...) {
+					std::lock_guard<std::mutex> lock(_errMutex);
+					if (!_firstError)
+						_firstError = std::current_exception();
+				}
+			});
 		}
 
 		void StartBatchedJobs(std::function<void(int)> func, int num, bool async) {
@@ -44,8 +59,17 @@ namespace RLGC {
 				WaitUntilDone();
 		}
 
+		// Rethrows the first exception a job raised since the last wait
 		void WaitUntilDone() {
 			_tp->wait_for_tasks();
+
+			std::exception_ptr error;
+			{
+				std::lock_guard<std::mutex> lock(_errMutex);
+				std::swap(error, _firstError);
+			}
+			if (error)
+				std::rethrow_exception(error);
 		}
 
 		int GetNumThreads() const {
