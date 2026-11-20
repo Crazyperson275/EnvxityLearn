@@ -18,6 +18,7 @@
 #include "mutators/RandomMutator.h"
 #include "mutators/CombinedMutator.h"
 #include "terminals/NoTouchCondition.h"
+#include "terminals/TimeoutCondition.h"
 #include "terminals/GoalScoreCondition.h"
 
 namespace nb = nanobind;
@@ -491,6 +492,7 @@ NB_MODULE(_sim, m) {
 	// Terminal conditions
 	nb::class_<TerminalCondition>(m, "TerminalCondition");
 	nb::class_<NoTouchCondition, TerminalCondition>(m, "NoTouchCondition").def(nb::init<float>(), "maxTime"_a);
+	nb::class_<TimeoutCondition, TerminalCondition>(m, "TimeoutCondition").def(nb::init<float>(), "maxTime"_a);
 	nb::class_<GoalScoreCondition, TerminalCondition>(m, "GoalScoreCondition").def(nb::init<>());
 
 	// Rewards

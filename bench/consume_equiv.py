@@ -81,7 +81,8 @@ def makeExperience(ppo, rows, seed):
 
     def pinned(arr):
         return torch.from_numpy(arr).pin_memory()
-    return {"obs": pinned(obs), "masks": pinned(masks), "actions": pinned(actions), "logProbs": pinned(logProbs),
+    # Stored like Learner.takeEpisodes() does (fp16 obs under fp16 autocast, see Learner.obsHalf)
+    return {"obs": pinned(obs.astype(np.float16) if ppo.useFP16 else obs), "masks": pinned(masks), "actions": pinned(actions), "logProbs": pinned(logProbs),
             "rewards": rewards, "terminals": terminals, "truncNextObs": truncNextObs, "truncRows": truncRows}
 
 

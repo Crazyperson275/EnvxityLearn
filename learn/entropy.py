@@ -42,7 +42,7 @@ class EntropyController:
             if entropy < target:
                 delta = cfg.controllerLR * (target - entropy)
             else:
-                delta = -cfg.relaxRate
+                return
         else:
             # Below target -> scale grows (more exploration), above -> shrinks
             delta = cfg.controllerLR * (target - entropy)

@@ -72,7 +72,7 @@ class PolicyVersions:
     def rating(self, ratings, mode):
         return ratings.setdefault(mode, self.skill.initialRating)
 
-    def add(self, timesteps):
+    def add(self, timesteps, prune=True):
         # winRate/games: the live agent's head-to-head vs this snapshot (PFSP;
         # None = unmeasured, the PastOpponentManager fills them in as games finish).
         # id: lineage marker - versions recreated at a reused timestep (resume from
@@ -87,9 +87,46 @@ class PolicyVersions:
         externals = [v for v in self.versions if v.get("external")]
         regular = [v for v in self.versions if not v.get("external")]
         regular.sort(key=lambda v: v["timesteps"])
-        if self.learner.cfg.maxOldVersions > 0:  # 0 keeps everything
-            del regular[:-self.learner.cfg.maxOldVersions]
         self.versions = externals + regular
+        if prune:
+            self.prune()
+
+    # Shrinks the regular versions to cfg.maxOldVersions (0 keeps everything)
+    def prune(self):
+        maxOld = self.learner.cfg.maxOldVersions
+        if maxOld <= 0:
+            return
+        regular = [v for v in self.versions if not v.get("external")]
+        while len(regular) > maxOld:
+            victim = self.evictionVictim(regular)
+            # Identity, not list.remove's ==: the dicts hold tensors
+            regular = [v for v in regular if v is not victim]
+            self.versions = [v for v in self.versions if v is not victim]
+            if self.learner.cfg.evictBeatenVersions:
+                rate = victim["winRate"]
+                print(f"PolicyVersions: pool full ({maxOld}), dropping {shortTs(victim['timesteps'])}"
+                      + (f" (agent win rate {rate:.0%} over {victim['games']} games)"
+                         if rate is not None and victim["games"] >= self.learner.cfg.evictMinGames
+                         else " (oldest, none measured enough)"))
+
+    # Which regular version leaves a full pool. Default: the oldest. With
+    # cfg.evictBeatenVersions: the one the live agent beats most (highest tracked
+    # win rate), among versions measured over at least evictMinGames games - a
+    # 1-game EMA is just 0 or 1. The newest snapshot (just added, unmeasured) and
+    # the version an unfinished skill-tracker match is still playing are never
+    # picked; if nothing qualifies it falls back to the oldest so the pool stays
+    # bounded. Evicted versions take their skill-tracker Elo ratings with them
+    # (save() deletes their folder); the live agent's rating is unaffected
+    def evictionVictim(self, regular):
+        cfg = self.learner.cfg
+        cont = self.continuation[0] if self.continuation else None
+        protected = lambda v: v is regular[-1] or v is cont
+        if cfg.evictBeatenVersions:
+            measured = [v for v in regular if not protected(v) and v["winRate"] is not None
+                        and v["games"] >= cfg.evictMinGames]
+            if measured:
+                return max(measured, key=lambda v: v["winRate"])
+        return next((v for v in regular if not protected(v)), regular[0])
 
     def onIteration(self, report, totalTimesteps, prevTimesteps):
         cfg = self.learner.cfg
@@ -248,8 +285,10 @@ class PolicyVersions:
                 for name in names:
                     shutil.rmtree(os.path.join(self.folder, name), ignore_errors=True)
             return
-        # Anything past maxOldVersions would be dropped by add() right after loading anyway
-        for name in names[-self.learner.cfg.maxOldVersions:]:
+        # Everything on disk is loaded unpruned (save() only keeps the pool, so this
+        # is at most maxOldVersions unless it was lowered), then pruned once the
+        # stats are in - eviction by win rate needs them
+        for name in names:
             timesteps = int(name)
             folder = os.path.join(self.folder, name)
             if timesteps > curTimesteps:
@@ -257,7 +296,7 @@ class PolicyVersions:
                       f"({curTimesteps}), deleting it")
                 shutil.rmtree(folder, ignore_errors=True)
                 continue
-            self.add(timesteps)
+            self.add(timesteps, prune=False)
             version = next(v for v in self.versions if v["timesteps"] == timesteps)
             try:
                 state = torch.load(os.path.join(folder, "policy.pt"), map_location=self.ppo.device)
@@ -275,6 +314,7 @@ class PolicyVersions:
                 print(f"PolicyVersions: failed to load version {timesteps} ({e!r}), skipping it")
                 self.versions.remove(version)
                 shutil.rmtree(folder, ignore_errors=True)
+        self.prune()
         print(f"Loaded {len(self.versions)} policy versions")
 
     @staticmethod

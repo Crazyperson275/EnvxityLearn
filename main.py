@@ -22,7 +22,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=1), 0, 1), 0.25),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=1), 0, 1), 0.2),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -30,17 +30,21 @@ def makeEnv(idx):
         #(sim.KickoffProximityReward(), 6),
         #(sim.WavedashReward(), 100),
 
+        #demo
+        (sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
+        (sim.ZeroSumReward(sim.BumpReward(), 1, 1), 50),
+
         #Goal
         #(sim.VelocityBallToGoalReward(), 3.5 ),
         (sim.GoalReward(), 250),
     ]
 
-    env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition()]
+    env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition(), sim.TimeoutCondition(300)]
     env.obsBuilder = sim.AdvancedObs()
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.4),
-        (sim.RandomMutator(True, True, False), 0.6),
+        (sim.KickoffMutator(), 0.7),
+        (sim.RandomMutator(True, True, False), 0.3),
         #(sim.RandomMutator(True, True, True), 0.4)
 
     ])
@@ -78,12 +82,12 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 1_000_000
+    ts_itr = 5_000_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
     #cfg.ppo.miniBatchSize = cfg.ppo.timestepsPerIteration // 2  # Lower this if too much VRAM is used
-    cfg.ppo.miniBatchSize = 25_000
+    cfg.ppo.miniBatchSize = 100_000
     cfg.ppo.epochs = 1
 
     cfg.tsPerSave = 10_000_000
@@ -96,7 +100,7 @@ def main():
     # Gamma slider: gaeGamma ramps linearly up to gammaEnd over gammaSteps RL steps
     # (survives restarts, held at the end afterwards). Shows as "GAE Gamma" in the
     # printout and graphs in wandb
-    cfg.ppo.gammaEnd = 0.997
+    cfg.ppo.gammaEnd = 0.9974
     cfg.ppo.gammaSteps = 10_000_000_000
     cfg.ppo.policyLR = 1.5e-4
     cfg.ppo.criticLR = 1.5e-4
@@ -126,8 +130,8 @@ def main():
     # Early stop: saves and quits once the smoothed skill-tracker Elo hasn't beaten its
     # best by minDelta for patienceSteps. Each new best is copied to checkpoints/best.
     # A stopped run stops again on resume: raise patienceSteps or set resetOnStart
-    cfg.earlyStop.enabled = True
-    cfg.earlyStop.patienceSteps = 500_000_000
+    cfg.earlyStop.enabled = False
+    cfg.earlyStop.patienceSteps = 7_000_000_000
     cfg.earlyStop.minDelta = 10.0
 
     # Health-aware LR controller: holds the real update size (Post-Update KL, measured
@@ -176,9 +180,12 @@ def main():
     # 20% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~10%
-    cfg.pastOpponentChance = 0.1
+    cfg.pastOpponentChance = 0.2
     cfg.tsPerVersion = 100_000_000
-    cfg.maxOldVersions = 64
+    cfg.maxOldVersions = 32
+    # Full pool: drop the version the agent beats most (not the oldest)
+    cfg.evictBeatenVersions = True
+    cfg.evictMinGames = 20
 
     # PFSP: the past-opponent version is now sampled by priority from the agent's
     # tracked win rate against each saved version (measured from these games as they
@@ -193,7 +200,7 @@ def main():
     # folder) - use frozen checkpoints, not a folder an active run is still writing.
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
-    cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/2s 6b"]
+    cfg.externalOpponents = []
     cfg.pfsp.externalFloor = 0.00
 
     cfg.overlapCollectAndLearn = False

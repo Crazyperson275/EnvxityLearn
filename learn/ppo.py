@@ -368,7 +368,8 @@ class PPO:
         if len(obs) == 0:
             return torch.zeros(0, device=self.device)
         with torch.autocast("cuda", enabled=self.useFP16):
-            return torch.cat([self.values(part) for part in obs.split(self.cfg.miniBatchSize)]).float()
+            # .float(): experience obs may be stored as fp16 (Learner.obsHalf)
+            return torch.cat([self.values(part.float()) for part in obs.split(self.cfg.miniBatchSize)]).float()
 
     # exp: dict of device tensors (obs, masks, actions, logProbs, advantages, targetValues)
     def learn(self, exp, report, teacherPull=None, teacherWeight=0):
@@ -394,7 +395,7 @@ class PPO:
 
                 for mb in batch.split(cfg.miniBatchSize):
                     timer.mark("Learn Other")
-                    obs, masks = exp["obs"][mb], exp["masks"][mb]
+                    obs, masks = exp["obs"][mb].float(), exp["masks"][mb]
                     advantages = exp["advantages"][mb]
                     if cfg.normalizeAdvantages:
                         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
@@ -506,7 +507,7 @@ class PPO:
         idx = torch.randperm(expSize, device=self.device)[:n]
         klSum = clipSum = entSum = 0
         for mb in idx.split(cfg.miniBatchSize):
-            obs, masks = exp["obs"][mb], exp["masks"][mb]
+            obs, masks = exp["obs"][mb].float(), exp["masks"][mb]
             with torch.autocast("cuda", enabled=self.useFP16):
                 logits = self.models["policy"](self.head(obs)) / cfg.policyTemperature
             probs = torch.softmax(logits.float() + actionDisabledLogit * (~masks), -1).clamp(actionMinProb, 1)

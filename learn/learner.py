@@ -105,6 +105,11 @@ class LearnerConfig:
     savePolicyVersions: bool = False
     tsPerVersion: int = 25_000_000
     maxOldVersions: int = 32
+    # Once the pool holds maxOldVersions, drop the version the live agent beats most
+    # (highest tracked past-opponent win rate, over at least evictMinGames games)
+    # instead of the oldest. Falls back to the oldest while nothing is measured enough
+    evictBeatenVersions: bool = False
+    evictMinGames: int = 20
 
     # Elo ratings from games against old versions (turns on savePolicyVersions)
     skillTracker: SkillTrackerConfig = field(default_factory=SkillTrackerConfig)
@@ -471,6 +476,12 @@ class Learner:
         # buffers so the H2D copies in consume() are fast and asynchronous
         self.pinExp = self.device.type == "cuda"
         self.uploadKeys = ("obs", "masks", "actions", "logProbs")
+        # Under fp16 autocast the first Linear rounds obs to fp16 anyway, so the
+        # gathered obs are stored as fp16: same numbers, half the VRAM/upload. The
+        # whole iteration's obs stay resident on the GPU for the learn pass, and on
+        # Windows going over VRAM doesn't OOM, it silently spills into shared system
+        # memory and runs ~10x slower - this is most of the memory at large batches
+        self.obsHalf = self.pinExp and self.ppo.useFP16
         self.overlapped = False
 
     def collect(self, report, actor=None, stream=None, stopEvent=None):
@@ -599,7 +610,8 @@ class Learner:
             # this is cheap and safe even while the previous batch is still uploading)
             buf = None
             if self.pinExp and key in self.uploadKeys:
-                buf = torch.empty(shape, dtype=torch.from_numpy(vals[0]).dtype, pin_memory=True)
+                dtype = torch.float16 if key == "obs" and self.obsHalf else torch.from_numpy(vals[0]).dtype
+                buf = torch.empty(shape, dtype=dtype, pin_memory=True)
                 out = buf.numpy()
             else:
                 out = np.empty(shape, vals[0].dtype)

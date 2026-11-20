@@ -403,7 +403,7 @@ def runDistillation(learner, path):
 			exp = learner.takeEpisodes()
 			collectionTime = time.perf_counter() - t
 
-			obs = upload(learner.device, exp["obs"])
+			obs = upload(learner.device, exp["obs"]).float()  # may be stored as fp16 (Learner.obsHalf)
 			masks = upload(learner.device, exp["masks"]).bool()
 
 			t = time.perf_counter()
