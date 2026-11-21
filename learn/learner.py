@@ -148,8 +148,12 @@ class LearnerConfig:
     # Collects the next batch on a second thread with a frozen snapshot of the
     # policy while the current batch learns: collection (CPU) and learning (GPU)
     # overlap instead of alternating. Each batch is collected with the weights from
-    # one update earlier - PPO's ratio clipping absorbs it and the KL controller
-    # bounds the drift. CUDA only; off falls back to the sequential loop
+    # (at most) one update earlier; learn() corrects for that lag with decoupled PPO
+    # (see PPOConfig.staleISClip), so the clip region and Post-Update KL (and with it
+    # the KL controller's LR) match the sequential loop. "Policy Lag KL" shows the
+    # lag, "Timing/Learner Idle" / "Timing/Collector Idle" show which side is the
+    # bottleneck. Smaller ppo.miniBatchSize (e.g. 25k) lets the collector's inference
+    # interleave with learning better. CUDA only; off falls back to the sequential loop
     overlapCollectAndLearn: bool = True
 
     # Reward weight schedules: {rewardName: (startWeight, endWeight, endSteps)},
@@ -267,6 +271,7 @@ displayRows = [
     "Policy LR",
     "-LR Decay Factor",
     "-KL LR Factor",
+    "Policy Lag KL",
     "",
     "Policy Update Magnitude",
     "Critic Update Magnitude",
@@ -275,6 +280,8 @@ displayRows = [
     "Collection Steps/Second",
     "Consumption Steps/Second",
     "Overall Steps/Second",
+    "-Timing/Learner Idle",
+    "-Timing/Collector Idle",
     "",
     "Collection Time",
     "-Inference Time",
@@ -484,7 +491,7 @@ class Learner:
         self.obsHalf = self.pinExp and self.ppo.useFP16
         self.overlapped = False
 
-    def collect(self, report, actor=None, stream=None, stopEvent=None):
+    def collect(self, report, actor=None, stream=None, stopEvent=None, actorLock=None):
         cfg, envSet, steps = self.cfg, self.envSet, self.steps
         actor = actor if actor is not None else self.actor
         inferTime = envTime = 0
@@ -498,7 +505,9 @@ class Learner:
             # race this thread's own replays - rebuild between passes, on this thread
             if self.opponents is not None and self.opponents.refreshDue:
                 self.opponents.refreshDue = False
-                self.opponents.refresh(report)
+                # Under the collector's stream, so the new graphs capture its priority
+                with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+                    self.opponents.refresh(report)
 
             t = time.perf_counter()
             envSet.reset()
@@ -518,7 +527,11 @@ class Learner:
             # behind the learner's kernels on the default stream
             streamCtx = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
             with streamCtx:
-                actions, logProbs = actor(obs, masks)
+                # The learner thread publishes new snapshot weights onto this same
+                # stream; the lock keeps its copies from interleaving with this
+                # replay's launches, so a pass never runs on a half-copied weight set
+                with actorLock if actorLock is not None else contextlib.nullcontext():
+                    actions, logProbs = actor(obs, masks)
                 if self.opponents is not None and self.opponents.groups:
                     # Orange players in past-opponent games act with their group's version
                     for group in self.opponents.groups:
@@ -643,7 +656,7 @@ class Learner:
         cfg = self.cfg
         dev = self.device
         consumeStart = time.perf_counter()
-        timer = PhaseTimer(dev)
+        timer = PhaseTimer(dev, self.overlapped)  # Throttled in overlap mode, see PhaseTimer
 
         def upload(arr):
             # Pinned tensors from takeEpisodes() copy across asynchronously
@@ -651,10 +664,16 @@ class Learner:
                 return arr.to(dev, non_blocking=True)
             return torch.from_numpy(arr).to(dev)
 
+        # Overlap mode: the experience came from the snapshot one update behind, so
+        # the value pass also takes the current policy's log probs for decoupled PPO
+        # (PPOConfig.staleISClip). That pass needs the masks/actions, so it runs
+        # after the side-stream uploads instead of alongside them
+        needProx = self.overlapped
         tObs = upload(exp["obs"])
         timer.mark("Obs Upload")
-        valuesGPU = self.ppo.valuesBatched(tObs)  # Queued on the main stream, runs while we upload below
-        timer.mark("Value Pass")
+        if not needProx:
+            valuesGPU = self.ppo.valuesBatched(tObs)  # Queued on the main stream, runs while we upload below
+            timer.mark("Value Pass")
 
         # Upload the learn inputs that don't depend on the values (GAE's advantages do)
         # on a side stream, so the copies overlap the value pass instead of running after it
@@ -677,6 +696,11 @@ class Learner:
             tActions = upload(exp["actions"]).long()
             tLogProbs = upload(exp["logProbs"])
             tTruncObs = torch.from_numpy(exp["truncNextObs"]).to(dev)
+
+        tProxLogProbs = None
+        if needProx:
+            valuesGPU, tProxLogProbs = self.ppo.valuesAndLogProbsBatched(tObs, tMasks, tActions)
+            timer.mark("Value Pass")
 
         # Queued before the first sync below: the truncation-value kernels run during
         # the main values' transfer, instead of paying a second round trip + device
@@ -730,14 +754,17 @@ class Learner:
                 self._freeTeacherPull()
                 pullWeight = 0
         report["Teacher Pull Weight"] = pullWeight if self.teacherPull is not None else 0
-        self.ppo.learn({
+        learnExp = {
             "obs": tObs,
             "masks": tMasks,
             "actions": tActions,
             "logProbs": tLogProbs,
             "advantages": pinUpload(advantages, dev),
             "targetValues": pinUpload(targetValues, dev),
-        }, report, self.teacherPull, pullWeight)
+        }
+        if tProxLogProbs is not None:
+            learnExp["proxLogProbs"] = tProxLogProbs
+        self.ppo.learn(learnExp, report, self.teacherPull, pullWeight)
         report["PPO Learn Time"] = time.perf_counter() - t
         report["Consumption Time"] = time.perf_counter() - consumeStart
 
@@ -918,6 +945,7 @@ class Learner:
         in place after each learn, ordered on the collector's stream so every
         replay sees one coherent weight set."""
         self.overlapped = True
+        self.ppo.throttleGPU = True  # Bounded learner queue, see PhaseTimer
 
         # Frozen policy the collector acts with: its own model copies (no critic -
         # policyProbs only needs the shared head and policy), graph-captured once
@@ -926,20 +954,46 @@ class Learner:
         snapPolicy = StaticPolicy(snapModels, self.ppo.device, self.ppo.useFP16, self.ppo.cfg.policyTemperature)
         # High priority: the collector's small per-pass replays get scheduled ahead
         # of the learn kernels queued on the default stream, instead of waiting out
-        # whole minibatch bursts (measured: inference wall 0.14s -> 0.55s without it)
+        # whole learner kernels. The graphs must be CAPTURED on this stream for that
+        # to apply (see GraphedActor), so the actor is built under it
         collectorStream = torch.cuda.Stream(priority=-1)
-        actor = makeActorFor(snapPolicy, self.envSet.numPlayers, self.envSet.obsSize, self.envSet.numActions)
+        with torch.cuda.stream(collectorStream):
+            actor = makeActorFor(snapPolicy, self.envSet.numPlayers, self.envSet.obsSize, self.envSet.numActions)
+        torch.cuda.current_stream().wait_stream(collectorStream)
+        if self.opponents is not None and self.opponents.groups:
+            # Opponent graphs built so far were captured at normal priority: drop
+            # them and let the collector re-deploy under its stream on its first pass
+            self.opponents.groups = []
+            self.opponents.externalActors.clear()
+            self.opponents.refreshDue = True
 
         expQueue = queue.Queue(maxsize=1)
         stopEvent = threading.Event()
         collectorErrors = []
+        # Serializes snapshot publishes against the collector's replays (see collect())
+        actorLock = threading.Lock()
+        # Bounds the policy lag to one update: batch n may only start once the
+        # learner has published the weights from batch n-2, so every batch is
+        # collected (mostly) with the policy one update behind the one that trains
+        # on it. Without this the queue slot let the collector run a second batch
+        # ahead when collection is the faster side - two updates of lag, for no
+        # throughput gain (the steady-state rate is set by the slower side either way)
+        credits = threading.Semaphore(2)
+        snapParams = [p for name in snapModels for p in snapModels[name].parameters()]
+        liveParams = [p for name in snapModels for p in self.ppo.models[name].parameters()]
 
         def collectWorker():
             try:
                 while not stopEvent.is_set():
                     colReport = Report()
                     t = time.perf_counter()
-                    stepsCollected = self.collect(colReport, actor, collectorStream, stopEvent)
+                    while not credits.acquire(timeout=0.5):
+                        if stopEvent.is_set():
+                            return
+                    # Time spent blocked on the learner: > 0 means learning is the bottleneck
+                    colReport["Timing/Collector Idle"] = time.perf_counter() - t
+                    t = time.perf_counter()
+                    stepsCollected = self.collect(colReport, actor, collectorStream, stopEvent, actorLock)
                     if stepsCollected == 0:
                         break
                     exp = self.takeEpisodes()
@@ -968,6 +1022,7 @@ class Learner:
         # emergency save then runs with no other thread touching the learner state
         try:
             try:
+                waitStart = time.perf_counter()  # Reset after each iteration, not per get() retry
                 while True:
                     try:
                         item = expQueue.get(timeout=0.5)
@@ -978,6 +1033,8 @@ class Learner:
                     if item is None:
                         break
                     stepsCollected, exp, report = item
+                    # Time spent waiting for experience: > 0 means collection is the bottleneck
+                    report["Timing/Learner Idle"] = time.perf_counter() - waitStart
 
                     self.ppo.applyLRDecay(self.totalTimesteps, report,
                                           self.klController.factor if self.klController else 1)
@@ -994,13 +1051,17 @@ class Learner:
                     # produced them and before the next replay, so a replay never sees a
                     # half-updated weight set. The wait back keeps the next learn's
                     # optimizer writes from racing these copies
+                    # One fused multi-tensor copy instead of a launch per parameter.
+                    # The lock makes the copies atomic with respect to the
+                    # collector's replays (launches from two threads onto one stream
+                    # interleave otherwise); it's held only while enqueuing
                     learnerStream = torch.cuda.current_stream()
-                    collectorStream.wait_stream(learnerStream)
-                    with torch.cuda.stream(collectorStream), torch.no_grad():
-                        for name, snap in snapModels.items():
-                            for pSnap, pLive in zip(snap.parameters(), self.ppo.models[name].parameters()):
-                                pSnap.copy_(pLive, non_blocking=True)
-                    learnerStream.wait_stream(collectorStream)
+                    with actorLock:
+                        collectorStream.wait_stream(learnerStream)
+                        with torch.cuda.stream(collectorStream), torch.no_grad():
+                            torch._foreach_copy_(snapParams, liveParams, non_blocking=True)
+                        learnerStream.wait_stream(collectorStream)
+                    credits.release()  # Lets the collector start the batch after the one in flight
 
                     wall = time.perf_counter()
                     report["Collection Steps/Second"] = stepsCollected / report["Collection Time"]
@@ -1013,6 +1074,7 @@ class Learner:
                     prevTimesteps = self.endIteration(report, stepsCollected)
                     if self.presentIteration(report, prevTimesteps):
                         break
+                    waitStart = time.perf_counter()
             finally:
                 stopEvent.set()
                 collectorExited = joinThreadLoud(collector, "collector")

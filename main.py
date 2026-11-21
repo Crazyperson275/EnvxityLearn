@@ -87,7 +87,7 @@ def main():
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
     #cfg.ppo.miniBatchSize = cfg.ppo.timestepsPerIteration // 2  # Lower this if too much VRAM is used
-    cfg.ppo.miniBatchSize = 100_000
+    cfg.ppo.miniBatchSize = 25_000
     cfg.ppo.epochs = 1
 
     cfg.tsPerSave = 10_000_000
@@ -203,7 +203,7 @@ def main():
     cfg.externalOpponents = []
     cfg.pfsp.externalFloor = 0.00
 
-    cfg.overlapCollectAndLearn = False
+    cfg.overlapCollectAndLearn = True
 
     # Reward weight schedules: {name: (start, end, endSteps)}, linear from step 0
     # cfg.rewardSchedules = {
