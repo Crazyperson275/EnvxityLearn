@@ -11,8 +11,8 @@ import torch
 
 import sim
 from .distill import makeObsAdapter
-from .opponents import shortTs
-from .ppo import loadPPO, policyProbs, sampleActions
+from .opponents import StaticPolicy, shortTs
+from .ppo import loadPPO, makeActorFor, policyProbs, sampleActions
 
 
 @dataclass
@@ -21,6 +21,11 @@ class SkillTrackerConfig:
 
     # Games used for rating, don't put this much higher than your CPU thread count
     numArenas: int = 16
+    # Worker threads of the rating envs' own pool. Their own, not the training envs'
+    # shared one: in overlap mode the matches step while the collector does, and on
+    # a shared pool each side's waits covered the other's jobs (plus a lost wakeup
+    # in the pool that could freeze training for good)
+    numThreads: int = 4
 
     simTime: float = 45  # Seconds simulated per rating run/game
     maxSimTime: float = 240
@@ -31,6 +36,25 @@ class SkillTrackerConfig:
 
     # Off by default since learning optimizes the random policy
     deterministic: bool = False
+
+    # Rating games otherwise only end on a goal. A stalled kickoff (nobody goes for
+    # the ball - common early in a run) or a stuck ball then froze that arena
+    # forever: it never reset, carried into every later match, and the ratings
+    # stopped moving. These truncate such games back to a fresh kickoff (no rating
+    # change). 0 disables either one
+    noTouchTimeout: float = 15  # Seconds without any ball touch (training uses NoTouchCondition(15))
+    gameTimeout: float = 120  # Seconds since kickoff without a goal
+
+
+# StaticPolicy with the skill tracker's deterministic switch, for makeActorFor
+class SkillPolicy(StaticPolicy):
+    def __init__(self, models, device, useFP16, temperature, deterministic):
+        super().__init__(models, device, useFP16, temperature)
+        self.deterministic = deterministic
+
+    @torch.no_grad()
+    def act(self, obs, masks):
+        return sampleActions(policyProbs(self.models, obs, masks, self.temperature), self.deterministic)
 
 
 def modeName(teams):
@@ -54,16 +78,26 @@ class PolicyVersions:
         # The dict itself, not an index - pruning shifts indices and would silently
         # credit the resumed match to a different version
         self.continuation = None
+        # CUDA-graphed actors for the rating games, keyed (version id or "live",
+        # player count, temperature). The live one reads the training weights in
+        # place, so it's captured once for the run
+        self.skillActors = {}
 
         if self.skill.enabled:
             def skillMakeEnv(idx):
                 env = makeEnv(idx)
                 env.rewards = []
                 env.terminals = [sim.GoalScoreCondition()]
+                # Truncations (terminal 2), so terminal 1 stays exactly "goal"
+                if self.skill.noTouchTimeout > 0:
+                    env.terminals.append(sim.NoTouchCondition(self.skill.noTouchTimeout))
+                if self.skill.gameTimeout > 0:
+                    env.terminals.append(sim.TimeoutCondition(self.skill.gameTimeout))
                 env.mutator = sim.FuzzedKickoffMutator()
                 return env
 
-            self.envSet = sim.EnvSet([skillMakeEnv(i) for i in range(self.skill.numArenas)], cfg.tickSkip, cfg.actionDelay, False)
+            self.envSet = sim.EnvSet([skillMakeEnv(i) for i in range(self.skill.numArenas)], cfg.tickSkip, cfg.actionDelay, False,
+                                     numThreads=max(1, self.skill.numThreads))
             starts = self.envSet.arenaPlayerStartIdx
             self.playerGame = np.repeat(np.arange(len(starts)), np.diff(np.append(starts, self.envSet.numPlayers)))
             self.teams = self.envSet.getStats()["team"]
@@ -167,13 +201,22 @@ class PolicyVersions:
             old = cands[int(rng.integers(len(cands)))]
             newTeam = int(rng.integers(2))
             totalSimTime = 0
+            # A fresh pairing starts from clean kickoffs in every arena: reset()
+            # only re-kicks arenas whose game ended, so mid-play states from the
+            # previous match (another version, maybe the other side) would carry in.
+            # Marking them truncated writes through the C++ view, like the
+            # learner's staggered first episodes
+            envSet.terminals[:] = 2
             envSet.reset()
+            # Goals count per match: a continuation whose version left the pool
+            # used to hand its goal count to the fresh match
+            self.curGoals = 0
         self.continuation = None
 
         isNew = self.teams == newTeam
-        dev = self.ppo.device
-        newMask = torch.from_numpy(isNew).to(dev)
-        temp = self.ppo.cfg.policyTemperature
+        newIdx, oldIdx = np.flatnonzero(isNew), np.flatnonzero(~isNew)
+        sides = [(self.skillActor("live", self.ppo.models, len(newIdx)), newIdx),
+                 (self.skillActor(old["id"], old["models"], len(oldIdx)), oldIdx)]
         print(f"Running skill matches (simTime={skill.simTime})...")
         matchStart = time.perf_counter()
         prevRatings = dict(self.curRatings)
@@ -182,21 +225,23 @@ class PolicyVersions:
         t = 0
         while t < skill.simTime and totalSimTime < skill.maxSimTime and self.curGoals < envSet.numGames:
             envSet.reset()
-            obs = torch.from_numpy(envSet.obs.copy()).to(dev)
-            masks = torch.from_numpy(envSet.actionMasks.copy()).to(dev).bool()
+            obs, masks = envSet.obs, envSet.actionMasks
+            # Graph replays (the eager forwards were launch-bound: ~2.5ms of a
+            # ~2.6ms step at 16 arenas). Fancy indexing copies, so the views can be
+            # read before stepFirstHalf
+            inputs = [(actor, idx, obs[idx], masks[idx]) for actor, idx in sides]
             envSet.stepFirstHalf()
-
-            actions = np.zeros(envSet.numPlayers, np.int32)
-            for models, players, mask in ((self.ppo.models, isNew, newMask), (old["models"], ~isNew, ~newMask)):
-                probs = policyProbs(models, obs[mask], masks[mask], temp)
-                actions[players] = sampleActions(probs, skill.deterministic)[0].int().cpu().numpy()
+            actions = np.empty(envSet.numPlayers, np.int32)
+            for actor, idx, sideObs, sideMasks in inputs:
+                actions[idx] = actor(sideObs, sideMasks)[0]
             envSet.stepSecondHalf(actions)
 
             # getStats allocates ~20 arrays per call; only pay it on the rare
             # passes where a goal actually ended a game (the same lazy pattern as
-            # recordOutcomes). Skill envs carry exactly [GoalScoreCondition()]
-            # (skillMakeEnv above), so terminal==1 rows are precisely the
-            # goalScored games - keep that in sync if the terminal list ever grows
+            # recordOutcomes). GoalScoreCondition is the skill envs' only
+            # non-truncation terminal (skillMakeEnv above; its timeouts end games
+            # as terminal 2), so terminal==1 rows are precisely the goalScored
+            # games - keep that in sync if the terminal list ever grows
             if np.any(envSet.terminals == 1):
                 stats = envSet.getStats()
                 for g in np.flatnonzero(stats["goalScored"]):
@@ -224,6 +269,23 @@ class PolicyVersions:
             self.continuation = (old, newTeam, totalSimTime)
         else:
             self.curGoals = 0
+
+    # Graph-captured actor for one side of the rating games. Old versions' graphs
+    # are dropped once they're no longer the latest pairing (a capture is cheap
+    # next to a match, a stale one would pin the version's weights)
+    def skillActor(self, versionId, models, numPlayers):
+        ppo = self.ppo
+        key = (versionId, numPlayers, ppo.cfg.policyTemperature)
+        actor = self.skillActors.get(key)
+        if actor is None:
+            if versionId != "live":
+                for k in [k for k in self.skillActors if k[0] != "live"]:
+                    del self.skillActors[k]
+            actor = makeActorFor(SkillPolicy(models, ppo.device, ppo.useFP16, ppo.cfg.policyTemperature,
+                                             self.skill.deterministic),
+                                 numPlayers, self.envSet.obsSize, self.envSet.numActions)
+            self.skillActors[key] = actor
+        return actor
 
     def save(self):
         os.makedirs(self.folder, exist_ok=True)

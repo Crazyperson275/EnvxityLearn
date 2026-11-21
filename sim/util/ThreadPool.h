@@ -17,6 +17,10 @@ namespace RLGC {
 			_tp = new dp::thread_pool();
 		}
 
+		explicit ThreadPool(unsigned int numThreads) {
+			_tp = new dp::thread_pool(numThreads);
+		}
+
 		RG_NO_COPY(ThreadPool);
 
 		~ThreadPool() {

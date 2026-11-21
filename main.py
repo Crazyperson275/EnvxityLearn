@@ -11,7 +11,7 @@ numGames = 1000  # More games use more RAM
 
 # Makes one game, gets called once for every game
 def makeEnv(idx):
-    env = sim.Env(sim.GameMode.soccar, playersPerTeam=2)
+    env = sim.Env(sim.GameMode.soccar, playersPerTeam=1)
     env.rewards = [
         # bs
         #(sim.AirReward(), 0.085),
@@ -22,7 +22,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=1), 0, 1), 0.2),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=1), 0, 1), 0.5),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -31,20 +31,20 @@ def makeEnv(idx):
         #(sim.WavedashReward(), 100),
 
         #demo
-        (sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
-        (sim.ZeroSumReward(sim.BumpReward(), 1, 1), 50),
+        #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
+        #(sim.ZeroSumReward(sim.BumpReward(), 1, 1), 50),
 
         #Goal
         #(sim.VelocityBallToGoalReward(), 3.5 ),
-        (sim.GoalReward(), 250),
+        #(sim.GoalReward(), 250),
     ]
 
     env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition(), sim.TimeoutCondition(300)]
     env.obsBuilder = sim.AdvancedObs()
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.7),
-        (sim.RandomMutator(True, True, False), 0.3),
+        (sim.KickoffMutator(), 0.5),
+        (sim.RandomMutator(True, True, False), 0.5),
         #(sim.RandomMutator(True, True, True), 0.4)
 
     ])
@@ -82,7 +82,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 5_000_000
+    ts_itr = 1_00_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -100,7 +100,7 @@ def main():
     # Gamma slider: gaeGamma ramps linearly up to gammaEnd over gammaSteps RL steps
     # (survives restarts, held at the end afterwards). Shows as "GAE Gamma" in the
     # printout and graphs in wandb
-    cfg.ppo.gammaEnd = 0.9974
+    cfg.ppo.gammaEnd = 0.997
     cfg.ppo.gammaSteps = 10_000_000_000
     cfg.ppo.policyLR = 1.5e-4
     cfg.ppo.criticLR = 1.5e-4
@@ -153,7 +153,7 @@ def main():
     # too (this 1v1 model teaching the 2v2 student): the teacher watches a projected
     # obs - itself + the opponent nearest the ball - so its 1s habits become the
     # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
-    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/test"
+    cfg.transferFrom = r""
     cfg.transferDistillSteps = 50_000_000          # total env steps of distillation
     cfg.transferDistillPhaseSteps = 1_000_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
@@ -180,8 +180,8 @@ def main():
     # 20% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~10%
-    cfg.pastOpponentChance = 0.2
-    cfg.tsPerVersion = 100_000_000
+    cfg.pastOpponentChance = 0.1
+    cfg.tsPerVersion = 50_000_000
     cfg.maxOldVersions = 32
     # Full pool: drop the version the agent beats most (not the oldest)
     cfg.evictBeatenVersions = True

@@ -9,6 +9,7 @@
 #include "mutators/StateMutator.h"
 #include "rocketsim/BallPredTracker.h"
 #include "util/ThreadPool.h"
+#include <memory>
 
 namespace RLGC {
 
@@ -38,6 +39,12 @@ struct EnvSetConfig {
 	// Capture per-reward per-player raw values during StepSecondHalf for the reward
 	// visualizer. Costs one small copy per reward per step, nothing when false.
 	bool vizRewards = false;
+	// Worker threads: 0 = the shared global pool. > 0 = a pool of its own with this
+	// many threads. EnvSets stepped from different Python threads at the same time
+	// (overlapped collection + skill matches) need their own: WaitUntilDone() waits
+	// for every job in a pool, so on a shared one each thread also waits out the
+	// other's batches
+	int numThreads = 0;
 };
 
 	struct EnvState {
@@ -119,11 +126,19 @@ struct EnvSetConfig {
 
 		EnvState state = {};
 
+		std::unique_ptr<ThreadPool> ownPool;
+		ThreadPool* pool = &g_ThreadPool;
+
 		EnvSet(const EnvSetConfig& config);
 
 		RG_NO_COPY(EnvSet);
 
 		~EnvSet() {
+			// Async step jobs (stepFirstHalf) may still be running on the pool and
+			// touch the arenas deleted below. Errors are irrelevant at this point
+			try {
+				pool->WaitUntilDone();
+			} catch (...) {}
 			for (Arena* arena : arenas)
 				delete arena;
 
@@ -139,7 +154,7 @@ struct EnvSetConfig {
 		
 		void StepFirstHalf(bool async);
 		void StepSecondHalf(const IList& actionIndices, bool async);
-		void Sync() { g_ThreadPool.WaitUntilDone(); }
+		void Sync() { pool->WaitUntilDone(); }
 		void ResetArena(int index);
 		void Reset();
 

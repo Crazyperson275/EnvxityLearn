@@ -1,4 +1,5 @@
 import contextlib
+import faulthandler
 import glob
 import json
 import math
@@ -24,7 +25,7 @@ from .entropy import EntropyController, EntropyControllerConfig
 from .kl import KLController, KLControllerConfig
 from .metrics import Report, Wandb
 from .opponents import PFSPConfig, PastOpponentManager, StaticPolicy
-from .ppo import PPO, PPOConfig, PhaseTimer, makeActorFor
+from .ppo import GRAPH_CAPTURE_LOCK, PPO, PPOConfig, PhaseTimer, makeActorFor, policyProbs
 from .rewardschedule import RewardScheduler
 from .distill import (TRANSFER_PULL_FREE_WEIGHT, TeacherPull, loadTeacher, makeObsAdapter,
                       runDistillation, transferPullWeightAt)
@@ -148,13 +149,25 @@ class LearnerConfig:
     # Collects the next batch on a second thread with a frozen snapshot of the
     # policy while the current batch learns: collection (CPU) and learning (GPU)
     # overlap instead of alternating. Each batch is collected with the weights from
-    # (at most) one update earlier; learn() corrects for that lag with decoupled PPO
-    # (see PPOConfig.staleISClip), so the clip region and Post-Update KL (and with it
-    # the KL controller's LR) match the sequential loop. "Policy Lag KL" shows the
-    # lag, "Timing/Learner Idle" / "Timing/Collector Idle" show which side is the
-    # bottleneck. Smaller ppo.miniBatchSize (e.g. 25k) lets the collector's inference
-    # interleave with learning better. CUDA only; off falls back to the sequential loop
+    # (at most) one update earlier. learn() uses the same PPO objective as the
+    # sequential loop (clip against the behaviour log probs), which absorbs that lag
+    # like any other stale data; "Mean KL Divergence" shows the staleness. "Timing/Learner Idle" /
+    # "Timing/Collector Idle" show which side is the bottleneck. Smaller
+    # ppo.miniBatchSize (e.g. 25k) lets the collector's inference interleave with
+    # learning better. CUDA only; off falls back to the sequential loop
     overlapCollectAndLearn: bool = True
+
+    # Debug: every N collect passes, re-derive the stored behaviour log probs of a
+    # few trainable players eagerly from the weights that acted (and, in overlap
+    # mode, check every snapshot publish landed). Raises on a mismatch; reports
+    # "Debug/Behaviour LogProb Err". 0 = off
+    checkBehaviourLogProbs: int = 0
+
+    # Watchdog: if no iteration finishes for this many seconds, every thread's
+    # Python stack is printed to stderr (repeating at the same interval), so a hang
+    # shows where each thread is stuck instead of a silent freeze. Training keeps
+    # going if it was only slow. 0 disables
+    hangDumpSeconds: float = 600
 
     # Reward weight schedules: {rewardName: (startWeight, endWeight, endSteps)},
     # linear over totalTimesteps, held at endWeight afterwards. Names come from the
@@ -271,7 +284,6 @@ displayRows = [
     "Policy LR",
     "-LR Decay Factor",
     "-KL LR Factor",
-    "Policy Lag KL",
     "",
     "Policy Update Magnitude",
     "Critic Update Magnitude",
@@ -491,9 +503,11 @@ class Learner:
         self.obsHalf = self.pinExp and self.ppo.useFP16
         self.overlapped = False
 
-    def collect(self, report, actor=None, stream=None, stopEvent=None, actorLock=None):
+    def collect(self, report, actor=None, stream=None, stopEvent=None, actorLock=None, actorModels=None):
         cfg, envSet, steps = self.cfg, self.envSet, self.steps
         actor = actor if actor is not None else self.actor
+        actorModels = actorModels if actorModels is not None else self.ppo.models
+        checkEvery = cfg.checkBehaviourLogProbs
         inferTime = envTime = 0
         completed = numSteps = 0
 
@@ -505,7 +519,8 @@ class Learner:
             # race this thread's own replays - rebuild between passes, on this thread
             if self.opponents is not None and self.opponents.refreshDue:
                 self.opponents.refreshDue = False
-                # Under the collector's stream, so the new graphs capture its priority
+                # Under the collector's stream, so the new graphs take its priority
+                # (they're captured on a private stream, see GraphedActor)
                 with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
                     self.opponents.refresh(report)
 
@@ -532,6 +547,10 @@ class Learner:
                 # replay's launches, so a pass never runs on a half-copied weight set
                 with actorLock if actorLock is not None else contextlib.nullcontext():
                     actions, logProbs = actor(obs, masks)
+                    # Still under the lock: no publish can land between the replay
+                    # and the re-derivation, so both see the same weights
+                    if checkEvery > 0 and numSteps % checkEvery == 0:
+                        self._checkBehaviourLogProbs(report, actorModels, obs, masks, actions, logProbs)
                 if self.opponents is not None and self.opponents.groups:
                     # Orange players in past-opponent games act with their group's version
                     for group in self.opponents.groups:
@@ -590,6 +609,25 @@ class Learner:
         report["Inference Time"] = inferTime
         report["Env Step Time"] = envTime
         return numSteps * int(self.trainMask.sum())
+
+    # LearnerConfig.checkBehaviourLogProbs: the log probs the actor stored must be
+    # the ones the acting weights give for the sampled actions (training's ratio and
+    # clip are measured against them). Eager recompute on a few trainable players
+    @torch.no_grad()
+    def _checkBehaviourLogProbs(self, report, models, obs, masks, actions, logProbs):
+        rows = np.flatnonzero(self.trainMask)
+        rows = self.collectRng.choice(rows, size=min(256, len(rows)), replace=False)
+        dev = self.device
+        with torch.autocast("cuda", enabled=self.ppo.useFP16 and dev.type == "cuda"):
+            probs = policyProbs(models, torch.from_numpy(obs[rows]).to(dev),
+                                torch.from_numpy(masks[rows]).to(dev).bool(), self.ppo.cfg.policyTemperature)
+        taken = torch.from_numpy(actions[rows].astype(np.int64)).to(dev).unsqueeze(-1)
+        ref = probs.float().log().gather(-1, taken).flatten().cpu().numpy()
+        err = np.abs(ref - logProbs[rows])
+        report.addAvg("Debug/Behaviour LogProb Err", float(err.mean()))
+        if not np.isfinite(err).all() or err.max() > 0.05 or err.mean() > 5e-3:
+            raise RuntimeError(f"Stored behaviour log probs don't match the acting weights: "
+                               f"mean |err| {err.mean():.3g}, max {err.max():.3g}")
 
     def addRewardMetrics(self, report):
         lastRewards = self.envSet.getLastRewards()
@@ -664,16 +702,10 @@ class Learner:
                 return arr.to(dev, non_blocking=True)
             return torch.from_numpy(arr).to(dev)
 
-        # Overlap mode: the experience came from the snapshot one update behind, so
-        # the value pass also takes the current policy's log probs for decoupled PPO
-        # (PPOConfig.staleISClip). That pass needs the masks/actions, so it runs
-        # after the side-stream uploads instead of alongside them
-        needProx = self.overlapped
         tObs = upload(exp["obs"])
         timer.mark("Obs Upload")
-        if not needProx:
-            valuesGPU = self.ppo.valuesBatched(tObs)  # Queued on the main stream, runs while we upload below
-            timer.mark("Value Pass")
+        valuesGPU = self.ppo.valuesBatched(tObs)  # Queued on the main stream, runs while we upload below
+        timer.mark("Value Pass")
 
         # Upload the learn inputs that don't depend on the values (GAE's advantages do)
         # on a side stream, so the copies overlap the value pass instead of running after it
@@ -696,11 +728,6 @@ class Learner:
             tActions = upload(exp["actions"]).long()
             tLogProbs = upload(exp["logProbs"])
             tTruncObs = torch.from_numpy(exp["truncNextObs"]).to(dev)
-
-        tProxLogProbs = None
-        if needProx:
-            valuesGPU, tProxLogProbs = self.ppo.valuesAndLogProbsBatched(tObs, tMasks, tActions)
-            timer.mark("Value Pass")
 
         # Queued before the first sync below: the truncation-value kernels run during
         # the main values' transfer, instead of paying a second round trip + device
@@ -762,8 +789,6 @@ class Learner:
             "advantages": pinUpload(advantages, dev),
             "targetValues": pinUpload(targetValues, dev),
         }
-        if tProxLogProbs is not None:
-            learnExp["proxLogProbs"] = tProxLogProbs
         self.ppo.learn(learnExp, report, self.teacherPull, pullWeight)
         report["PPO Learn Time"] = time.perf_counter() - t
         report["Consumption Time"] = time.perf_counter() - consumeStart
@@ -776,7 +801,8 @@ class Learner:
             return
         self.teacherPull = None
         if self.device.type == "cuda":
-            torch.cuda.empty_cache()
+            with GRAPH_CAPTURE_LOCK:  # Never while the collector is capturing a graph
+                torch.cuda.empty_cache()
         print("Learner: teacher pull ended, teacher freed")
 
     # Re-arms the teacher pull on resume from the anchor saved in stats.json.
@@ -922,10 +948,12 @@ class Learner:
             return self.startOverlapped()
 
         try:
+            self._armHangDump()
             while True:
                 report, prevTimesteps = self.iteration()
                 if self.presentIteration(report, prevTimesteps):
                     return
+                self._armHangDump()
         except Exception:
             # KeyboardInterrupt and friends pass through untouched (fast exit, no
             # save); a real crash tries to keep the progress since the last save
@@ -933,9 +961,15 @@ class Learner:
             self.emergencySave()
             raise
         finally:
+            faulthandler.cancel_dump_traceback_later()
             self._freeTeacherPull()
             if self.metrics:
                 self.metrics.finish()
+
+    # (Re)arms the hang watchdog (see LearnerConfig.hangDumpSeconds)
+    def _armHangDump(self):
+        if self.cfg.hangDumpSeconds > 0:
+            faulthandler.dump_traceback_later(self.cfg.hangDumpSeconds, repeat=True)
 
     def startOverlapped(self):
         """Two-thread training: the collector gathers the next batch with a frozen
@@ -993,7 +1027,7 @@ class Learner:
                     # Time spent blocked on the learner: > 0 means learning is the bottleneck
                     colReport["Timing/Collector Idle"] = time.perf_counter() - t
                     t = time.perf_counter()
-                    stepsCollected = self.collect(colReport, actor, collectorStream, stopEvent, actorLock)
+                    stepsCollected = self.collect(colReport, actor, collectorStream, stopEvent, actorLock, snapModels)
                     if stepsCollected == 0:
                         break
                     exp = self.takeEpisodes()
@@ -1023,6 +1057,7 @@ class Learner:
         try:
             try:
                 waitStart = time.perf_counter()  # Reset after each iteration, not per get() retry
+                self._armHangDump()
                 while True:
                     try:
                         item = expQueue.get(timeout=0.5)
@@ -1061,6 +1096,11 @@ class Learner:
                         with torch.cuda.stream(collectorStream), torch.no_grad():
                             torch._foreach_copy_(snapParams, liveParams, non_blocking=True)
                         learnerStream.wait_stream(collectorStream)
+                        if self.cfg.checkBehaviourLogProbs > 0:
+                            # Debug: the publish must have landed in full
+                            collectorStream.synchronize()
+                            if not all(torch.equal(s, l) for s, l in zip(snapParams, liveParams)):
+                                raise RuntimeError("Snapshot publish didn't match the live weights")
                     credits.release()  # Lets the collector start the batch after the one in flight
 
                     wall = time.perf_counter()
@@ -1075,7 +1115,9 @@ class Learner:
                     if self.presentIteration(report, prevTimesteps):
                         break
                     waitStart = time.perf_counter()
+                    self._armHangDump()
             finally:
+                faulthandler.cancel_dump_traceback_later()
                 stopEvent.set()
                 collectorExited = joinThreadLoud(collector, "collector")
                 # After the join: every learn() that used the teacher has finished

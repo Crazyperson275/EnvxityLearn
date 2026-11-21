@@ -49,6 +49,11 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 	RG_ASSERT(config.tickSkip > 0);
 	RG_ASSERT(config.actionDelay >= 0 && config.actionDelay <= config.tickSkip);
 
+	if (config.numThreads > 0) {
+		ownPool = std::make_unique<ThreadPool>((unsigned int)config.numThreads);
+		pool = ownPool.get();
+	}
+
 	std::mutex appendMutex = {};
 	auto fnCreateArenas = [&](int idx) {
 		auto createResult = config.envCreateFn(idx);
@@ -151,7 +156,7 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 	}
 
 	// Reset all arenas initially
-	g_ThreadPool.StartBatchedJobs(
+	pool->StartBatchedJobs(
 		std::bind(&RLGC::EnvSet::ResetArena, this, std::placeholders::_1),
 		config.numArenas, false
 	);
@@ -206,7 +211,7 @@ void RLGC::EnvSet::StepFirstHalf(bool async) {
 		arena->Step(config.actionDelay, false);
 	};
 
-	g_ThreadPool.StartBatchedJobs(fnStepArena, arenas.size(), async);
+	pool->StartBatchedJobs(fnStepArena, arenas.size(), async);
 }
 
 void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
@@ -366,7 +371,7 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 			}
 		};
 
-	g_ThreadPool.StartBatchedJobs(fnStepArenas, arenas.size(), async);
+	pool->StartBatchedJobs(fnStepArenas, arenas.size(), async);
 }
 
 void RLGC::EnvSet::ResetArena(int index) {
@@ -423,7 +428,7 @@ void RLGC::EnvSet::ResetArena(int index) {
 void RLGC::EnvSet::Reset() {
 	for (int i = 0; i < arenas.size(); i++)
 		if (state.terminals[i])
-			g_ThreadPool.StartJobAsync([this, i] { ResetArena(i); });
+			pool->StartJobAsync([this, i] { ResetArena(i); });
 	std::fill(state.terminals.begin(), state.terminals.end(), 0);
-	g_ThreadPool.WaitUntilDone();
+	pool->WaitUntilDone();
 }

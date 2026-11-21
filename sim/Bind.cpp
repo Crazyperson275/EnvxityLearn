@@ -295,7 +295,7 @@ T* GetObj(nb::handle env, const char* name) {
 	return nb::cast<T*>(obj);
 }
 
-PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveRewards, int ballPredTicks, bool vizRewards) {
+PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveRewards, int ballPredTicks, bool vizRewards, int numThreads) {
 	std::vector<nb::object> envs;
 	std::vector<EnvCreateResult> results;
 	std::unordered_set<void*> used; // Each game needs its own objects, they keep state
@@ -346,6 +346,7 @@ PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveR
 	config.saveRewards = saveRewards;
 	config.ballPredTicks = ballPredTicks;
 	config.vizRewards = vizRewards;
+	config.numThreads = numThreads;
 
 	PyEnvSet* envSet;
 	{
@@ -381,7 +382,7 @@ NB_MODULE(_sim, m) {
 		.value("snowday", GameMode::SNOWDAY);
 
 	nb::class_<PyEnvSet>(m, "EnvSet")
-		.def(nb::new_(&MakeEnvSet), "envs"_a, "tickSkip"_a = 8, "actionDelay"_a = 7, "saveRewards"_a = true, "ballPredTicks"_a = 0, "vizRewards"_a = false)
+		.def(nb::new_(&MakeEnvSet), "envs"_a, "tickSkip"_a = 8, "actionDelay"_a = 7, "saveRewards"_a = true, "ballPredTicks"_a = 0, "vizRewards"_a = false, "numThreads"_a = 0)
 		.def_prop_ro("tickSkip", [](PyEnvSet& e) { return e.config.tickSkip; })
 		.def_prop_ro("actionDelay", [](PyEnvSet& e) { return e.config.actionDelay; })
 		.def("reset", &EnvSet::Reset, nb::call_guard<nb::gil_scoped_release>())

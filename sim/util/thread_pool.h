@@ -115,7 +115,11 @@ namespace dp {
                             if (in_flight_tasks_.load(std::memory_order_acquire) == 0) {
                                 // in theory, only one thread will set this
                                 threads_complete_signal_.store(true, std::memory_order_release);
-                                threads_complete_signal_.notify_one();
+                                // notify_all, not notify_one: several threads can be in
+                                // wait_for_tasks() at once (the overlapped collector and the
+                                // learner's skill matches shared one pool), and waking only one
+                                // left the other asleep forever - training froze in an env step
+                                threads_complete_signal_.notify_all();
                             }
 
                         } while (!stop_tok.stop_requested());

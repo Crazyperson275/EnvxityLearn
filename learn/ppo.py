@@ -1,6 +1,7 @@
 import copy
 import math
 import os
+import threading
 from dataclasses import asdict, dataclass, field
 
 import torch
@@ -8,6 +9,13 @@ from torch import nn
 
 actionDisabledLogit = -1e10
 actionMinProb = 1e-11
+
+# Held while a CUDA graph is captured (GraphedActor) and around empty_cache() calls.
+# Captures run on both threads in overlap mode (opponent actors on the collector,
+# skill-match actors on the learner); torch.cuda.graph() itself does a device sync
+# + empty_cache() on entry, and freeing cached memory while another thread is
+# mid-capture is unsafe, so they must never interleave
+GRAPH_CAPTURE_LOCK = threading.RLock()
 
 activations = {"relu": nn.ReLU, "leakyRelu": nn.LeakyReLU, "sigmoid": nn.Sigmoid, "tanh": nn.Tanh, "gelu": nn.GELU}
 optims = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "adagrad": torch.optim.Adagrad, "rmsprop": torch.optim.RMSprop}
@@ -92,15 +100,13 @@ class PPOConfig:
     klEvalSamples: int = 100_000
 
     # Overlapped collect/learn (LearnerConfig.overlapCollectAndLearn) acts with a
-    # policy one update behind the one being trained. learn() then uses decoupled
-    # PPO (Hilton et al. 2021): the ratio and clip are centered on the current
-    # (pre-update) policy, and an importance weight current/behaviour corrects for
-    # the lag. That weight is truncated at this value to bound its variance (it sits
-    # near 1 at sane KL targets). Without the decoupling the clip region sits one
-    # update off, and Post-Update KL counts the lag on top of the update, so it
-    # reads high and the KL controller holds the LR below what the sequential
-    # loop would run at
-    staleISClip: float = 2.0
+    # policy up to one update behind the one being trained, and trains with the
+    # same objective as the sequential loop: ratio and clip against the stored
+    # behaviour log probs. That clip is what bounds stale data - with small
+    # iterations most samples come from episodes that started several updates
+    # earlier. (Decoupled PPO, centering the clip on the pre-update policy, was
+    # tried and removed: with one optimizer step per iteration its ratio is exactly
+    # 1, the clip never fires, and training collapsed)
 
 
 # LayerNorm that stays in fp16 under autocast. Autocast runs layer_norm in fp32, so
@@ -227,7 +233,9 @@ class PhaseTimer:
         self.throttle = throttle and self.enabled
         self.marks = []
         if self.enabled:
-            self.last = torch.cuda.Event(enable_timing=True)
+            # blocking: a throttled wait sleeps instead of spinning a core the
+            # collector's env thread pool needs
+            self.last = torch.cuda.Event(enable_timing=True, blocking=self.throttle)
             self.last.record()
 
     def mark(self, name):
@@ -235,7 +243,7 @@ class PhaseTimer:
             return
         if self.throttle:
             self.last.synchronize()
-        event = torch.cuda.Event(enable_timing=True)
+        event = torch.cuda.Event(enable_timing=True, blocking=self.throttle)
         event.record()
         self.marks.append((name, self.last, event))
         self.last = event
@@ -264,7 +272,7 @@ class GPURunAhead:
             return
         if self.prev is not None:
             self.prev.synchronize()
-        self.prev = torch.cuda.Event()
+        self.prev = torch.cuda.Event(blocking=True)  # Sleeps, see PhaseTimer
         self.prev.record()
 
 
@@ -417,28 +425,6 @@ class PPO:
                 out.append(self.values(part.float()))
             return torch.cat(out).float()
 
-    # Values plus the current policy's log probs of the taken actions, sharing one
-    # head pass per chunk: the "proximal" log probs decoupled PPO centers its clip on
-    # (see staleISClip). Same fp32 softmax as learn(), so with no lag they match the
-    # in-loop log probs of the first minibatch step
-    @torch.inference_mode()
-    def valuesAndLogProbsBatched(self, obs, masks, actions):
-        if len(obs) == 0:
-            empty = torch.zeros(0, device=self.device)
-            return empty, empty
-        cfg = self.cfg
-        values, logProbs = [], []
-        runAhead = GPURunAhead(self.throttleGPU)
-        for o, m, a in zip(obs.split(cfg.miniBatchSize), masks.split(cfg.miniBatchSize), actions.split(cfg.miniBatchSize)):
-            runAhead.tick()
-            with torch.autocast("cuda", enabled=self.useFP16):
-                headObs = self.head(o.float())
-                logits = self.models["policy"](headObs) / cfg.policyTemperature
-                values.append(self.models["critic"](headObs).flatten().float())
-            probs = torch.softmax(logits.float() + actionDisabledLogit * (~m), -1).clamp(actionMinProb, 1)
-            logProbs.append(probs.log().gather(-1, a.unsqueeze(-1)).flatten())
-        return torch.cat(values), torch.cat(logProbs)
-
     # exp: dict of device tensors (obs, masks, actions, logProbs, advantages, targetValues)
     def learn(self, exp, report, teacherPull=None, teacherWeight=0):
         cfg = self.cfg
@@ -454,21 +440,6 @@ class PPO:
         assert expSize >= cfg.batchSize, "Collected less experience than batchSize"
         numBatches = expSize // cfg.batchSize
 
-        # Decoupled PPO when the experience came from a lagged policy (see
-        # staleISClip): "refLogProbs" is what the ratio/clip and the KL stats are
-        # measured against, isWeight corrects behaviour -> current. Without
-        # proxLogProbs this is exactly the standard PPO path
-        decoupled = "proxLogProbs" in exp
-        refLogProbsAll = exp["proxLogProbs"] if decoupled else exp["logProbs"]
-        isWeightAll = None
-        if decoupled:
-            with torch.no_grad():
-                lag = exp["proxLogProbs"] - exp["logProbs"]
-                isWeightAll = torch.exp(lag)
-                report["Policy Lag KL"] = ((isWeightAll - 1) - lag).mean().item()
-                report["Stale IS Clip Fraction"] = (isWeightAll > cfg.staleISClip).float().mean().item()
-                isWeightAll = isWeightAll.clamp(max=cfg.staleISClip)
-
         for epoch in range(cfg.epochs):
             order = torch.randperm(expSize, device=self.device)
             # The last batch takes the leftover experience
@@ -482,7 +453,7 @@ class PPO:
                     advantages = exp["advantages"][mb]
                     if cfg.normalizeAdvantages:
                         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-                    oldLogProbs = refLogProbsAll[mb]
+                    oldLogProbs = exp["logProbs"][mb]
                     sizeRatio = len(mb) / len(batch)
                     timer.mark("Learn Gather")
 
@@ -513,8 +484,6 @@ class PPO:
                     ratio = torch.exp(logProbs - oldLogProbs)
                     clipped = ratio.clamp(1 - cfg.clipRange, 1 + cfg.clipRange)
                     surrogate = torch.min(ratio * advantages, clipped * advantages)
-                    if decoupled:
-                        surrogate = surrogate * isWeightAll[mb]
                     policyLoss = -surrogate.mean()
 
                     criticLoss = nn.functional.mse_loss(values.float(), exp["targetValues"][mb])
@@ -601,9 +570,7 @@ class PPO:
             probs = torch.softmax(logits.float() + actionDisabledLogit * (~masks), -1).clamp(actionMinProb, 1)
             logProbsAll = probs.log()
             logProbs = logProbsAll.gather(-1, exp["actions"][mb].unsqueeze(-1)).flatten()
-            # Against the pre-update policy when decoupled: the KL controller should
-            # see this update's size, not the collection lag on top of it
-            logRatio = logProbs - exp.get("proxLogProbs", exp["logProbs"])[mb]
+            logRatio = logProbs - exp["logProbs"][mb]
             ratio = torch.exp(logRatio)
             ent =-(logProbsAll * probs).sum(-1)
             if cfg.maskEntropy:
@@ -739,30 +706,30 @@ class GraphedActor:
         self.obs = torch.zeros(numPlayers, obsSize, device=dev)
         self.masks = torch.ones(numPlayers, numActions, dtype=torch.uint8, device=dev)
 
-        # Built under a non-default stream (the overlap collector's high-priority
-        # one): capture on that stream. Graph kernel nodes keep the priority of the
-        # stream they were captured on, NOT the one they're replayed on - captured on
-        # torch's normal-priority capture stream, the collector's replays waited out
-        # whole learner kernels (measured ~15-40ms per replay instead of 0.75ms on a
-        # WDDM GPU, which stalled collection for the entire learn phase)
+        # Captured on a PRIVATE stream with the current stream's priority. Graph
+        # kernel nodes keep the priority of the stream they were captured on, not
+        # the one they're replayed on, so the overlap collector's actors need its
+        # high priority at capture time (captured at normal priority, replays waited
+        # out whole learner kernels: ~15-40ms instead of 0.75ms on a WDDM GPU). It
+        # must not be the collector's stream itself: the learner thread enqueues
+        # weight publishes and cross-stream waits onto that stream, and work landing
+        # on a stream mid-capture gets captured instead of run - a learner wait on a
+        # captured event never completes, which froze training at its next sync
         cur = torch.cuda.current_stream()
-        captureStream = cur if cur != torch.cuda.default_stream() else None
-
-        # Warm up on a side stream before capturing, as torch asks
-        stream = captureStream if captureStream is not None else torch.cuda.Stream()
-        if stream != cur:
+        with GRAPH_CAPTURE_LOCK:
+            # Warm up on the same side stream before capturing, as torch asks
+            stream = torch.cuda.Stream(priority=cur.priority)
             stream.wait_stream(cur)
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                self.run()
-        if stream != cur:
-            cur.wait_stream(stream)
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    self.run()
 
-        self.graph = torch.cuda.CUDAGraph()
-        # thread_local: captures may run on the collector thread while the learner
-        # thread issues its own kernels (default "global" mode forbids that)
-        with torch.cuda.graph(self.graph, stream=captureStream, capture_error_mode="thread_local"):
-            self.actions, self.logProbs = self.run()
+            self.graph = torch.cuda.CUDAGraph()
+            # thread_local: captures may run on the collector thread while the
+            # learner thread issues its own kernels (default "global" mode forbids that)
+            with torch.cuda.graph(self.graph, stream=stream, capture_error_mode="thread_local"):
+                self.actions, self.logProbs = self.run()
+            cur.wait_stream(stream)
 
     def run(self):
         # fp16 matmuls, softmax still lands in fp32 (autocast promotes it), so the
