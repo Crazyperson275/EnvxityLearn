@@ -51,7 +51,9 @@ There is no pytest/unittest harness and no lint config. The `tests/` folder (sta
 
 - Rust equivalence tests: `cargo test --manifest-path sim/rocketsim/Cargo.toml`.
 - Estimator accuracy/speed: the TimeToPos benchmark above.
-- Consumption (value pass + GAE + PPO learn) equivalence/speed: `bench/consume_equiv.py` runs the real `Learner.consume()` on a synthetic main.py-shaped iteration. `--save out/consume_base.pt` records a reference, `--compare` checks post-step params/metrics against it; `--stock-ln` (autocast fp32 LayerNorm) and `--fp32` are the baselines/yardsticks. Run with the Python313 exe.
+- `AerialDistanceReward` unit tests (hand-built GameStates, no arena): `bench\build_aerial_test.bat`, then `out\aerial_distance_test.exe`. `bench\aerial_test_viz.py --launch` (Python313) replays them in RocketSimVis with a per-touch log; `--port 9274` when another process holds 9273 (RocketSimVis reads `RSVIS_PORT`).
+- Consumption (value pass + GAE + PPO learn) equivalence/speed: `bench/consume_equiv.py` runs the real `Learner.consume()` on a synthetic main.py-shaped iteration. `--save out/consume_base.pt` records a reference, `--compare` checks post-step params/metrics against it; `--stock-ln` (autocast fp32 LayerNorm) and `--fp32` are the baselines/yardsticks, `--optim muon` times the Muon optimizer. Run with the Python313 exe.
+- Muon optimizer: `bench/muon_check.py` (Python313) checks Newton-Schulz orthogonality, Muon/Adam param routing, the RMS-matched step size, GradScaler inf-skips and checkpoint loads (incl. Adam save -> Muon run).
 
 ## Architecture
 
@@ -64,6 +66,7 @@ There is no pytest/unittest harness and no lint config. The `tests/` folder (sta
 **Python side (`learn/`)**:
 - `learner.py` — `Learner`/`LearnerConfig`: the main loop (collect via `EnvSet` → GAE → PPO update), checkpointing, wandb metrics, optional overlapped collect/learn thread, render mode. `stepCallback` in `main.py` adds custom metrics from `envSet.getStats()`.
 - `ppo.py` — shared-head/policy/critic MLP (or attention) models, CUDA-graph inference, mixed precision. `entropy.py` / `kl.py` are adaptive controllers for entropy scale and KL-targeted LR; `rewardschedule.py` ramps reward weights over steps.
+- `muon.py` — `MuonAdamW`, selected per model with `ModelConfig.optim = "muon"` (settings in `PPOConfig.muon*`): one optimizer per model whose Muon groups hold the hidden 2D Linear weights and whose Adam groups hold the input layer, the logit/value heads, biases and LayerNorm (`PPO.muonLayerRoles` decides). The Muon step is RMS-matched to Adam (0.2·sqrt(max dim)), so it runs on policyLR/criticLR × `muonLRScale`. Changing `optim` on resume restarts that model's optimizer state instead of refusing the checkpoint.
 - `versions.py` / `opponents.py` — saved policy versions, Elo skill tracker, past-opponent games (orange side plays an old version), PFSP sampling, and external opponents loaded from other runs' `models.pt` (possibly other architectures/team sizes via obs adapters).
 - `distill.py` — transfer learning: a frozen teacher model (path in `cfg.transferFrom`, may be a different team size via `makeObsAdapter`) pre-trains the fresh student by distillation, then an optional KL "teacher pull" term is added during PPO. Ignored when resuming a checkpoint.
 

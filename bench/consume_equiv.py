@@ -93,6 +93,7 @@ def makeStub(cfg, ppo, teacherPull):
     stub.copyStream = torch.cuda.Stream()
     stub.teacherPull, stub.pullAnchor = teacherPull, 0
     stub.totalTimesteps = 2_000_000_000
+    stub.overlapped = False  # Sequential consume (no PhaseTimer throttling)
     return stub
 
 
@@ -149,6 +150,7 @@ def main():
     ap.add_argument("--no-teacher", action="store_true")
     ap.add_argument("--fp32", action="store_true", help="yardstick: full fp32 (useFP16 = False)")
     ap.add_argument("--stock-ln", action="store_true", help="baseline: autocast's fp32 LayerNorm (pre-HalfLayerNorm numerics)")
+    ap.add_argument("--optim", choices=["adam", "muon"], default="adam", help="optimizer for all three models")
     args = ap.parse_args()
     if args.stock_ln:
         import learn.ppo
@@ -157,6 +159,8 @@ def main():
     dev = torch.device("cuda")
     cfg = makeConfig(args.rows)
     cfg.ppo.useFP16 = not args.fp32
+    for modelCfg in (cfg.ppo.sharedHead, cfg.ppo.policy, cfg.ppo.critic):
+        modelCfg.optim = args.optim
     ppo = PPO(OBS, ACTIONS, cfg.ppo, dev)
     saved = torch.load(os.path.join(STUDENT, "models.pt"), map_location=dev, weights_only=False)
     for name, model in ppo.models.items():
@@ -193,7 +197,7 @@ def main():
     results = [runOnce(stub, state, exp, args.seed) for _ in range(args.runs)]
     peak = torch.cuda.max_memory_allocated() / 2**30
 
-    print(f"\nrows={args.rows} runs={args.runs} teacher={'on' if teacherPull else 'off'}  peak VRAM {peak:.2f} GiB")
+    print(f"\nrows={args.rows} runs={args.runs} teacher={'on' if teacherPull else 'off'} optim={args.optim}  peak VRAM {peak:.2f} GiB")
     print("Timing (median s):")
     print(f"  {'wall consume()':28s} {statistics.median(r[2] for r in results):.4f}")
     keys = sorted(k for k in results[0][1] if k.startswith(TIMING_PREFIXES))

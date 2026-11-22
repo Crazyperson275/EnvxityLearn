@@ -7,6 +7,8 @@ from dataclasses import asdict, dataclass, field
 import torch
 from torch import nn
 
+from .muon import MuonAdamW, applyMuonConfig, muonParamGroups
+
 actionDisabledLogit = -1e10
 actionMinProb = 1e-11
 
@@ -18,7 +20,9 @@ actionMinProb = 1e-11
 GRAPH_CAPTURE_LOCK = threading.RLock()
 
 activations = {"relu": nn.ReLU, "leakyRelu": nn.LeakyReLU, "sigmoid": nn.Sigmoid, "tanh": nn.Tanh, "gelu": nn.GELU}
-optims = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "adagrad": torch.optim.Adagrad, "rmsprop": torch.optim.RMSprop}
+# "muon": hidden 2D matrices on Muon, the rest on Adam, see learn/muon.py
+optims = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "adagrad": torch.optim.Adagrad,
+          "rmsprop": torch.optim.RMSprop, "muon": MuonAdamW}
 
 
 @dataclass
@@ -59,6 +63,24 @@ class PPOConfig:
     lrDecayStartSteps: int = 0
     lrDecaySteps: int = 0
     lrDecayFactor: float = 0.2
+
+    # Muon settings, used by models whose ModelConfig.optim is "muon". Kept out of
+    # ModelConfig so changing them on resume isn't an architecture mismatch.
+    # The Muon update is RMS-matched to Adam (0.2 * sqrt(max(rows, cols))), so it runs
+    # on policyLR/criticLR (with decay and the KL factor) times muonLRScale; the
+    # Adam half of the model (input layer, output heads, biases, LayerNorm) runs at
+    # the plain LR with the same settings as optim = "adam"
+    muonLRScale: float = 1.0
+    muonMomentum: float = 0.95
+    muonNesterov: bool = True
+    # Decoupled, as lr * muonLRScale * wd per step. Every Linear here feeds a
+    # LayerNorm, so the hidden weights are scale-invariant: decay mainly sets the
+    # long-run effective step size (smaller norms = bigger relative steps)
+    muonWeightDecay: float = 0.0
+    muonNSSteps: int = 5
+    muonNSCoeffs: str = "keller"  # "keller" (classic quintic) or "polar" (Polar Express)
+    # The input layer (obs -> first hidden) normally stays on Adam, like embeddings
+    muonInputLayer: bool = False
 
     # Scale of the normalized entropy, so it doesn't need changing when the action count changes
     entropyScale: float = 0.018
@@ -339,6 +361,8 @@ class PPO:
             total += count
             print(f'\t"{name}": {count:,}')
         print(f"\t[Total]: {total:,}")
+        for name, summary in sorted(self.optimSummary.items()):
+            print(f'\t"{name}" optimizer: {summary}')
 
     def setLearningRates(self, policyLR, criticLR, verbose=True):
         if verbose:
@@ -354,13 +378,36 @@ class PPO:
     def resetOptimizers(self):
         modelCfgs = {"sharedHead": self.cfg.sharedHead, "policy": self.cfg.policy, "critic": self.cfg.critic}
         self.optims = {}
+        self.optimSummary = {}
         for name, model in self.models.items():
             optimType = optims[modelCfgs[name].optim]
+            if optimType is MuonAdamW:
+                inputLayers, outputLayer = self.muonLayerRoles(name, model)
+                groups, self.optimSummary[name] = muonParamGroups(
+                    model, inputLayers, outputLayer, self.cfg.muonInputLayer)
+                self.optims[name] = MuonAdamW(groups)
+                applyMuonConfig(self.optims[name], self.cfg)
+                continue
             kwargs = {}
             if self.device.type == "cuda" and optimType in (torch.optim.Adam, torch.optim.AdamW):
                 kwargs["fused"] = True  # Same optimizer math in one kernel
             self.optims[name] = optimType(model.parameters(), **kwargs)
         self.setLearningRates(self.cfg.policyLR, self.cfg.criticLR)
+
+    # Which Linears of a model see the raw obs (input layers) and which one produces
+    # the logits/value (output layer) - Muon leaves both to Adam. Also tags the
+    # attention blocks' fused K|V weight so Muon orthogonalizes K and V separately
+    def muonLayerRoles(self, name, model):
+        linears = [m for m in model.modules() if isinstance(m, nn.Linear)]
+        outputLayer = linears[-1] if name in ("policy", "critic") else None
+        if self.cfg.attention:
+            encoder = model[0]
+            for block in encoder.blocks:
+                block.keyValue.weight._muonSplit = 2
+            return [encoder.queryEmbed[0], encoder.tokenEmbed[0]], outputLayer
+        if name == "sharedHead" or "sharedHead" not in self.models:
+            return [linears[0]], outputLayer
+        return [], outputLayer
 
     # Called once per iteration; clamps to [0, 1] so pre-start runs at full LR
     # and past-the-end holds the decayed LR. lrFactor (the KL controller's output)
@@ -536,7 +583,11 @@ class PPO:
             report["Teacher Pull Loss"] = (sums["pull"] / numMinibatches).item()
         magnitudeNames = {"policy": "Policy", "critic": "Critic", "sharedHead": "Shared Head"}
         for name, model in self.models.items():
-            report[magnitudeNames[name] + " Update Magnitude"] = (paramVec(model) - before[name]).norm().item()
+            delta = (paramVec(model) - before[name]).norm()
+            report[magnitudeNames[name] + " Update Magnitude"] = delta.item()
+            # Per-element RMS: comparable across optimizers and model sizes (an RMS-matched
+            # Muon step and a typical Adam step both sit near 0.2 * LR)
+            report[magnitudeNames[name] + " Update RMS"] = (delta / math.sqrt(before[name].numel())).item()
         timer.mark("Learn Snapshot")
 
         # Grad norms (pre-clip) and whether any step saw non-finite grads (GradScaler
@@ -607,7 +658,11 @@ class PPO:
     def loadState(self, state):
         configs = {name: asdict(getattr(self.cfg, name)) for name in self.models}
         attention = self.attentionConfig()
-        if state["configs"] != configs or state.get("attention", attention) != attention:
+        # The optimizer isn't architecture: switching it on resume restarts that
+        # model's optimizer state below instead of refusing the save
+        def arch(cfgs):
+            return {name: {k: v for k, v in c.items() if k != "optim"} for name, c in cfgs.items()}
+        if arch(state["configs"]) != arch(configs) or state.get("attention", attention) != attention:
             raise RuntimeError(f"Save has different model settings\nSave: {state['configs']} {state.get('attention')}\nNow: {configs} {attention}")
         # policyTemperature is static config (never mutated at runtime), so the
         # config wins over the save's value - but silently changing the acting
@@ -620,7 +675,26 @@ class PPO:
         for name, model in self.models.items():
             model.load_state_dict(state["models"][name])
         for name, optim in self.optims.items():
-            optim.load_state_dict(state["optims"][name])
+            savedOptim = state["configs"][name].get("optim", "adam")
+            if savedOptim != configs[name]["optim"]:
+                print(f'PPOLearner: "{name}" was saved with optim "{savedOptim}", now '
+                      f'"{configs[name]["optim"]}" - starting its optimizer state fresh')
+                continue
+            try:
+                optim.load_state_dict(state["optims"][name])
+            except ValueError as e:
+                # Same optimizer, different param grouping (e.g. muonInputLayer toggled)
+                print(f'PPOLearner: "{name}" optimizer state doesn\'t fit ({e}), starting it fresh')
+                self.optims[name] = None
+                continue
+            if isinstance(optim, MuonAdamW):
+                applyMuonConfig(optim, self.cfg)  # The config wins over the saved group options
+        if any(optim is None for optim in self.optims.values()):
+            # A failed load_state_dict may have left that optimizer half-written:
+            # rebuild only those from scratch, keep the loaded ones
+            loaded = {name: optim for name, optim in self.optims.items() if optim is not None}
+            self.resetOptimizers()
+            self.optims.update(loaded)
         if self.useFP16 and isinstance(state.get("scaler"), dict):
             # Older fp32 checkpoints have no scaler state, it re-calibrates in a few steps
             self.scaler.load_state_dict(state["scaler"])
@@ -738,7 +812,12 @@ class GraphedActor:
             actions, logProbs = self.ppo.act(self.obs, self.masks.bool())
         return actions.int(), logProbs
 
-    def __call__(self, obs, masks):
+    # launch() queues the upload, replay and download on the current stream without
+    # waiting; fetch() reads the results once the caller has synchronized that
+    # stream. Lets several actors share one sync (LearnerConfig.batchActorSync).
+    # The host buffers are per actor, so launches of different actors don't clash,
+    # but an actor must be fetched before it's launched again
+    def launch(self, obs, masks):
         self.hostObs.numpy()[:] = obs
         self.hostMasks.numpy()[:] = masks
         self.obs.copy_(self.hostObs, non_blocking=True)
@@ -747,5 +826,11 @@ class GraphedActor:
         self.hostActions.copy_(self.actions, non_blocking=True)
         if self.logProbs is not None:
             self.hostLogProbs.copy_(self.logProbs, non_blocking=True)
-        torch.cuda.current_stream().synchronize()
+
+    def fetch(self):
         return self.hostActions.numpy().copy(), self.hostLogProbs.numpy().copy() if self.logProbs is not None else None
+
+    def __call__(self, obs, masks):
+        self.launch(obs, masks)
+        torch.cuda.current_stream().synchronize()
+        return self.fetch()

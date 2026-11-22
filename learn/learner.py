@@ -25,7 +25,7 @@ from .entropy import EntropyController, EntropyControllerConfig
 from .kl import KLController, KLControllerConfig
 from .metrics import Report, Wandb
 from .opponents import PFSPConfig, PastOpponentManager, StaticPolicy
-from .ppo import GRAPH_CAPTURE_LOCK, PPO, PPOConfig, PhaseTimer, makeActorFor, policyProbs
+from .ppo import GRAPH_CAPTURE_LOCK, PPO, GraphedActor, PPOConfig, PhaseTimer, makeActorFor, policyProbs
 from .rewardschedule import RewardScheduler
 from .distill import (TRANSFER_PULL_FREE_WEIGHT, TeacherPull, loadTeacher, makeObsAdapter,
                       runDistillation, transferPullWeightAt)
@@ -163,6 +163,11 @@ class LearnerConfig:
     # "Debug/Behaviour LogProb Err". 0 = off
     checkBehaviourLogProbs: int = 0
 
+    # Queue the main actor's and every past-opponent actor's CUDA graph replay back
+    # to back and sync the GPU once per pass, instead of a full round trip per actor
+    # (with 4 opponents that was 5 syncs per pass, each waiting behind learner work)
+    batchActorSync: bool = True
+
     # Watchdog: if no iteration finishes for this many seconds, every thread's
     # Python stack is printed to stderr (repeating at the same interval), so a hang
     # shows where each thread is stuck instead of a silent freeze. Training keeps
@@ -286,8 +291,11 @@ displayRows = [
     "-KL LR Factor",
     "",
     "Policy Update Magnitude",
+    "-Policy Update RMS",
     "Critic Update Magnitude",
+    "-Critic Update RMS",
     "Shared Head Update Magnitude",
+    "-Shared Head Update RMS",
     "",
     "Collection Steps/Second",
     "Consumption Steps/Second",
@@ -297,7 +305,16 @@ displayRows = [
     "",
     "Collection Time",
     "-Inference Time",
+    "--Timing/Collect Main Infer",
+    "--Timing/Collect Opp Infer",
     "-Env Step Time",
+    "--Timing/Collect Reset",
+    "--Timing/Collect Second Half",
+    "-Timing/Collect Obs Copy",
+    "-Timing/Collect Callbacks",
+    "-Timing/Collect Bookkeeping",
+    "-Timing/Collect Opp Refresh",
+    "-Timing/Take Episodes",
     "Consumption Time",
     "-GAE Time",
     "-PPO Learn Time",
@@ -508,7 +525,10 @@ class Learner:
         actor = actor if actor is not None else self.actor
         actorModels = actorModels if actorModels is not None else self.ppo.models
         checkEvery = cfg.checkBehaviourLogProbs
-        inferTime = envTime = 0
+        batched = cfg.batchActorSync and isinstance(actor, GraphedActor)
+        # Per-phase wall times (Timing/Collect ...), see displayRows
+        tm = dict.fromkeys(("Reset", "Obs Copy", "Main Infer", "Opp Infer", "Second Half",
+                            "Callbacks", "Bookkeeping", "Opp Refresh"), 0.0)
         completed = numSteps = 0
 
         while completed < cfg.ppo.timestepsPerIteration:
@@ -518,15 +538,17 @@ class Learner:
             # A new past-opponent version needs a CUDA graph capture, which must not
             # race this thread's own replays - rebuild between passes, on this thread
             if self.opponents is not None and self.opponents.refreshDue:
+                t = time.perf_counter()
                 self.opponents.refreshDue = False
                 # Under the collector's stream, so the new graphs take its priority
                 # (they're captured on a private stream, see GraphedActor)
                 with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
                     self.opponents.refresh(report)
+                tm["Opp Refresh"] += time.perf_counter() - t
 
-            t = time.perf_counter()
+            t0 = time.perf_counter()
             envSet.reset()
-            envTime += time.perf_counter() - t
+            t1 = time.perf_counter()
 
             # Finiteness is checked in C++ while the obs are built (obsFinite), the
             # old np.isfinite scan over the whole obs buffer was ~0.2ms per pass
@@ -536,8 +558,11 @@ class Learner:
             masks = envSet.actionMasks.copy()
 
             envSet.stepFirstHalf()
+            t2 = time.perf_counter()
+            tm["Reset"] += t1 - t0
+            tm["Obs Copy"] += t2 - t1
 
-            t = time.perf_counter()
+            groups = self.opponents.groups if self.opponents is not None else ()
             # On the collector's own stream in overlap mode, so replays never queue
             # behind the learner's kernels on the default stream
             streamCtx = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
@@ -546,23 +571,43 @@ class Learner:
                 # stream; the lock keeps its copies from interleaving with this
                 # replay's launches, so a pass never runs on a half-copied weight set
                 with actorLock if actorLock is not None else contextlib.nullcontext():
-                    actions, logProbs = actor(obs, masks)
+                    if batched:
+                        # Every graphed actor's replay queued back to back, then ONE
+                        # sync: a round trip per actor each waited out whatever
+                        # learner kernel was running (cfg.batchActorSync)
+                        actor.launch(obs, masks)
+                        launched = [g for g in groups if isinstance(g.actor, GraphedActor)]
+                        for g in launched:
+                            g.actor.launch(obs[g.playerIdx], masks[g.playerIdx])
+                        torch.cuda.current_stream().synchronize()
+                        actions, logProbs = actor.fetch()
+                    else:
+                        actions, logProbs = actor(obs, masks)
+                        launched = ()
+                    t3 = time.perf_counter()
                     # Still under the lock: no publish can land between the replay
                     # and the re-derivation, so both see the same weights
                     if checkEvery > 0 and numSteps % checkEvery == 0:
                         self._checkBehaviourLogProbs(report, actorModels, obs, masks, actions, logProbs)
-                if self.opponents is not None and self.opponents.groups:
+                if groups:
                     # Orange players in past-opponent games act with their group's version
-                    for group in self.opponents.groups:
-                        oppIdx = group.playerIdx
-                        oppActions, oppLogProbs = group.actor(obs[oppIdx], masks[oppIdx])
+                    for g in groups:
+                        oppIdx = g.playerIdx
+                        if g in launched:
+                            oppActions, oppLogProbs = g.actor.fetch()
+                        else:
+                            oppActions, oppLogProbs = g.actor(obs[oppIdx], masks[oppIdx])
+                        if checkEvery > 0 and numSteps % checkEvery == 0:
+                            self._checkOpponentLogProbs(report, g, obs[oppIdx], masks[oppIdx], oppActions, oppLogProbs)
                         actions[oppIdx] = oppActions
                         logProbs[oppIdx] = oppLogProbs
-            inferTime += time.perf_counter() - t
+            t4 = time.perf_counter()
+            tm["Main Infer"] += t3 - t2
+            tm["Opp Infer"] += t4 - t3
 
-            t = time.perf_counter()
             envSet.stepSecondHalf(actions)
-            envTime += time.perf_counter() - t
+            t5 = time.perf_counter()
+            tm["Second Half"] += t5 - t4
 
             # Truncate first episodes at their staggered phases (writes through the
             # C++ view, so reset() re-randomizes the arena on the next loop pass)
@@ -578,6 +623,8 @@ class Learner:
                 self.stepCallback(envSet, report)
             if cfg.addRewardsToMetrics and self.collectRng.integers(cfg.rewardSampleRandInterval) == 0:
                 self.addRewardMetrics(report)
+            t6 = time.perf_counter()
+            tm["Callbacks"] += t6 - t5
 
             terminals = envSet.terminals[self.playerGame].astype(np.int8)
             self.epLen += 1
@@ -605,9 +652,13 @@ class Learner:
             steps["rewards"].append(envSet.rewards.copy())
             steps["terminals"].append(terminals)
             numSteps += 1
+            tm["Bookkeeping"] += time.perf_counter() - t6
 
-        report["Inference Time"] = inferTime
-        report["Env Step Time"] = envTime
+        # Same meaning as before the per-phase split: actor calls / env calls
+        report["Inference Time"] = tm["Main Infer"] + tm["Opp Infer"]
+        report["Env Step Time"] = tm["Reset"] + tm["Second Half"]
+        for name, val in tm.items():
+            report["Timing/Collect " + name] = val
         return numSteps * int(self.trainMask.sum())
 
     # LearnerConfig.checkBehaviourLogProbs: the log probs the actor stored must be
@@ -627,6 +678,27 @@ class Learner:
         report.addAvg("Debug/Behaviour LogProb Err", float(err.mean()))
         if not np.isfinite(err).all() or err.max() > 0.05 or err.mean() > 5e-3:
             raise RuntimeError(f"Stored behaviour log probs don't match the acting weights: "
+                               f"mean |err| {err.mean():.3g}, max {err.max():.3g}")
+
+    # Same check for a past-opponent group's graphed actor: each actor must get back
+    # its own results (the batched launch/fetch in collect()). Externals behind an
+    # obs adapter aren't GraphedActors over raw obs, so they're skipped
+    @torch.no_grad()
+    def _checkOpponentLogProbs(self, report, group, obs, masks, actions, logProbs):
+        policy = getattr(group.actor, "ppo", None)
+        if not isinstance(group.actor, GraphedActor) or not isinstance(policy, StaticPolicy) or logProbs is None:
+            return
+        rows = self.collectRng.choice(len(obs), size=min(64, len(obs)), replace=False)
+        dev = self.device
+        with torch.autocast("cuda", enabled=policy.useFP16 and dev.type == "cuda"):
+            probs = policyProbs(policy.models, torch.from_numpy(obs[rows]).to(dev),
+                                torch.from_numpy(masks[rows]).to(dev).bool(), policy.temperature)
+        taken = torch.from_numpy(actions[rows].astype(np.int64)).to(dev).unsqueeze(-1)
+        ref = probs.float().log().gather(-1, taken).flatten().cpu().numpy()
+        err = np.abs(ref - logProbs[rows])
+        report.addAvg("Debug/Opponent LogProb Err", float(err.mean()))
+        if not np.isfinite(err).all() or err.max() > 0.05 or err.mean() > 5e-3:
+            raise RuntimeError(f"Opponent {group.id} log probs don't match its weights: "
                                f"mean |err| {err.mean():.3g}, max {err.max():.3g}")
 
     def addRewardMetrics(self, report):
@@ -880,7 +952,9 @@ class Learner:
 
         collectStart = time.perf_counter()
         stepsCollected = self.collect(report)
+        t = time.perf_counter()
         exp = self.takeEpisodes()
+        report["Timing/Take Episodes"] = time.perf_counter() - t
         collectionTime = time.perf_counter() - collectStart
 
         self.consume(exp, report)
@@ -1030,7 +1104,9 @@ class Learner:
                     stepsCollected = self.collect(colReport, actor, collectorStream, stopEvent, actorLock, snapModels)
                     if stepsCollected == 0:
                         break
+                    tTake = time.perf_counter()
                     exp = self.takeEpisodes()
+                    colReport["Timing/Take Episodes"] = time.perf_counter() - tTake
                     colReport["Collection Time"] = time.perf_counter() - t
                     while not stopEvent.is_set():
                         try:

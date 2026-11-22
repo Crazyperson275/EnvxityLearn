@@ -679,8 +679,8 @@ def run_socket_thread(port):
 
 def main():
     #cmd_args = arg_parser.parse_args()
-    port = 9273
-    
+    port = int(os.environ.get("RSVIS_PORT", 9273))  # Override to run next to another sender/vis
+
     print("Starting RocketSimVis...")
 
     print("Starting socket thread...")

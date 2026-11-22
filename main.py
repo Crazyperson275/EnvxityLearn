@@ -22,13 +22,14 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=1), 0, 1), 0.5),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 0, 1), 0.5),
+        #(sim.ZeroSumReward(sim.AerialDistanceReward(250, 500, minSeparation=0.0), 1, 1), 1),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
-        #(sim.WavedashReward(), 100),
+        (sim.WavedashReward(), 20),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -36,7 +37,7 @@ def makeEnv(idx):
 
         #Goal
         #(sim.VelocityBallToGoalReward(), 3.5 ),
-        #(sim.GoalReward(), 250),
+        (sim.GoalReward(), 250),
     ]
 
     env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition(), sim.TimeoutCondition(300)]
@@ -112,6 +113,23 @@ def main():
     cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024]  # Must leave blank if attention
     cfg.ppo.policy.layerSizes = [1024, 512]
     cfg.ppo.critic.layerSizes = [1024, 1024]
+
+    # Muon (learn/muon.py): the hidden 1024-wide matrices get orthogonalized momentum
+    # updates; the input layer, the logit/value heads, biases and LayerNorm stay on
+    # Adam. The Muon step is RMS-matched to Adam, so policyLR/criticLR, their decay and
+    # the KL controller carry over; muonLRScale multiplies the Muon half only (the
+    # knob to sweep: 1, 2, 4 - RL results credit Muon with tolerating bigger steps).
+    # Compare "... Update RMS" and "Post-Update KL" against an Adam run; kl.enabled
+    # below can calibrate the LR automatically. Set optim = "adam" to go back.
+    # First-20-iteration smoke runs (fresh model, LR 1.5e-4): at 1.0 Post-Update KL ran
+    # ~4x under Adam's and explained variance 0.34 vs Adam's 0.55; at 2.0 explained
+    # variance matched Adam (0.54) with lower, steadier KL/clip fraction than Adam
+    # (clip fraction <= 1% vs Adam's ~20% early)
+    for modelCfg in (cfg.ppo.sharedHead, cfg.ppo.policy, cfg.ppo.critic):
+        modelCfg.optim = "muon"
+    cfg.ppo.muonLRScale = 2.0
+    cfg.ppo.muonMomentum = 0.95
+    cfg.ppo.muonWeightDecay = 0.0  # Matches the Adam baseline (no decay)
 
     cfg.ppo.useTF32 = False
     cfg.ppo.useFP16 = True
@@ -200,7 +218,7 @@ def main():
     # folder) - use frozen checkpoints, not a folder an active run is still writing.
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
-    cfg.externalOpponents = []
+    cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/1s 26b"]
     cfg.pfsp.externalFloor = 0.00
 
     cfg.overlapCollectAndLearn = True
