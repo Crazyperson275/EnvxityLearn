@@ -236,16 +236,17 @@ class PolicyVersions:
                 actions[idx] = actor(sideObs, sideMasks)[0]
             envSet.stepSecondHalf(actions)
 
-            # getStats allocates ~20 arrays per call; only pay it on the rare
-            # passes where a goal actually ended a game (the same lazy pattern as
-            # recordOutcomes). GoalScoreCondition is the skill envs' only
-            # non-truncation terminal (skillMakeEnv above; its timeouts end games
-            # as terminal 2), so terminal==1 rows are precisely the goalScored
-            # games - keep that in sync if the terminal list ever grows
-            if np.any(envSet.terminals == 1):
-                stats = envSet.getStats()
-                for g in np.flatnonzero(stats["goalScored"]):
-                    ballY = stats["ballPos"][g, 1]
+            # Only read the ball on the rare passes where a goal actually ended a
+            # game (the same lazy pattern as recordOutcomes). GoalScoreCondition
+            # is the skill envs' only non-truncation terminal (skillMakeEnv above;
+            # its timeouts end games as terminal 2), so terminal==1 rows are
+            # precisely the goalScored games - keep that in sync if the terminal
+            # list ever grows
+            goals = np.flatnonzero(envSet.terminals == 1)
+            if len(goals):
+                ballPos = envSet.getBallPos()
+                for g in goals:
+                    ballY = ballPos[g, 1]
                     concededTeam = 0 if ballY < 0 else 1
                     mode = self.gameModes[g]
                     if concededTeam != newTeam:

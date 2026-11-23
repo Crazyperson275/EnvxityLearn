@@ -127,6 +127,17 @@ nb::dict GetStats(PyEnvSet& e) {
 	return d;
 }
 
+// Just getStats()["ballPos"] (numGames, 3), for the per-step outcome checks that
+// only need which goal the ball ended in
+Array<float> GetBallPos(PyEnvSet& e) {
+	size_t numGames = e.arenas.size();
+	std::vector<float> ballPos(numGames * 3);
+	for (size_t i = 0; i < numGames; i++)
+		for (int k = 0; k < 3; k++)
+			ballPos[i * 3 + k] = e.state.gameStates[i].ball.pos[k];
+	return ToArray(std::move(ballPos), { numGames, 3 });
+}
+
 nb::list VecToList(const Vec& vec) {
 	nb::list list;
 	list.append(vec.x);
@@ -434,6 +445,7 @@ NB_MODULE(_sim, m) {
 			return View(e.state.arenaPlayerStartIdx, { e.state.arenaPlayerStartIdx.size() });
 		}, nb::rv_policy::reference_internal)
 		.def("getStats", &GetStats)
+		.def("getBallPos", &GetBallPos)
 		.def("getLastRewards", &GetLastRewards)
 		.def("getRewardViz", &GetRewardViz, "gameIdx"_a = 0)
 		.def("getRenderState", &GetRenderState, "gameIdx"_a = 0)

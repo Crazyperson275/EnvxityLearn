@@ -29,7 +29,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
-        #(sim.WavedashReward(), 20),
+        (sim.WavedashReward(), 50),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -79,17 +79,20 @@ def stepCallback(envSet, report):
 def main():
     cfg = LearnerConfig()
     cfg.numGames = numGames
-    cfg.tickSkip = 8
+    cfg.tickSkip = 4
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 5_00_000
+    ts_itr = 1_00_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
     #cfg.ppo.miniBatchSize = cfg.ppo.timestepsPerIteration // 2  # Lower this if too much VRAM is used
     cfg.ppo.miniBatchSize = 25_000
     cfg.ppo.epochs = 1
+    # Samples for the Post-Update KL/Clip/Entropy metrics (default 100k); only the
+    # KL controller reads them (off below), so 25k just saves a forward pass
+    cfg.ppo.klEvalSamples = 25_000
 
     cfg.tsPerSave = 10_000_000
     cfg.checkpointsToKeep = 50
@@ -110,8 +113,8 @@ def main():
     # Last run averaged |adv| = 0.23, this centers it to ~0.8 and mean-centers each batch
     cfg.ppo.normalizeAdvantages = True
 
-    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024]  # Must leave blank if attention
-    cfg.ppo.policy.layerSizes = [1024, 512]
+    cfg.ppo.sharedHead.layerSizes = [2048, 1024, 1024]  # Must leave blank if attention
+    cfg.ppo.policy.layerSizes = [1024, 1024]
     cfg.ppo.critic.layerSizes = [1024, 1024]
 
     # Muon (learn/muon.py): the hidden 1024-wide matrices get orthogonalized momentum
@@ -127,7 +130,7 @@ def main():
     # (clip fraction <= 1% vs Adam's ~20% early)
     for modelCfg in (cfg.ppo.sharedHead, cfg.ppo.policy, cfg.ppo.critic):
         modelCfg.optim = "muon"
-    cfg.ppo.muonLRScale = 2.0
+    cfg.ppo.muonLRScale = 1.0
     cfg.ppo.muonMomentum = 0.95
     cfg.ppo.muonWeightDecay = 0.0  # Matches the Adam baseline (no decay)
 
@@ -139,7 +142,7 @@ def main():
     # the floor down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
     ent.enabled = True
-    ent.floorMode = True
+    ent.floorMode = False
     ent.targetStart = 0.5
     ent.targetEnd = 0.5
 
@@ -148,7 +151,7 @@ def main():
     # Early stop: saves and quits once the smoothed skill-tracker Elo hasn't beaten its
     # best by minDelta for patienceSteps. Each new best is copied to checkpoints/best.
     # A stopped run stops again on resume: raise patienceSteps or set resetOnStart
-    cfg.earlyStop.enabled = False
+    cfg.earlyStop.enabled = True
     cfg.earlyStop.patienceSteps = 7_000_000_000
     cfg.earlyStop.minDelta = 10.0
 
@@ -171,7 +174,7 @@ def main():
     # too (this 1v1 model teaching the 2v2 student): the teacher watches a projected
     # obs - itself + the opponent nearest the ball - so its 1s habits become the
     # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
-    cfg.transferFrom = r""
+    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/other models/1s 26b"
     cfg.transferDistillSteps = 50_000_000          # total env steps of distillation
     cfg.transferDistillPhaseSteps = 1_000_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
@@ -191,14 +194,14 @@ def main():
     #             lower the weights; if the model drifts off the teacher too fast,
     #             raise them. A permanent pull also suppresses measured KL, so the
     #             KL controller may hold LR high - lower klTarget if it pins
-    cfg.transferPullWeight = .0
+    cfg.transferPullWeight = .2
     cfg.transferPullEndWeight = 0
-    cfg.transferPullSteps = 7_000_000_000           # fade length (only used when end < start)
+    cfg.transferPullSteps = 5_000_000_000           # fade length (only used when end < start)
 
     # 10% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~5%
-    cfg.pastOpponentChance = 0.2
+    cfg.pastOpponentChance = 0.1
     cfg.tsPerVersion = 50_000_000
     cfg.maxOldVersions = 32
     # Full pool: drop the version the agent beats most (not the oldest)
@@ -231,10 +234,10 @@ def main():
     # logs the phase under Exploiter/ keys, checkpoints/exploiters/phases.jsonl
     # every finished phase. 'Q' mid-phase saves the phase progress, the next start
     # resumes it
-    cfg.exploiter.enabled = False
-    cfg.exploiter.everySteps = 1_000_000_000
-    cfg.exploiter.minSteps = 50_000_000
-    cfg.exploiter.maxSteps = 500_000_000
+    cfg.exploiter.enabled = True
+    cfg.exploiter.everySteps = 5_000_000_000
+    cfg.exploiter.minSteps = 200_000_000
+    cfg.exploiter.maxSteps = 1_500_000_000
     cfg.exploiter.targetWinRate = 0.7
     cfg.exploiter.publishMinWinRate = 0.6  # A timed-out exploiter below this is dropped
     cfg.exploiter.maxInPool = 8  # Published exploiters kept in the pool (the most-beaten one retires)
@@ -256,7 +259,7 @@ def main():
     }
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = True
+    cfg.renderMode = False
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

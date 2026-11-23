@@ -297,46 +297,20 @@ displayRows = [
     "Explained Variance",
     "GAE Gamma",
     "Policy LR",
-    "-LR Decay Factor",
-    "-KL LR Factor",
     "",
-    "Policy Update Magnitude",
-    "-Policy Update RMS",
-    "Critic Update Magnitude",
-    "-Critic Update RMS",
-    "Shared Head Update Magnitude",
-    "-Shared Head Update RMS",
-    "",
-    "Collection Steps/Second",
-    "Consumption Steps/Second",
     "Overall Steps/Second",
-    "-Timing/Learner Idle",
-    "-Timing/Collector Idle",
+    "-Collection Steps/Second",
+    "-Consumption Steps/Second",
     "",
-    "Collection Time",
-    "-Inference Time",
-    "--Timing/Collect Main Infer",
-    "--Timing/Collect Opp Infer",
-    "-Env Step Time",
-    "--Timing/Collect Reset",
-    "--Timing/Collect Second Half",
-    "-Timing/Collect Obs Copy",
-    "-Timing/Collect Callbacks",
-    "-Timing/Collect Bookkeeping",
-    "-Timing/Collect Opp Refresh",
-    "-Timing/Take Episodes",
-    "Consumption Time",
-    "-GAE Time",
-    "-PPO Learn Time",
-    "",
-    "Collected Timesteps",
     "Total Timesteps",
     "Total Iterations",
     "Opponent Versions",
     "Opponent Win Rate",
     "Opponent Exploiter Games",
+    "Steps Until Exploiter",
     "Exploiter/Phase",
     "-Exploiter/Timesteps",
+    "-Exploiter/Steps Until Timeout",
     "-Exploiter/Win Rate",
     "-Exploiter/Decisive Fraction",
     "-Exploiter/Games",
@@ -562,7 +536,7 @@ class Learner:
         actorModels = actorModels if actorModels is not None else self.ppo.models
         checkEvery = cfg.checkBehaviourLogProbs
         batched = cfg.batchActorSync and isinstance(actor, GraphedActor)
-        # Per-phase wall times (Timing/Collect ...), see displayRows
+        # Per-phase wall times (Timing/Collect ...), sent to wandb only
         tm = dict.fromkeys(("Reset", "Obs Copy", "Main Infer", "Opp Infer", "Second Half",
                             "Callbacks", "Bookkeeping", "Opp Refresh"), 0.0)
         completed = numSteps = 0
@@ -999,7 +973,7 @@ class Learner:
         if self.klController:
             self.klController.onIteration(report)
         if self.exploiter is not None:
-            self.exploiter.onMainIteration(self.totalTimesteps, prevTimesteps)
+            self.exploiter.onMainIteration(report, self.totalTimesteps, prevTimesteps)
         return prevTimesteps
 
     def iteration(self):

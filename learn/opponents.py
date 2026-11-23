@@ -381,7 +381,7 @@ class PastOpponentManager:
     # exact EMA/cumulative rule the regular versions use
     def recordOutcomes(self, envSet, report):
         byId = {v["id"]: v for v in self.versions.versions} if self.versions else {}
-        stats = None
+        ballPos = None
         for g in self.groups:
             version = byId.get(g.id)
             if version is None:
@@ -389,9 +389,9 @@ class PastOpponentManager:
             ended = g.gameIdx[envSet.terminals[g.gameIdx] == 1]
             if not len(ended):
                 continue
-            if stats is None:  # Only paid on the rare steps where a game ended
-                stats = envSet.getStats()
-            won = stats["ballPos"][ended, 1] >= 0  # Ball in orange's goal = the version conceded
+            if ballPos is None:  # Only paid on the rare steps where a game ended
+                ballPos = envSet.getBallPos()
+            won = ballPos[ended, 1] >= 0  # Ball in orange's goal = the version conceded
             winRate = version["winRate"]
             ema = self.pfsp.ema
             if version.get("exploiter"):
