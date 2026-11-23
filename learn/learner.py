@@ -15,6 +15,7 @@ import time
 import traceback
 import zipfile
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -22,6 +23,7 @@ import torch
 import sim
 from .earlystop import EarlyStopConfig, EarlyStopper, poolFingerprint
 from .entropy import EntropyController, EntropyControllerConfig
+from .exploiter import ExploiterConfig, ExploiterPhase
 from .kl import KLController, KLControllerConfig
 from .metrics import Report, Wandb
 from .opponents import PFSPConfig, PastOpponentManager, StaticPolicy
@@ -139,6 +141,14 @@ class LearnerConfig:
     # pastOpponentChance > 0; with externals configured, the opponent pool is
     # non-empty from the first iteration of a fresh run
     externalOpponents: list = field(default_factory=list)
+
+    # AlphaStar-style main exploiter phases (see ExploiterConfig): every
+    # exploiter.everySteps, main training pauses while the live model, starting
+    # from the main weights, trains to beat a frozen copy of the main agent; a
+    # strong enough result is published to <checkpointFolder>/exploiters/ and
+    # joins the past-opponent pool (pfsp.exploiterFloor), then the main state is
+    # restored exactly. Needs pastOpponentChance > 0
+    exploiter: ExploiterConfig = field(default_factory=ExploiterConfig)
 
     # Truncates every game's first episode at a random step when a fresh EnvSet is
     # made, spreading episode phases (all arenas start synchronized and near-constant
@@ -324,6 +334,12 @@ displayRows = [
     "Total Iterations",
     "Opponent Versions",
     "Opponent Win Rate",
+    "Opponent Exploiter Games",
+    "Exploiter/Phase",
+    "-Exploiter/Timesteps",
+    "-Exploiter/Win Rate",
+    "-Exploiter/Decisive Fraction",
+    "-Exploiter/Games",
     "EarlyStop/Steps Since Best",
     "-EarlyStop/2v2 Smoothed",
     "-EarlyStop/2v2 Best",
@@ -345,6 +361,7 @@ class Learner:
             cfg.pastOpponentChance = 0
             cfg.externalOpponents = []
             cfg.earlyStop.enabled = False
+            cfg.exploiter.enabled = False
 
         sim.init(cfg.collisionMeshesPath, silent=True)
 
@@ -370,6 +387,15 @@ class Learner:
         self.ppo = PPO(
             self.envSet.obsSize, self.envSet.numActions, cfg.ppo, self.device, self.envSet.obsQuerySize, self.envSet.obsTokenSize)
         assert cfg.ppo.batchSize <= cfg.ppo.timestepsPerIteration, "batchSize can't be bigger than timestepsPerIteration"
+
+        if cfg.exploiter.enabled:
+            if cfg.pastOpponentChance <= 0:
+                raise ValueError("cfg.exploiter needs cfg.pastOpponentChance > 0: the main agent meets "
+                                 "the published exploiters in the past-opponent games")
+            assert cfg.checkpointFolder, "cfg.exploiter needs a checkpoint folder"
+            if not cfg.pfsp.enabled:
+                print("Learner: WARNING: cfg.exploiter with cfg.pfsp.enabled = False - uniform past-opponent "
+                      "picks ignore pfsp.exploiterFloor, so published exploiters get no game slice")
 
         self.returnStat = WelfordStat() if cfg.standardizeReturns else None
         self.totalTimesteps = 0
@@ -432,6 +458,14 @@ class Learner:
                     self.versions.loadExternal([
                         p if os.path.isabs(p) else os.path.join(projectFolder, p)
                         for p in cfg.externalOpponents])
+                if cfg.exploiter.enabled:
+                    # Published exploiters from earlier phases, oldest first
+                    exploiterFolder = os.path.join(cfg.checkpointFolder, "exploiters")
+                    published = ExploiterPhase.publishedIn(exploiterFolder)
+                    if published:
+                        self.versions.loadExternal(published, kind="exploiter")
+                        self.versions.pruneExploiters(cfg.exploiter.maxInPool, cfg.evictMinGames,
+                                                      os.path.join(exploiterFolder, "retired"))
             if self.earlyStop:
                 self.earlyStop.restore(self.savedEarlyStop, poolFingerprint(self.versions), self.totalTimesteps)
                 self.savedEarlyStop = None
@@ -485,13 +519,9 @@ class Learner:
         # phases permanently; the normal truncation machinery bootstraps those cuts,
         # and each game's arena re-randomizes on the next reset().
         # Keyed by global step number, because the phases outlive the first iteration.
-        self.staggerSchedule = {}
-        if cfg.staggerFirstEpisodes:
-            for game, phase in enumerate(self.rng.integers(1, self.maxEpisodeLength + 1, len(starts))):
-                self.staggerSchedule.setdefault(int(phase), []).append(game)
-        else:
-            self.staggerSchedule = None
-        self.staggerStep = 0
+        # resetAllGames() re-synchronizes every arena too, so it re-staggers the same way
+        self.restagger()
+        self.lastSavedTimesteps = None  # totalTimesteps of the last regular checkpoint save
         self.renderSave = None
         self.actor = self.ppo.makeActor(numPlayers, self.envSet.obsSize, self.envSet.numActions)
 
@@ -501,6 +531,12 @@ class Learner:
         if cfg.pastOpponentChance > 0:
             self.opponents = PastOpponentManager(self)
             self.trainMask[self.opponents.playerIdx] = False
+
+        # Main exploiter phases: swaps self.opponents/self.trainMask while one runs
+        self.exploiter = None
+        if cfg.exploiter.enabled:
+            self.exploiter = ExploiterPhase(self)
+            self.exploiter.tryResume()
 
         # Uploads for learn() run here while the value pass computes on the main stream
         self.copyStream = torch.cuda.Stream() if self.device.type == "cuda" else None
@@ -609,6 +645,15 @@ class Learner:
             t5 = time.perf_counter()
             tm["Second Half"] += t5 - t4
 
+            # Opponent win-rate data from the games that just ended: goals decide a
+            # winner by ball position, truncations count as draws where the manager
+            # tracks them (the exploiter phase does). Recorded BEFORE the stagger cuts
+            # below, so those artificial truncations never count as draws. getStats
+            # is only paid when something actually ended
+            if self.opponents is not None and self.opponents.groups \
+                    and np.any(envSet.terminals[self.opponents.gameIdx] != 0):
+                self.opponents.recordOutcomes(envSet, report)
+
             # Truncate first episodes at their staggered phases (writes through the
             # C++ view, so reset() re-randomizes the arena on the next loop pass)
             if self.staggerSchedule is not None:
@@ -629,12 +674,6 @@ class Learner:
             terminals = envSet.terminals[self.playerGame].astype(np.int8)
             self.epLen += 1
             terminals[(terminals == 0) & (self.epLen >= self.maxEpisodeLength)] = 2  # Too long, truncate (no reset)
-
-            # PFSP win-rate data: goal-terminal past-opponent games decide a winner
-            # (getStats is only paid on the rare steps where one actually ended)
-            if self.opponents is not None and self.opponents.groups \
-                    and np.any(envSet.terminals[self.opponents.gameIdx] == 1):
-                self.opponents.recordOutcomes(envSet, report)
 
             absStep = self.stepBase + len(steps["obs"])
             for p in np.flatnonzero((terminals == 2) & self.trainMask):
@@ -845,14 +884,18 @@ class Learner:
         # trick as the experience uploads. Fresh tensors each iteration, consumed by
         # learn() on this same stream
         pullWeight = 0
-        if self.teacherPull is not None:
+        # An exploiter phase trains without the pull: it's the main agent's anchor,
+        # and the exploiter's job is to leave the main agent's behaviour behind
+        teacherPull = None if self.exploiting else self.teacherPull
+        if teacherPull is not None:
             pullWeight = transferPullWeightAt(cfg, self.totalTimesteps, self.pullAnchor)
             # Fade done: a weight this small does nothing, so stop paying for the
             # teacher's forward too (only when no permanent end weight is configured)
             if cfg.transferPullEndWeight == 0 and pullWeight <= TRANSFER_PULL_FREE_WEIGHT:
                 self._freeTeacherPull()
+                teacherPull = None
                 pullWeight = 0
-        report["Teacher Pull Weight"] = pullWeight if self.teacherPull is not None else 0
+        report["Teacher Pull Weight"] = pullWeight if teacherPull is not None else 0
         learnExp = {
             "obs": tObs,
             "masks": tMasks,
@@ -861,7 +904,7 @@ class Learner:
             "advantages": pinUpload(advantages, dev),
             "targetValues": pinUpload(targetValues, dev),
         }
-        self.ppo.learn(learnExp, report, self.teacherPull, pullWeight)
+        self.ppo.learn(learnExp, report, teacherPull, pullWeight)
         report["PPO Learn Time"] = time.perf_counter() - t
         report["Consumption Time"] = time.perf_counter() - consumeStart
 
@@ -915,6 +958,22 @@ class Learner:
 
     # Shared iteration tail: counters, version saves and the adaptive controllers
     def endIteration(self, report, stepsCollected):
+        if self.exploiting:
+            # Main counters, schedules, versions, ratings and early stop are all
+            # frozen during an exploiter phase; only the exploiter's own step count
+            # and the controllers (restored with the main state afterwards) move
+            report["Collected Timesteps"] = stepsCollected
+            report["Total Timesteps"] = self.totalTimesteps
+            report["Total Iterations"] = self.totalIterations
+            if self.entropyController:
+                self.entropyController.onIteration(report, self.totalTimesteps)
+            if self.klController:
+                self.klController.onIteration(report)
+            self.exploiter.onIteration(report, stepsCollected)
+            # As prevTimesteps: equal to the (frozen) current count, so presentIteration
+            # sees no tsPerSave boundary crossed
+            return self.totalTimesteps
+
         prevTimesteps = self.totalTimesteps
         self.totalTimesteps += stepsCollected
         self.totalIterations += 1
@@ -939,6 +998,8 @@ class Learner:
             self.entropyController.onIteration(report, self.totalTimesteps)
         if self.klController:
             self.klController.onIteration(report)
+        if self.exploiter is not None:
+            self.exploiter.onMainIteration(self.totalTimesteps, prevTimesteps)
         return prevTimesteps
 
     def iteration(self):
@@ -979,9 +1040,25 @@ class Learner:
             pass  # No console attached (piped/bench runs) - nothing to read
 
         report.finish()
+        exploiting = self.exploiting
         if self.metrics:
-            self.metrics.send(report)
+            if exploiting:
+                # Own key space, so the main agent's charts only ever show main training
+                sendReport = Report()
+                sendReport.data = {(k if k.startswith("Exploiter/") else "Exploiter/" + k): v
+                                   for k, v in report.data.items()}
+                self.metrics.send(sendReport)
+            else:
+                self.metrics.send(report)
         report.display(displayRows)
+
+        if exploiting:
+            # The main checkpoint this phase started from is already on disk and
+            # nothing of the main state changes during a phase, so only the
+            # exploiter's progress needs saving (a restart resumes the phase)
+            if quit or self.exploiter.saveDue:
+                self.exploiter.saveProgress()
+            return quit
 
         # Same weights the skill matches just rated: nothing learns between
         # endIteration and here, in either loop
@@ -1027,6 +1104,8 @@ class Learner:
                 report, prevTimesteps = self.iteration()
                 if self.presentIteration(report, prevTimesteps):
                     return
+                if self.exploiter is not None and self.exploiter.switchDue:
+                    self.exploiter.switch()  # Sequential: nothing else is running
                 self._armHangDump()
         except Exception:
             # KeyboardInterrupt and friends pass through untouched (fast exit, no
@@ -1068,29 +1147,54 @@ class Learner:
         with torch.cuda.stream(collectorStream):
             actor = makeActorFor(snapPolicy, self.envSet.numPlayers, self.envSet.obsSize, self.envSet.numActions)
         torch.cuda.current_stream().wait_stream(collectorStream)
-        if self.opponents is not None and self.opponents.groups:
-            # Opponent graphs built so far were captured at normal priority: drop
-            # them and let the collector re-deploy under its stream on its first pass
-            self.opponents.groups = []
-            self.opponents.externalActors.clear()
-            self.opponents.refreshDue = True
+        # The active opponent manager plus, when exploiter phases exist, whichever
+        # of main/exploiter is parked - its graphs are replayed later on this stream too
+        managers = {id(m): m for m in (self.opponents,
+                                       self.exploiter.mainOpponents if self.exploiter else None,
+                                       self.exploiter.opponents if self.exploiter else None)
+                    if m is not None}
+        for manager in managers.values():
+            if manager.groups:
+                # Opponent graphs built so far were captured at normal priority: drop
+                # them and let the collector re-deploy under its stream on its first pass
+                manager.groups = []
+                manager.externalActors.clear()
+                manager.refreshDue = True
 
-        expQueue = queue.Queue(maxsize=1)
-        stopEvent = threading.Event()
         collectorErrors = []
         # Serializes snapshot publishes against the collector's replays (see collect())
         actorLock = threading.Lock()
-        # Bounds the policy lag to one update: batch n may only start once the
-        # learner has published the weights from batch n-2, so every batch is
-        # collected (mostly) with the policy one update behind the one that trains
-        # on it. Without this the queue slot let the collector run a second batch
-        # ahead when collection is the faster side - two updates of lag, for no
-        # throughput gain (the steady-state rate is set by the slower side either way)
-        credits = threading.Semaphore(2)
         snapParams = [p for name in snapModels for p in snapModels[name].parameters()]
         liveParams = [p for name in snapModels for p in self.ppo.models[name].parameters()]
 
-        def collectWorker():
+        # Copies the live weights into the collector's snapshot, ordered on the
+        # collector's stream (see the publish after consume() below)
+        def publishSnapshot():
+            learnerStream = torch.cuda.current_stream()
+            with actorLock:
+                collectorStream.wait_stream(learnerStream)
+                with torch.cuda.stream(collectorStream), torch.no_grad():
+                    torch._foreach_copy_(snapParams, liveParams, non_blocking=True)
+                learnerStream.wait_stream(collectorStream)
+
+        # Per collector thread: its stop flag, queue and lag credits. An exploiter
+        # phase switch stops the collector, throws away what it gathered under the
+        # old regime and starts a fresh one; everything above outlives the switch
+        def spawnCollector():
+            # Bounds the policy lag to one update: batch n may only start once the
+            # learner has published the weights from batch n-2, so every batch is
+            # collected (mostly) with the policy one update behind the one that trains
+            # on it. Without this the queue slot let the collector run a second batch
+            # ahead when collection is the faster side - two updates of lag, for no
+            # throughput gain (the steady-state rate is set by the slower side either way)
+            run = SimpleNamespace(expQueue=queue.Queue(maxsize=1), stopEvent=threading.Event(),
+                                  credits=threading.Semaphore(2))
+            run.thread = threading.Thread(target=collectWorker, args=(run.expQueue, run.stopEvent, run.credits),
+                                          daemon=True)
+            run.thread.start()
+            return run
+
+        def collectWorker(expQueue, stopEvent, credits):
             try:
                 while not stopEvent.is_set():
                     colReport = Report()
@@ -1125,8 +1229,8 @@ class Learner:
                     pass
 
         self.lastIterWall = time.perf_counter()
-        collector = threading.Thread(target=collectWorker, daemon=True)
-        collector.start()
+        run = spawnCollector()
+        collectorExited = True
 
         # Inner finally stops the collector BEFORE the outer except can save: the
         # emergency save then runs with no other thread touching the learner state
@@ -1136,9 +1240,9 @@ class Learner:
                 self._armHangDump()
                 while True:
                     try:
-                        item = expQueue.get(timeout=0.5)
+                        item = run.expQueue.get(timeout=0.5)
                     except queue.Empty:
-                        if stopEvent.is_set():
+                        if run.stopEvent.is_set():
                             break
                         continue
                     if item is None:
@@ -1166,18 +1270,13 @@ class Learner:
                     # The lock makes the copies atomic with respect to the
                     # collector's replays (launches from two threads onto one stream
                     # interleave otherwise); it's held only while enqueuing
-                    learnerStream = torch.cuda.current_stream()
-                    with actorLock:
-                        collectorStream.wait_stream(learnerStream)
-                        with torch.cuda.stream(collectorStream), torch.no_grad():
-                            torch._foreach_copy_(snapParams, liveParams, non_blocking=True)
-                        learnerStream.wait_stream(collectorStream)
-                        if self.cfg.checkBehaviourLogProbs > 0:
-                            # Debug: the publish must have landed in full
-                            collectorStream.synchronize()
-                            if not all(torch.equal(s, l) for s, l in zip(snapParams, liveParams)):
-                                raise RuntimeError("Snapshot publish didn't match the live weights")
-                    credits.release()  # Lets the collector start the batch after the one in flight
+                    publishSnapshot()
+                    if self.cfg.checkBehaviourLogProbs > 0:
+                        # Debug: the publish must have landed in full
+                        collectorStream.synchronize()
+                        if not all(torch.equal(s, l) for s, l in zip(snapParams, liveParams)):
+                            raise RuntimeError("Snapshot publish didn't match the live weights")
+                    run.credits.release()  # Lets the collector start the batch after the one in flight
 
                     wall = time.perf_counter()
                     report["Collection Steps/Second"] = stepsCollected / report["Collection Time"]
@@ -1190,12 +1289,30 @@ class Learner:
                     prevTimesteps = self.endIteration(report, stepsCollected)
                     if self.presentIteration(report, prevTimesteps):
                         break
+
+                    if self.exploiter is not None and self.exploiter.switchDue:
+                        # Stop the collector and drop whatever it gathered (or is
+                        # gathering) under the old regime, switch with no other
+                        # thread touching the learner, then act with the new live
+                        # weights (main restored, or the exploiter) from the start
+                        run.stopEvent.set()
+                        if not joinThreadLoud(run.thread, "collector"):
+                            collectorExited = False
+                            raise RuntimeError("Collector didn't stop for the exploiter phase switch")
+                        if collectorErrors:
+                            break  # Raised from the finally below
+                        self.exploiter.switch()
+                        publishSnapshot()
+                        collectorStream.synchronize()
+                        run = spawnCollector()
+                        self.lastIterWall = time.perf_counter()
                     waitStart = time.perf_counter()
                     self._armHangDump()
             finally:
                 faulthandler.cancel_dump_traceback_later()
-                stopEvent.set()
-                collectorExited = joinThreadLoud(collector, "collector")
+                run.stopEvent.set()
+                if collectorExited:
+                    collectorExited = joinThreadLoud(run.thread, "collector")
                 # After the join: every learn() that used the teacher has finished
                 # (they all run on this thread), so freeing it can't race one
                 self._freeTeacherPull()
@@ -1301,7 +1418,44 @@ class Learner:
         # Saves still being written have no models.pt yet
         return sorted(int(name) for name in os.listdir(folder) if name.isdigit() and os.path.exists(os.path.join(folder, name, "models.pt")))
 
+    # True while an exploiter phase runs: the live model is the exploiter, not main
+    @property
+    def exploiting(self):
+        return self.exploiter is not None and self.exploiter.active
+
+    # What a models.pt holds: the PPO state plus the env identity it was trained on
+    def modelState(self):
+        state = self.ppo.state()
+        state["envVersions"] = {"obs": self.envSet.obsVersion, "actionTable": self.envSet.actionTableHash}
+        return state
+
+    # Restarts every game from a fresh state and drops all carried-over partial
+    # episodes: an exploiter phase switch changes who controls which player, so
+    # data from the old regime must never reach the next training batch. No
+    # collector thread may be running
+    def resetAllGames(self):
+        self.envSet.terminals[:] = 2  # Truncated: the next reset() re-randomizes every arena
+        for vals in self.steps.values():
+            vals.clear()
+        self.stepBase = 0
+        self.epStart[:] = 0
+        self.epLen[:] = 0
+        self.truncNextObs.clear()
+        self.restagger()
+
+    # Random first-episode truncation step per game (see the constructor)
+    def restagger(self):
+        self.staggerStep = 0
+        self.staggerSchedule = None
+        if self.cfg.staggerFirstEpisodes:
+            self.staggerSchedule = {}
+            numGames = len(self.envSet.arenaPlayerStartIdx)
+            for game, phase in enumerate(self.rng.integers(1, self.maxEpisodeLength + 1, numGames)):
+                self.staggerSchedule.setdefault(int(phase), []).append(game)
+
     def save(self, folder=None, prune=True):
+        if folder is None:
+            self.lastSavedTimesteps = self.totalTimesteps
         folder = folder or os.path.join(self.cfg.checkpointFolder, str(self.totalTimesteps))
         print(f'Saving to folder "{folder}"...')
         os.makedirs(folder, exist_ok=True)
@@ -1333,9 +1487,7 @@ class Learner:
         # envVersions records the obs layout + action table identity this model was
         # trained on, so loading it as a teacher/external opponent against a
         # different environment is a startup error instead of silent garbage
-        state = self.ppo.state()
-        state["envVersions"] = {"obs": self.envSet.obsVersion, "actionTable": self.envSet.actionTableHash}
-        torch.save(state, os.path.join(folder, "models.pt.tmp"))
+        torch.save(self.modelState(), os.path.join(folder, "models.pt.tmp"))
         os.replace(os.path.join(folder, "models.pt.tmp"), os.path.join(folder, "models.pt"))
 
         if prune and self.cfg.checkpointsToKeep > 0:  # 0 and -1 both mean keep all
@@ -1355,12 +1507,22 @@ class Learner:
     def emergencySave(self):
         if not self.cfg.checkpointFolder:
             return
-        folder = os.path.join(self.cfg.checkpointFolder, f"emergency-{int(time.time())}")
-        print(f"Learner: crash detected, attempting emergency save to \"{folder}\"...")
+        exploiting = self.exploiting
+        if exploiting:
+            # The live weights are the exploiter's: never write them as a main
+            # checkpoint. The phase's starting main checkpoint is already on disk
+            folder = self.exploiter.currentFolder
+            print(f"Learner: crash during an exploiter phase, attempting to save its progress to \"{folder}\"...")
+        else:
+            folder = os.path.join(self.cfg.checkpointFolder, f"emergency-{int(time.time())}")
+            print(f"Learner: crash detected, attempting emergency save to \"{folder}\"...")
 
         def run():
             try:
-                self.save(folder, prune=False)
+                if exploiting:
+                    self.exploiter.saveProgress()
+                else:
+                    self.save(folder, prune=False)
             except Exception:
                 print("Learner: emergency save failed:\n" + traceback.format_exc())
 

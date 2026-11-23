@@ -22,14 +22,14 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 0, 1), 0.5),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 0, 1), 0.25),
         #(sim.ZeroSumReward(sim.AerialDistanceReward(250, 500, minSeparation=0.0), 1, 1), 1),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
-        (sim.WavedashReward(), 20),
+        #(sim.WavedashReward(), 20),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -83,7 +83,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 1_00_000
+    ts_itr = 5_00_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -195,10 +195,10 @@ def main():
     cfg.transferPullEndWeight = 0
     cfg.transferPullSteps = 7_000_000_000           # fade length (only used when end < start)
 
-    # 20% of games: orange side plays a random saved version (blue still trains).
+    # 10% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
-    # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~10%
-    cfg.pastOpponentChance = 0.1
+    # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~5%
+    cfg.pastOpponentChance = 0.2
     cfg.tsPerVersion = 50_000_000
     cfg.maxOldVersions = 32
     # Full pool: drop the version the agent beats most (not the oldest)
@@ -213,7 +213,7 @@ def main():
     cfg.pfsp.numOpponents = 4
 
     # External opponents: previously trained models (other runs, other architectures,
-    # even a 1v1 model in this 2v2 env) mixed into the same pool as extra opponents.
+    # even a model trained at another team size) mixed into the same pool as extra opponents.
     # Paths point at a models.pt or its checkpoint folder (relative = project
     # folder) - use frozen checkpoints, not a folder an active run is still writing.
     # externalFloor reserves a minimum share of the opponent draws for them, so they
@@ -221,19 +221,42 @@ def main():
     cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/1s 26b"]
     cfg.pfsp.externalFloor = 0.00
 
+    # Main exploiter phases (AlphaStar): every everySteps the main run pauses and the
+    # model, starting from the main weights, trains as blue in every game against a
+    # frozen copy of the main agent until it beats it targetWinRate of the time (after
+    # minSteps) or hits maxSteps. Good ones are saved to checkpoints/exploiters/ and
+    # join the past-opponent games above in their own slice. Then the main state
+    # (weights, optimizers, controllers) is restored exactly and main training goes
+    # on. Win rate counts timeouts/no-touch as half a win (AlphaStar's draws). Wandb
+    # logs the phase under Exploiter/ keys, checkpoints/exploiters/phases.jsonl
+    # every finished phase. 'Q' mid-phase saves the phase progress, the next start
+    # resumes it
+    cfg.exploiter.enabled = False
+    cfg.exploiter.everySteps = 1_000_000_000
+    cfg.exploiter.minSteps = 50_000_000
+    cfg.exploiter.maxSteps = 500_000_000
+    cfg.exploiter.targetWinRate = 0.7
+    cfg.exploiter.publishMinWinRate = 0.6  # A timed-out exploiter below this is dropped
+    cfg.exploiter.maxInPool = 8  # Published exploiters kept in the pool (the most-beaten one retires)
+    # Main side: exploiters the agent hasn't beaten yet hold exploiterFloor of the
+    # past-opponent games (0.4 of pastOpponentChance 0.2 = 8% of all games), and once
+    # all are beaten exploiterCheckShare keeps checking it hasn't forgotten them
+    cfg.pfsp.exploiterFloor = 0.4
+    cfg.pfsp.exploiterCheckShare = 0.03
+
     cfg.overlapCollectAndLearn = True
 
     # Reward weight schedules: {name: (start, end, endSteps)}, linear from step 0
     # cfg.rewardSchedules = {
-    #     "WavedashReward": (100, 0, 5_000_000_000),        # fade the shaping out
-    #     "KickoffProximityReward": (6, 1, 5_000_000_000),  # keep a floor of it
+    #     "AerialDistanceReward": (1, 0, 5_000_000_000),   # fade the shaping out
+    #     "PossessionReward": (0.5, 0.25, 5_000_000_000),  # keep a floor of it
     # }
     cfg.rewardSchedules = {
         #"PossessionReward": (0.75, 0.25, 5_000_000_000),  # keep a floor of it"
     }
 
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = False
+    cfg.renderMode = True
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

@@ -398,7 +398,12 @@ class PolicyVersions:
     # opponent nearest the ball, no teammate awareness). Should point at frozen
     # checkpoints - a models.pt an active run is still writing changes its content
     # hash (and with it the attached stats) on every save
-    def loadExternal(self, paths):
+    #
+    # kind="exploiter": published main-exploiter snapshots (learn/exploiter.py,
+    # <checkpointFolder>/exploiters/<mainTs>/). Same external machinery (hash
+    # identity, persisted stats, never pruned with the regular versions or rated),
+    # plus an "exploiter" flag for PFSPConfig.exploiterFloor and pruneExploiters()
+    def loadExternal(self, paths, kind="external"):
         envSet = self.learner.envSet
         playersPerGame = envSet.numPlayers // len(envSet.arenaPlayerStartIdx)
         envVersions = {"obs": envSet.obsVersion, "actionTable": envSet.actionTableHash}
@@ -444,14 +449,47 @@ class PolicyVersions:
             # Checkpoint folders are timestep-named, which reads nicely as a label
             base = os.path.basename(os.path.dirname(file)) or os.path.splitext(os.path.basename(file))[0]
             name = shortTs(int(base)) if base.isdigit() else base
+            exploiter = kind == "exploiter"
+            if exploiter:
+                # exploiters/<mainTs>[_n]: labelled by the main timestep it was trained against
+                digits, _, suffix = base.partition("_")
+                name = "X" + (shortTs(int(digits)) if digits.isdigit() else base) + (f"_{suffix}" if suffix else "")
             saved = savedStats.get(id, {})
             self.versions.append({
                 "id": id, "models": {k: v for k, v in ppo.models.items() if k != "critic"},
                 "ratings": {},  # Externals never join the skill tracker's Elo matches
                 "winRate": saved.get("winRate"), "games": saved.get("games", 0),
-                "external": True, "name": name, "obsSize": ppo.obsSize,
+                "external": True, "exploiter": exploiter, "path": os.path.dirname(file),
+                "name": name, "obsSize": ppo.obsSize,
                 "temperature": ppo.cfg.policyTemperature, "adapter": adapter})
             rate = ("unmeasured" if saved.get("winRate") is None
                     else f"agent win rate {saved['winRate']:.0%} over {saved['games']} games")
-            print(f'ExternalOpponents: loaded "{name}" from "{path}" '
+            print(f'{"Exploiters" if exploiter else "ExternalOpponents"}: loaded "{name}" from "{path}" '
                   f"(obs {ppo.obsSize}, {'projected' if adapter else 'direct'}, {rate})")
+
+    # Caps the published exploiters in the pool: retires the one the live agent
+    # beats most (over >= minGames games), else the oldest; never the newest. The
+    # retired folder moves to retiredFolder so a restart doesn't load it again
+    def pruneExploiters(self, maxInPool, minGames, retiredFolder):
+        if maxInPool <= 0:
+            return
+        while True:
+            exploiters = [v for v in self.versions if v.get("exploiter")]
+            if len(exploiters) <= maxInPool:
+                return
+            candidates = exploiters[:-1]  # Load order = publish order, newest last
+            measured = [v for v in candidates if v["winRate"] is not None and v["games"] >= minGames]
+            victim = max(measured, key=lambda v: v["winRate"]) if measured else candidates[0]
+            self.versions = [v for v in self.versions if v is not victim]
+            rate = victim["winRate"]
+            print(f"Exploiters: pool full ({maxInPool}), retiring {victim['name']}"
+                  + (f" (agent win rate {rate:.0%} over {victim['games']} games)" if victim in measured
+                     else " (oldest, none measured enough)"))
+            try:
+                os.makedirs(retiredFolder, exist_ok=True)
+                target = os.path.join(retiredFolder, os.path.basename(victim["path"]))
+                if os.path.exists(target):
+                    shutil.rmtree(target, ignore_errors=True)
+                shutil.move(victim["path"], target)
+            except OSError as e:
+                print(f"Exploiters: couldn't move {victim['path']} to retired ({e!r}), it reloads next start")

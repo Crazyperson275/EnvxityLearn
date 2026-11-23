@@ -56,7 +56,7 @@ class PFSPConfig:
     easyWinRate: float = 0.85
 
     reselectEvery: int = 4  # Iterations between re-picks (each switch re-captures CUDA graphs)
-    stalenessRate: float = 0.02  # Per reselect, unplayed versions' win rate drifts up toward 1
+    stalenessRate: float = 0.02  # Per reselect, unplayed past versions' win rate drifts up toward 1 (not externals)
 
     # Minimum total sampling probability reserved for the external opponents
     # (cfg.externalOpponents) when PFSP would otherwise give them less: they're few
@@ -67,6 +67,24 @@ class PFSPConfig:
     # Applies to the per-draw distribution - the deployed versions are still
     # sampled without replacement, so one rotation's realized external share varies
     externalFloor: float = 0
+
+    # Published main exploiters (cfg.exploiter) get their own slice of the
+    # past-opponent games instead of competing in the numOpponents draw (where one
+    # version can never hold more than 1/numOpponents of the games). While any of
+    # them is still a threat (unmeasured or agent win rate < easyWinRate) the slice
+    # is exploiterFloor of the past-opponent games - AlphaStar's main agents spend
+    # ~15% of all games on exploiters they haven't beaten yet; at
+    # pastOpponentChance 0.2 a 0.4 floor is 8%. Once all are beaten it shrinks to
+    # exploiterCheckShare (at least one game), a permanent check-in that catches the
+    # agent forgetting how to beat one. 0/0 = exploiters just join the regular draw
+    exploiterFloor: float = 0.4
+    exploiterCheckShare: float = 0.03
+    # Distinct exploiters in the slice at once, picked by AlphaStar's f_hard =
+    # (1 - winRate)^2 (unmeasured = 1) plus the explore share, without replacement
+    exploiterOpponents: int = 2
+    # Win-rate EMA step for exploiters: slower than ema, so one lucky stretch can't
+    # mark an exploiter beaten (it then only comes back through the check-in share)
+    exploiterEma: float = 0.01
 
 
 # One deployed past version and the games/players it drives
@@ -167,13 +185,28 @@ class PastOpponentManager:
 
             # The agent only ever improves, so win rates measured against younger
             # selves are optimistic about the opponent - drift unplayed versions'
-            # estimates up and let explore keep re-measuring them
+            # estimates up and let explore keep re-measuring them. Externals are
+            # skipped: they're fixed models, so drifting them would just invent an
+            # unmeasured climb in their logged External/ win rate
             for v in versions:
-                if v["id"] not in deployed and v["winRate"] is not None:
+                if (v["id"] not in deployed and v["winRate"] is not None
+                        and not v.get("external")):
                     v["winRate"] += self.pfsp.stalenessRate * (1 - v["winRate"])
 
-            # Without replacement, so each re-pick deploys distinct versions
-            picked = self.sample(versions)
+            # Exploiters play their own slice (the last games), the rest of the pool
+            # the remaining games; each side sampled without replacement
+            exploiters = [v for v in versions if v.get("exploiter")]
+            regular = [v for v in versions if not v.get("exploiter")]
+            numX = self.exploiterGames(exploiters, regular)
+            split = len(self.gameIdx) - numX
+            pickedR = self.sample(regular, split) if split > 0 else []
+            pickedX = self.sampleExploiters(exploiters, numX) if numX > 0 else []
+            chunks = (np.array_split(self.gameIdx[:split], len(pickedR)) if pickedR else []) \
+                + (np.array_split(self.gameIdx[split:], len(pickedX)) if pickedX else [])
+            self.deploy(pickedR + pickedX, chunks)
+            self.seenNewest = newest
+            self.reportDeployed(report, announce=True)
+            return
 
         self.deploy(picked)
         self.seenNewest = newest
@@ -202,16 +235,17 @@ class PastOpponentManager:
             del self.externalActors[stale]
         return actor
 
-    def deploy(self, picked):
+    def deploy(self, picked, chunks=None):
         if not picked:
             # No versions to play (or no past games at all, e.g. render mode's
             # single self-play game) - the collect loop skips empty group lists
             self.groups = []
             return
-        # Contiguous, near-equal game chunks; a re-picked regular version keeps its
-        # old actor (and CUDA graph) when its chunk is unchanged, externals reuse
-        # theirs through the cache whenever the chunk shape matches
-        chunks = np.array_split(self.gameIdx, len(picked))
+        # Contiguous, near-equal game chunks (unless given); a re-picked regular
+        # version keeps its old actor (and CUDA graph) when its chunk is unchanged,
+        # externals reuse theirs through the cache whenever the chunk shape matches
+        if chunks is None:
+            chunks = np.array_split(self.gameIdx, len(picked))
         groups = []
         for chunk, version in zip(chunks, picked):
             playerIdx = self.playerIdx[np.isin(self.gamePlayers, chunk)]
@@ -235,10 +269,44 @@ class PastOpponentManager:
         self.groups = groups
 
     # Weighted sampling without replacement from the priority distribution
-    def sample(self, versions):
-        k = min(self.pfsp.numOpponents, len(versions), len(self.gameIdx))
+    def sample(self, versions, numGames=None):
+        if not versions:
+            return []
+        numGames = len(self.gameIdx) if numGames is None else numGames
+        k = min(self.pfsp.numOpponents, len(versions), numGames)
         idx = self.rng.choice(len(versions), size=k, replace=False, p=self.priorities(versions))
         return [versions[int(i)] for i in idx]
+
+    # Size of the exploiter slice (see PFSPConfig.exploiterFloor): the floor while
+    # any exploiter is still a threat, else the check-in share; at least one game
+    # whenever exploiters exist and a share is set, and never every game while
+    # there's a regular pool to play too
+    def exploiterGames(self, exploiters, regular):
+        pfsp = self.pfsp
+        if not exploiters:
+            return 0
+        if not regular:
+            return len(self.gameIdx)
+        threat = any(v["winRate"] is None or v["winRate"] < pfsp.easyWinRate for v in exploiters)
+        share = pfsp.exploiterFloor if threat else pfsp.exploiterCheckShare
+        if share <= 0:
+            return 0
+        return min(max(int(round(share * len(self.gameIdx))), 1), len(self.gameIdx) - 1)
+
+    # AlphaStar's f_hard over the exploiters: (1 - winRate)^2, unmeasured = 1, plus
+    # the explore share so beaten ones still rotate through the check-in games
+    def sampleExploiters(self, exploiters, numGames):
+        pfsp = self.pfsp
+        weights = np.array([1.0 if v["winRate"] is None else (1 - v["winRate"]) ** 2 for v in exploiters])
+        probs = np.full(len(exploiters), pfsp.explore / len(exploiters))
+        if weights.sum() > 0:
+            probs += (1 - pfsp.explore) * weights / weights.sum()
+        else:
+            probs[:] = 1 / len(exploiters)
+        probs /= probs.sum()
+        k = min(max(pfsp.exploiterOpponents, 1), len(exploiters), numGames)
+        idx = self.rng.choice(len(exploiters), size=k, replace=False, p=probs)
+        return [exploiters[int(i)] for i in idx]
 
     def reportDeployed(self, report, announce=False):
         if report is None or not self.groups:
@@ -249,6 +317,10 @@ class PastOpponentManager:
                  if g.id in byId and byId[g.id]["winRate"] is not None]
         if rates:
             report["Opponent Win Rate"] = float(np.mean(rates))
+        if any(v.get("exploiter") for v in byId.values()):
+            # Share of the past-opponent games the exploiter slice holds right now
+            report["Opponent Exploiter Games"] = sum(
+                len(g.gameIdx) for g in self.groups if byId.get(g.id, {}).get("exploiter")) / len(self.gameIdx)
         # Per-external series for wandb: the live agent's tracked win rate against
         # each external opponent. Logged for the whole external pool, not just the
         # deployed ones, so the lines stay continuous across PFSP rotations. Win
@@ -293,9 +365,11 @@ class PastOpponentManager:
         # total is under the floor they're set to exactly floor (split evenly) and
         # the regulars are scaled to fill the rest, keeping their relative weights.
         # No renormalize afterwards, so nothing can drift back under the floor
+        # Exploiter snapshots are externals too, but in PFSP mode they never reach
+        # this draw (they play their own slice, see exploiterGames)
         floor = pfsp.externalFloor
         if floor > 0:
-            ext = np.array([v.get("external", False) for v in versions])
+            ext = np.array([v.get("external", False) and not v.get("exploiter") for v in versions])
             if ext.any() and probs[ext].sum() < floor:
                 probs[ext] = floor / ext.sum()
                 probs[~ext] *= (1 - floor) / probs[~ext].sum()
@@ -319,8 +393,16 @@ class PastOpponentManager:
                 stats = envSet.getStats()
             won = stats["ballPos"][ended, 1] >= 0  # Ball in orange's goal = the version conceded
             winRate = version["winRate"]
+            ema = self.pfsp.ema
+            if version.get("exploiter"):
+                # Slow EMA from a 50% prior, not the first result: a first-game win
+                # would otherwise read as "beaten" (>= easyWinRate) and shrink the
+                # exploiter slice to the check-in share before anything was measured
+                ema = self.pfsp.exploiterEma
+                if winRate is None:
+                    winRate = 0.5
             for result in won:
-                winRate = float(result) if winRate is None else winRate + self.pfsp.ema * (result - winRate)
+                winRate = float(result) if winRate is None else winRate + ema * (result - winRate)
             version["winRate"] = float(winRate)
             version["games"] += len(ended)
         self.reportDeployed(report)
