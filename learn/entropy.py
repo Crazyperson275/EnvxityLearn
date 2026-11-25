@@ -15,10 +15,13 @@ class EntropyControllerConfig:
     # Update rate for scale *= exp(rate * (target - entropy)), and scale bounds
     controllerLR: float = 0.05
 
-    # floorMode: treat the target as a minimum instead of a setpoint. Above it the scale
-    # decays by exp(-relaxRate) per iteration (a slow constant drift, not proportional)
+    # floorMode: treat the target as a minimum instead of a setpoint. Entropy more than
+    # relaxMargin above the floor decays the scale by exp(-relaxRate) per iteration (a
+    # slow constant drift, so a scale that was pushed up can't ratchet there forever);
+    # inside the margin band the scale holds still, so it doesn't sawtooth around the floor
     floorMode: bool = False
-    relaxRate: float = 0.001
+    relaxRate: float = 0.0003
+    relaxMargin: float = 0.03
     minScale: float = 1e-4
     maxScale: float = 0.2
 
@@ -37,12 +40,14 @@ class EntropyController:
         entropy = report["Policy Entropy"]
         if cfg.floorMode:
             # Target is a floor: below it the scale grows in proportion to the shortfall;
-            # at/above it the scale just relaxes slowly (no push toward the target), so
-            # entropy is free to sit anywhere above the floor
+            # well above it the scale relaxes slowly, in between it holds (no push toward
+            # the target), so entropy is free to sit anywhere above the floor
             if entropy < target:
                 delta = cfg.controllerLR * (target - entropy)
-            else:
+            elif entropy > target + cfg.relaxMargin:
                 delta = -cfg.relaxRate
+            else:
+                delta = 0.0
         else:
             # Below target -> scale grows (more exploration), above -> shrinks
             delta = cfg.controllerLR * (target - entropy)

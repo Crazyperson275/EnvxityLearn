@@ -6,7 +6,7 @@ import sim
 from learn import Learner, LearnerConfig
 
 
-numGames = 1000  # More games use more RAM
+numGames = 1024  # More games use more RAM
 
 
 # Makes one game, gets called once for every game
@@ -22,14 +22,15 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 0, 1), 0.25),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=4), 0, 1), 0.25),
         #(sim.ZeroSumReward(sim.AerialDistanceReward(250, 500, minSeparation=0.0), 1, 1), 1),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
-        (sim.WavedashReward(), 50),
+        (sim.WalldashReward(), 20),
+        (sim.WavedashReward(), 20),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -41,12 +42,12 @@ def makeEnv(idx):
     ]
 
     env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition(), sim.TimeoutCondition(300)]
-    env.obsBuilder = sim.AdvancedObs()
+    env.obsBuilder = sim.EnvixityOBSPadded(maxPlayers=3)
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.5),
+        (sim.KickoffMutator(), 0.3),
         (sim.RandomMutator(True, True, False), 0.5),
-        #(sim.RandomMutator(True, True, True), 0.4)
+        (sim.RandomMutator(True, True, True), 0.2)
 
     ])
     return env
@@ -83,7 +84,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 1_00_000
+    ts_itr = 3_00_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -137,14 +138,18 @@ def main():
     cfg.ppo.useTF32 = False
     cfg.ppo.useFP16 = True
 
-    # Entropy controller: keeps normalized entropy ABOVE 0.5 (floorMode: only pushes when
+    # Entropy controller: keeps normalized entropy ABOVE 0.48 (floorMode: only pushes when
     # below it, otherwise the scale slowly relaxes). Set targetStart/targetEnd to anneal
     # the floor down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
     ent.enabled = True
-    ent.floorMode = False
+    ent.floorMode = True
     ent.targetStart = 0.5
     ent.targetEnd = 0.5
+    ent.controllerLR = 0.02  # Softer than the 0.05 default: entropy lags the scale by many iterations
+    ent.maxScale = 0.1       # ~3x the starting 0.035, not 6x
+    ent.relaxRate = 0.0003
+    ent.relaxMargin = 0.03
 
     cfg.skillTracker.enabled = True
 
@@ -187,16 +192,16 @@ def main():
     #   Constant: end weight == start weight -> the pull holds that strength forever
     #             (transferPullSteps is ignored; the teacher stays resident for the
     #             whole run, paying its forward pass every learn step)
-    #   Fade:     end weight < start weight -> linear fade over transferPullSteps
-    #             RL steps, then held at the end weight (teacher freed when it hits
-    #             ~0). Watch "Teacher Pull Loss" next to "Policy Loss"/"Policy
+    #   Fade:     end weight < start weight -> linear fade down to 0.05, then a
+    #             geometric tail to 1e-3, all within transferPullSteps RL steps, then
+    #             held at the end weight (teacher freed once the tail ends at end 0). Watch "Teacher Pull Loss" next to "Policy Loss"/"Policy
     #             Entropy": if the pull dominates (orders of magnitude larger),
     #             lower the weights; if the model drifts off the teacher too fast,
     #             raise them. A permanent pull also suppresses measured KL, so the
     #             KL controller may hold LR high - lower klTarget if it pins
-    cfg.transferPullWeight = .2
+    cfg.transferPullWeight = .3
     cfg.transferPullEndWeight = 0
-    cfg.transferPullSteps = 5_000_000_000           # fade length (only used when end < start)
+    cfg.transferPullSteps = 3_000_000_000           # fade length (only used when end < start)
 
     # 10% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
@@ -206,7 +211,7 @@ def main():
     cfg.maxOldVersions = 32
     # Full pool: drop the version the agent beats most (not the oldest)
     cfg.evictBeatenVersions = True
-    cfg.evictMinGames = 20
+    cfg.evictMinGames = 400
 
     # PFSP: the past-opponent version is now sampled by priority from the agent's
     # tracked win rate against each saved version (measured from these games as they
@@ -222,7 +227,7 @@ def main():
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
     cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/1s 26b"]
-    cfg.pfsp.externalFloor = 0.00
+    cfg.pfsp.externalFloor = 0.2
 
     # Main exploiter phases (AlphaStar): every everySteps the main run pauses and the
     # model, starting from the main weights, trains as blue in every game against a
@@ -234,17 +239,18 @@ def main():
     # logs the phase under Exploiter/ keys, checkpoints/exploiters/phases.jsonl
     # every finished phase. 'Q' mid-phase saves the phase progress, the next start
     # resumes it
-    cfg.exploiter.enabled = True
-    cfg.exploiter.everySteps = 5_000_000_000
-    cfg.exploiter.minSteps = 200_000_000
+    cfg.exploiter.enabled = False
+    cfg.exploiter.everySteps = 10_000_000_000
+    cfg.exploiter.minSteps = 500_000_000
     cfg.exploiter.maxSteps = 1_500_000_000
     cfg.exploiter.targetWinRate = 0.7
     cfg.exploiter.publishMinWinRate = 0.6  # A timed-out exploiter below this is dropped
     cfg.exploiter.maxInPool = 8  # Published exploiters kept in the pool (the most-beaten one retires)
+    cfg.exploiter.retireWinRate = 0.75  # An exploiter the main agent beats this often leaves the pool
     # Main side: exploiters the agent hasn't beaten yet hold exploiterFloor of the
     # past-opponent games (0.4 of pastOpponentChance 0.2 = 8% of all games), and once
     # all are beaten exploiterCheckShare keeps checking it hasn't forgotten them
-    cfg.pfsp.exploiterFloor = 0.4
+    cfg.pfsp.exploiterFloor = 0.2
     cfg.pfsp.exploiterCheckShare = 0.03
 
     cfg.overlapCollectAndLearn = True
@@ -258,6 +264,8 @@ def main():
         #"PossessionReward": (0.75, 0.25, 5_000_000_000),  # keep a floor of it"
     }
 
+
+    cfg.renderTimeScale = 1.5
     cfg.sendMetrics = True  # wandb
     cfg.renderMode = False
     cfg.vizRewards = cfg.renderMode

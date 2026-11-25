@@ -434,14 +434,17 @@ class PolicyVersions:
             # intermediate team sizes either (makeObsAdapter raises with the sizes)
             adapter = None
             if ppo.obsSize != envSet.obsSize:
-                if ppo.obsSize > envSet.obsSize:
+                # (an EnvixityObsPadded model in an AdvancedObs env is the exception:
+                # its obs is lifted from the env's)
+                if ppo.obsSize > envSet.obsSize and not str(envSet.obsVersion).startswith("advancedobs:"):
                     raise RuntimeError(
                         f'External opponent "{path}" needs {ppo.obsSize} obs dims but the env '
                         f"provides {envSet.obsSize} - a larger-obs model can't play in this env")
                 # Returns an adapter here (sizes differ) or raises: only 1v1 models
                 # have a projection, anything else mismatches the layout math
                 adapter = makeObsAdapter(envSet.obsSize, playersPerGame, ppo.obsSize,
-                                         context="ExternalOpponents")
+                                         context="ExternalOpponents",
+                                         studentObsVersion=envSet.obsVersion)
                 if ppo.cfg.attention:
                     raise RuntimeError(
                         f'External opponent "{path}": cross-team-size projection '
@@ -481,16 +484,30 @@ class PolicyVersions:
             candidates = exploiters[:-1]  # Load order = publish order, newest last
             measured = [v for v in candidates if v["winRate"] is not None and v["games"] >= minGames]
             victim = max(measured, key=lambda v: v["winRate"]) if measured else candidates[0]
-            self.versions = [v for v in self.versions if v is not victim]
             rate = victim["winRate"]
-            print(f"Exploiters: pool full ({maxInPool}), retiring {victim['name']}"
-                  + (f" (agent win rate {rate:.0%} over {victim['games']} games)" if victim in measured
-                     else " (oldest, none measured enough)"))
-            try:
-                os.makedirs(retiredFolder, exist_ok=True)
-                target = os.path.join(retiredFolder, os.path.basename(victim["path"]))
-                if os.path.exists(target):
-                    shutil.rmtree(target, ignore_errors=True)
-                shutil.move(victim["path"], target)
-            except OSError as e:
-                print(f"Exploiters: couldn't move {victim['path']} to retired ({e!r}), it reloads next start")
+            self.retireExploiter(victim, retiredFolder,
+                                 f"pool full ({maxInPool})"
+                                 + (f", agent win rate {rate:.0%} over {victim['games']} games" if victim in measured
+                                    else ", oldest, none measured enough"))
+
+    # Retire every exploiter the main agent now beats at >= retireWinRate over
+    # >= minGames games (it has nothing left to teach). Returns how many were retired
+    def retireBeaten(self, retireWinRate, minGames, retiredFolder):
+        beaten = [v for v in self.versions if v.get("exploiter") and v["winRate"] is not None
+                  and v["games"] >= minGames and v["winRate"] >= retireWinRate]
+        for v in beaten:
+            self.retireExploiter(v, retiredFolder,
+                                 f"beaten, agent win rate {v['winRate']:.0%} over {v['games']} games")
+        return len(beaten)
+
+    def retireExploiter(self, victim, retiredFolder, why):
+        self.versions = [v for v in self.versions if v is not victim]
+        print(f"Exploiters: retiring {victim['name']} ({why})")
+        try:
+            os.makedirs(retiredFolder, exist_ok=True)
+            target = os.path.join(retiredFolder, os.path.basename(victim["path"]))
+            if os.path.exists(target):
+                shutil.rmtree(target, ignore_errors=True)
+            shutil.move(victim["path"], target)
+        except OSError as e:
+            print(f"Exploiters: couldn't move {victim['path']} to retired ({e!r}), it reloads next start")

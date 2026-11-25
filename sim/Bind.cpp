@@ -9,6 +9,7 @@
 #include "obs/DefaultObs.h"
 #include "obs/DefaultObsPadded.h"
 #include "obs/AdvancedObs.h"
+#include "obs/EnvixityObsPadded.h"
 #include "obs/AttentionObs.h"
 #include "rewards/CommonRewards.h"
 #include "rewards/ZeroSumReward.h"
@@ -487,6 +488,7 @@ NB_MODULE(_sim, m) {
 	nb::class_<DefaultObs, ObsBuilder>(m, "DefaultObs").def(nb::init<>());
 	nb::class_<DefaultObsPadded, DefaultObs>(m, "DefaultObsPadded").def(nb::init<int>(), "maxPlayers"_a);
 	nb::class_<AdvancedObs, ObsBuilder>(m, "AdvancedObs").def(nb::init<>());
+	nb::class_<EnvixityObsPadded, AdvancedObs>(m, "EnvixityOBSPadded").def(nb::init<int, bool>(), "maxPlayers"_a, "shuffleSlots"_a = true);
 	nb::class_<AttentionObs, AdvancedObs>(m, "AttentionObs").def(nb::init<int>(), "maxPlayers"_a = 3);
 
 	// Action parsers
@@ -528,6 +530,7 @@ NB_MODULE(_sim, m) {
 	REWARD(TouchBallReward);
 	REWARD(SpeedReward);
 	REWARD(WavedashReward);
+	REWARD(WalldashReward);
 	REWARD(PickupBoostReward);
 	REWARD(AirReward);
 	REWARD(TouchAccelReward);

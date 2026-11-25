@@ -113,10 +113,34 @@ namespace RLGC {
 			if (!player.prev)
 				return 0;
 
-			if (player.isOnGround && (player.prev->isFlipping && !player.prev->isOnGround)) {
-				float r = RS_CLAMP((player.vel.Length() - player.prev->vel.Length()) / 500.f, 0, 1);
+			if (player.pos.z >= 256) {
+				return 0;
+			}
+
+			else if (player.isOnGround && (player.prev->isFlipping && !player.prev->isOnGround)) {
+				float r = RS_CLAMP((player.prev->vel.Length() - player.vel.Length()) / 500.f, 0, 1);
 				return r;
 			} else {
+				return 0;
+			}
+		}
+	};
+
+	class WalldashReward : public Reward {
+	public:
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
+			if (!player.prev)
+				return 0;
+
+			if (player.pos.z < 256) {
+				return 0;
+			}
+
+			else if (player.isOnGround && (player.prev->isFlipping && !player.prev->isOnGround)) {
+				float r = RS_CLAMP((player.prev->vel.Length() - player.vel.Length()) / 500.f, 0, 1);
+				return r;
+			}
+			else {
 				return 0;
 			}
 		}

@@ -736,6 +736,14 @@ def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersion
     # trained in. Older saves predate it, so a missing entry downgrades to a warning
     # (the size checks above are all that's left to catch a mismatch for those)
     savedEnv = state.get("envVersions")
+    # AdvancedObs and EnvixityObsPadded saves can play/teach in each other's envs:
+    # distill's obs adapters convert the env obs (the obs version differs, the action table must not)
+    def obsKind(v):
+        v = str(v)
+        return "adv" if v.startswith("advancedobs:") else "env" if v.startswith("envixityobspadded:") else None
+    if (envVersions is not None and savedEnv is not None and savedEnv != envVersions
+            and {obsKind(savedEnv.get("obs")), obsKind(envVersions.get("obs"))} == {"adv", "env"}):
+        savedEnv = dict(savedEnv, obs=envVersions["obs"])
     if envVersions is not None and savedEnv is not None and savedEnv != envVersions:
         raise RuntimeError(
             f"{label} \"{path}\" was trained on a different environment "

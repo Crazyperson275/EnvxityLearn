@@ -915,7 +915,7 @@ class Learner:
                 {"obs": self.envSet.obsVersion, "actionTable": self.envSet.actionTableHash})
             adapter = makeObsAdapter(
                 self.envSet.obsSize, self.envSet.numPlayers // len(self.envSet.arenaPlayerStartIdx),
-                teacher.obsSize, context="Teacher pull")
+                teacher.obsSize, context="Teacher pull", studentObsVersion=self.envSet.obsVersion)
             if adapter is not None and teacher.cfg.attention:
                 raise RuntimeError("Cross-team-size projection isn't supported for attention obs")
             self.teacherPull = TeacherPull(teacher, adapter, cfg.transferPullValueWeight)
