@@ -146,6 +146,78 @@ namespace RLGC {
 		}
 	};
 
+	// Rewards ground dashes chained back to back (same dash detection as WavedashReward).
+	// The first dash of a chain pays nothing; each follow-up that lands within `window` seconds
+	// pays min(chain - 1, maxChain) / maxChain, scaled by speed / CAR_MAX_SPEED.
+	// A dash losing more than `maxSpeedLoss` breaks the chain.
+	class ChainDashReward : public Reward {
+	public:
+		float window;
+		int maxChain;
+		float maxSpeedLoss;
+
+	private:
+		struct Chain {
+			int count = 0;
+			float timeSinceDash = 0;
+		};
+
+		std::vector<Chain> chains;
+		std::vector<float> rewards;
+
+	public:
+		ChainDashReward(float window = 0.8f, int maxChain = 3, float maxSpeedLoss = 50.f)
+			: window(window), maxChain(RS_MAX(maxChain, 1)), maxSpeedLoss(maxSpeedLoss) {}
+
+		virtual void Reset(const GameState& state) override {
+			chains.assign(state.players.size(), Chain());
+			rewards.assign(state.players.size(), 0);
+		}
+
+		virtual void PreStep(const GameState& state) override {
+			size_t n = state.players.size();
+			if (chains.size() != n)
+				chains.assign(n, Chain());
+			rewards.assign(n, 0);
+
+			for (size_t i = 0; i < n; i++) {
+				const Player& p = state.players[i];
+				Chain& c = chains[i];
+
+				if (p.isDemoed) {
+					c = Chain();
+					continue;
+				}
+
+				c.timeSinceDash += state.deltaTime;
+
+				bool dashed = p.prev && p.pos.z < 100 && p.isOnGround && p.prev->isFlipping && !p.prev->isOnGround;
+				if (!dashed)
+					continue;
+
+				float speed = p.vel.Length();
+				if (p.prev->vel.Length() - speed > maxSpeedLoss) {
+					c = Chain();
+					continue;
+				}
+
+				// Half a step of slack so float accumulation can't drop a dash landing exactly on the window
+				bool linked = c.count > 0 && c.timeSinceDash <= window + state.deltaTime * 0.5f;
+				c.count = linked ? c.count + 1 : 1;
+				c.timeSinceDash = 0;
+
+				float chainFrac = RS_MIN(c.count - 1, maxChain) / (float)maxChain;
+				rewards[i] = chainFrac * RS_CLAMP(speed / CommonValues::CAR_MAX_SPEED, 0, 1);
+			}
+		}
+
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
+			if (player.index < 0 || player.index >= (int)rewards.size())
+				return 0;
+			return rewards[player.index];
+		}
+	};
+
 	class PickupBoostReward : public Reward {
 	public:
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {

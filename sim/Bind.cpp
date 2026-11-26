@@ -605,6 +605,8 @@ NB_MODULE(_sim, m) {
 	nb::class_<SaveBoostReward, Reward>(m, "SaveBoostReward").def(nb::init<float>(), "exponent"_a = 0.5f);
 	nb::class_<StrongTouchReward, Reward>(m, "StrongTouchReward")
 		.def(nb::init<float, float>(), "minSpeedKPH"_a = 20, "maxSpeedKPH"_a = 130);
+	nb::class_<ChainDashReward, Reward>(m, "ChainDashReward")
+		.def(nb::init<float, int, float>(), "window"_a = 0.8f, "maxChain"_a = 3, "maxSpeedLoss"_a = 50.f);
 	nb::class_<AerialDistanceReward, Reward>(m, "AerialDistanceReward")
 		.def(nb::init<float, float, float, float>(),
 			"heightScale"_a, "distanceScale"_a, "minTouchGap"_a = 0.3f, "minSeparation"_a = 250.f);

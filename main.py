@@ -23,14 +23,15 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
         (sim.ZeroSumReward(sim.PossessionReward(stepInterval=4), 0, 1), 0.25),
-        #(sim.ZeroSumReward(sim.AerialDistanceReward(0, 500, minSeparation=0.0), 1, 1), 1),
+        #(sim.ZeroSumReward(sim.AerialDistanceReward(0, 250, minSeparation=0.0), 1, 1), 1),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
-        (sim.WalldashReward(), 100),
+        (sim.WalldashReward(), 50),
         (sim.WavedashReward(), 100),
+        (sim.ChainDashReward(), 100),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -45,9 +46,9 @@ def makeEnv(idx):
     env.obsBuilder = sim.EnvixityOBSPadded(maxPlayers=3)
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.3),
-        (sim.RandomMutator(True, True, False), 0.5),
-        (sim.RandomMutator(True, True, True), 0.2)
+        (sim.KickoffMutator(), 0.7),
+        (sim.RandomMutator(True, True, False), 0.3),
+        #(sim.RandomMutator(True, True, True), 0.2)
 
     ])
     return env
@@ -213,7 +214,7 @@ def main():
     # 10% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~5%
-    cfg.pastOpponentChance = 0.1
+    cfg.pastOpponentChance = 0.2
     cfg.tsPerVersion = 50_000_000
     cfg.maxOldVersions = 32
     # Full pool: drop the version the agent beats most (not the oldest)
@@ -233,7 +234,7 @@ def main():
     # folder) - use frozen checkpoints, not a folder an active run is still writing.
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
-   # cfg.externalOpponents = [r""]
+    #cfg.externalOpponents = [r""]
     cfg.pfsp.externalFloor = 0.0
 
     # Main exploiter phases (AlphaStar): every everySteps the main run pauses and the
@@ -278,7 +279,7 @@ def main():
 
     cfg.renderTimeScale = 1.5
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = False
+    cfg.renderMode = True
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 
