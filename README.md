@@ -67,6 +67,16 @@ Don't train the same run in both places at once: they share one wandb run, and o
 
 **Keeping it up to date:** nothing to do. Every `train` uploads your current code, installs `requirements.txt`, and rebuilds the simulator if the C++/Rust changed. The two exceptions: new untracked folders that `main.py` reads go in `UPLOAD_FOLDERS`, and a new top-level Python file or package needs a line in the image in `modal_app.py`.
 
+## Backups
+
+Press `B` while training to save a backup after the current iteration, or set `cfg.tsPerBackup` in `main.py` for automatic ones. Each backup is a folder in `cfg.backupFolder` (relative paths work like the checkpoint folder's, so `out/build/x64-RelWithDebInfo/backups` with `RLMind.exe`) holding:
+
+- `checkpoints/`: the model, its stats, the policy versions, exploiters and best save
+- `config.json`: every learner setting, the rewards with their weights, and the env setup
+- `source/`: `main.py` and `sim/rewards` as they were when training started
+
+To restore, stop training, move your current `checkpoints` folder away, copy the backup's `checkpoints` folder in its place, and copy `source/main.py` (and any reward files you changed) back. Rebuild `_sim` if you restored reward files. Models from `cfg.externalOpponents` and `cfg.transferFrom` are not copied.
+
 ## Credits
 
 Most of this project wouldn't exist without [ZealanL](https://github.com/ZealanL)'s original [GigaLearnCPP](https://github.com/ZealanL/GigaLearnCPP-Leak) and [RocketSim](https://github.com/ZealanL/RocketSim), along with [VirxEC](https://github.com/VirxEC)'s work on RocketSim.

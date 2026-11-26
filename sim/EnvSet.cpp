@@ -164,6 +164,9 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 }
 
 void RLGC::EnvSet::StepFirstHalf(bool async) {
+	if (firstHalfPending)
+		RG_ERR_CLOSE("stepFirstHalf() called twice without a stepSecondHalf() in between");
+	firstHalfPending = true;
 
 	auto fnStepArena = [&](int arenaIdx) {
 		Arena* arena = arenas[arenaIdx];
@@ -215,6 +218,9 @@ void RLGC::EnvSet::StepFirstHalf(bool async) {
 }
 
 void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
+	if (!firstHalfPending)
+		RG_ERR_CLOSE("stepSecondHalf() called without a stepFirstHalf() before it");
+	firstHalfPending = false;
 
 	auto fnStepArenas = [&](int arenaIdx) {
 
@@ -426,6 +432,8 @@ void RLGC::EnvSet::ResetArena(int index) {
 }
 
 void RLGC::EnvSet::Reset() {
+	if (firstHalfPending)
+		RG_ERR_CLOSE("reset() called between stepFirstHalf() and stepSecondHalf()");
 	for (int i = 0; i < arenas.size(); i++)
 		if (state.terminals[i])
 			pool->StartJobAsync([this, i] { ResetArena(i); });

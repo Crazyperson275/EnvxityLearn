@@ -220,7 +220,10 @@ class AttentionEncoder(nn.Module):
 def policyProbs(models, obs, masks, temperature):
     if "sharedHead" in models:
         obs = models["sharedHead"](obs)
-    logits = models["policy"](obs) / temperature
+    return maskedProbs(models["policy"](obs) / temperature, masks)
+
+
+def maskedProbs(logits, masks):
     probs = torch.softmax(logits + actionDisabledLogit * (~masks), -1)
     return probs.clamp(actionMinProb, 1)
 

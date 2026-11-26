@@ -53,6 +53,14 @@ add_dependencies(_sim rsbridge)
 target_link_libraries(_sim PRIVATE "${BRIDGE_LIB}" ${BRIDGE_DEPS})
 set_target_properties(_sim PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/sim")
 
+if (MSVC)
+	# Full inlining, link-time code generation and AVX2 for the game code (RelWithDebInfo's
+	# default is /Ob1, so cl warns D9025 about overriding it). /fp stays at the default
+	# /fp:precise: /fp:fast or /fp:contract would change the simulation's results
+	target_compile_options(_sim PRIVATE "$<$<NOT:$<CONFIG:Debug>>:/Ob3;/GL;/arch:AVX2>")
+	target_link_options(_sim PRIVATE "$<$<NOT:$<CONFIG:Debug>>:/LTCG;/INCREMENTAL:NO;/OPT:REF;/OPT:ICF>")
+endif()
+
 if (WIN32)
 	# RLMind.exe, starts Python and runs main.py
 	add_executable(RLMind sim/RLMind.cpp)

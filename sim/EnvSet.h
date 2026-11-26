@@ -152,6 +152,11 @@ struct EnvSetConfig {
 
 		////////////////////
 		
+		// Every step is exactly one StepFirstHalf() then one StepSecondHalf(). A missing
+		// first half would silently drop actionDelay ticks per step, so both (and Reset())
+		// throw when called out of order
+		bool firstHalfPending = false;
+
 		void StepFirstHalf(bool async);
 		void StepSecondHalf(const IList& actionIndices, bool async);
 		void Sync() { pool->WaitUntilDone(); }

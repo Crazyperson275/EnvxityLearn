@@ -113,7 +113,7 @@ namespace RLGC {
 			if (!player.prev)
 				return 0;
 
-			if (player.pos.z >= 256) {
+			if (player.pos.z >= 100) {
 				return 0;
 			}
 
@@ -132,7 +132,7 @@ namespace RLGC {
 			if (!player.prev)
 				return 0;
 
-			if (player.pos.z < 256) {
+			if (player.pos.z < 100) {
 				return 0;
 			}
 

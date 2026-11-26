@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 import sim
+from .backup import Backups, pruneAutoBackups
 from .earlystop import EarlyStopConfig, EarlyStopper, poolFingerprint
 from .entropy import EntropyController, EntropyControllerConfig
 from .exploiter import ExploiterConfig, ExploiterPhase
@@ -98,6 +99,19 @@ class LearnerConfig:
     checkpointFolder: str = "checkpoints"
     tsPerSave: int = 1_000_000
     checkpointsToKeep: int = 8
+
+    # Backups (see backup.py): the checkpoint with its policy versions and exploiters,
+    # all of these settings, the rewards, and main.py. Press 'B' to make one, or set
+    # tsPerBackup > 0 for automatic ones. Relative paths work like checkpointFolder's.
+    # backupsToKeep limits the automatic ones only (0 keeps all)
+    backupFolder: str = "backups"
+    tsPerBackup: int = 0
+    backupsToKeep: int = 5
+
+    # Windows only: opt the process out of background power throttling (EcoQoS), which
+    # otherwise slows env stepping a lot while the window is minimized or unfocused.
+    # Costs power and heat, and competes harder with whatever else is running
+    disablePowerThrottling: bool = True
 
     randomSeed: int = -1  # -1 uses the current time
     device: str = "auto"  # auto, cuda or cpu
@@ -325,12 +339,37 @@ displayRows = [
 ]
 
 
+# See LearnerConfig.disablePowerThrottling. Process-wide, no system setting changes
+def disableWindowsPowerThrottling():
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class PowerThrottlingState(ctypes.Structure):
+        _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    # ControlMask EXECUTION_SPEED (1) with StateMask 0: never throttle execution speed
+    state = PowerThrottlingState(1, 1, 0)
+    processPowerThrottling = 4
+    if kernel32.SetProcessInformation(kernel32.GetCurrentProcess(), processPowerThrottling,
+                                      ctypes.byref(state), ctypes.sizeof(state)):
+        print("\tWindows power throttling disabled for this process")
+    else:
+        print(f"\tWARNING: couldn't disable Windows power throttling (error {ctypes.get_last_error()})")
+
+
 class Learner:
     def __init__(self, makeEnv, cfg, stepCallback=None):
         self.cfg = cfg
         self.stepCallback = stepCallback
         # Set from any thread to save and quit after the current iteration, same as 'Q'
         self.quitEvent = threading.Event()
+        # Same for 'B': back up after the current iteration
+        self.backupEvent = threading.Event()
 
         if cfg.renderMode:
             cfg.numGames = 1
@@ -347,6 +386,8 @@ class Learner:
         sim.init(cfg.collisionMeshesPath, silent=True)
 
         print("Learner::Learner():")
+        if cfg.disablePowerThrottling:
+            disableWindowsPowerThrottling()
         if cfg.randomSeed == -1:
             cfg.randomSeed = int(time.time() * 1000) % 2**31
         torch.manual_seed(cfg.randomSeed)
@@ -359,10 +400,12 @@ class Learner:
         print("\tUsing CUDA GPU device..." if self.device.type == "cuda" else "\tUsing CPU device...")
 
         print("\tCreating envs...")
+        envs = [makeEnv(i) for i in range(cfg.numGames)]
         self.envSet = sim.EnvSet(
-            [makeEnv(i) for i in range(cfg.numGames)], cfg.tickSkip, cfg.actionDelay, cfg.addRewardsToMetrics,
+            envs, cfg.tickSkip, cfg.actionDelay, cfg.addRewardsToMetrics,
             vizRewards=cfg.renderMode or cfg.vizRewards)
         self.rewardScheduler = RewardScheduler(cfg.rewardSchedules, self.envSet) if cfg.rewardSchedules else None
+        self.backups = Backups(makeEnv, envs[0], self.envSet.rewardNames)
 
         print("\tMaking PPO learner...")
         self.ppo = PPO(
@@ -531,9 +574,12 @@ class Learner:
         # Experience keys that get uploaded to the GPU: gathered straight into pinned
         # buffers so the H2D copies in consume() are fast and asynchronous
         self.pinExp = self.device.type == "cuda"
-        # takeEpisodes() gathers the wide arrays (obs, masks) on these threads
-        self.gatherThreads = min(8, os.cpu_count() or 1)
-        self.gatherPool = ThreadPoolExecutor(self.gatherThreads, "gather")
+        # takeEpisodes() copies the wide arrays (obs, masks) in C++ on this many threads.
+        # In overlap mode the whole copy runs on the one gather worker, so the collector
+        # goes straight on to its next batch (see takeEpisodesAsync)
+        self.gatherThreads = min(4, os.cpu_count() or 1)
+        self.gatherExecutor = ThreadPoolExecutor(1, "gather")
+        self.gatherFutures = []
         self.uploadKeys = ("obs", "masks", "actions", "logProbs")
         # Under fp16 autocast the first Linear rounds obs to fp16 anyway, so the
         # gathered obs are stored as fp16: same numbers, half the VRAM/upload. The
@@ -579,13 +625,11 @@ class Learner:
                 raise RuntimeError("Obs builder produced a NaN/inf value")
             obs = self._keep("obs", envSet.obs)
             masks = self._keep("masks", envSet.actionMasks)
-
-            envSet.stepFirstHalf()
             t2 = time.perf_counter()
             tm["Reset"] += t1 - t0
             tm["Obs Copy"] += t2 - t1
 
-            groups = self.opponents.groups if self.opponents is not None else ()
+            units = self.opponents.inferUnits if self.opponents is not None else ()
             # On the collector's own stream in overlap mode, so replays never queue
             # behind the learner's kernels on the default stream
             streamCtx = torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
@@ -599,12 +643,16 @@ class Learner:
                         # sync: a round trip per actor each waited out whatever
                         # learner kernel was running (cfg.batchActorSync)
                         actor.launch(obs, masks)
-                        launched = [g for g in groups if isinstance(g.actor, GraphedActor)]
-                        for g in launched:
-                            g.actor.launch(obs[g.playerIdx], masks[g.playerIdx])
+                        launched = [u for u in units if isinstance(u.actor, GraphedActor)]
+                        for u in launched:
+                            u.actor.launch(obs[u.playerIdx], masks[u.playerIdx])
+                        # The first half (the old actions, actionDelay ticks) runs while the
+                        # GPU does. Both branches call it exactly once, EnvSet checks that
+                        envSet.stepFirstHalf()
                         torch.cuda.current_stream().synchronize()
                         actions, logProbs = actor.fetch()
                     else:
+                        envSet.stepFirstHalf()
                         actions, logProbs = actor(obs, masks)
                         launched = ()
                     t3 = time.perf_counter()
@@ -612,18 +660,16 @@ class Learner:
                     # and the re-derivation, so both see the same weights
                     if checkEvery > 0 and numSteps % checkEvery == 0:
                         self._checkBehaviourLogProbs(report, actorModels, obs, masks, actions, logProbs)
-                if groups:
-                    # Orange players in past-opponent games act with their group's version
-                    for g in groups:
-                        oppIdx = g.playerIdx
-                        if g in launched:
-                            oppActions, oppLogProbs = g.actor.fetch()
-                        else:
-                            oppActions, oppLogProbs = g.actor(obs[oppIdx], masks[oppIdx])
-                        if checkEvery > 0 and numSteps % checkEvery == 0:
-                            self._checkOpponentLogProbs(report, g, obs[oppIdx], masks[oppIdx], oppActions, oppLogProbs)
-                        actions[oppIdx] = oppActions
-                        logProbs[oppIdx] = oppLogProbs
+                # Orange players in past-opponent games act with their group's version
+                for u in units:
+                    if u in launched:
+                        oppActions, oppLogProbs = u.actor.fetch()
+                    else:
+                        oppActions, oppLogProbs = u.actor(obs[u.playerIdx], masks[u.playerIdx])
+                    if checkEvery > 0 and numSteps % checkEvery == 0:
+                        self._checkOpponentLogProbs(report, u, obs, masks, oppActions, oppLogProbs)
+                    actions[u.outIdx] = oppActions[u.rows]
+                    logProbs[u.outIdx] = oppLogProbs[u.rows]
             t4 = time.perf_counter()
             tm["Main Infer"] += t3 - t2
             tm["Opp Infer"] += t4 - t3
@@ -713,26 +759,28 @@ class Learner:
             raise RuntimeError(f"Stored behaviour log probs don't match the acting weights: "
                                f"mean |err| {err.mean():.3g}, max {err.max():.3g}")
 
-    # Same check for a past-opponent group's graphed actor: each actor must get back
-    # its own results (the batched launch/fetch in collect()). Externals behind an
-    # obs adapter aren't GraphedActors over raw obs, so they're skipped
+    # Same check for the past-opponent actors: every version's players must get that
+    # version's log probs back (the batched launch/fetch in collect(), and the slices of
+    # a stacked actor). Externals behind an obs adapter have no members, they're skipped
     @torch.no_grad()
-    def _checkOpponentLogProbs(self, report, group, obs, masks, actions, logProbs):
-        policy = getattr(group.actor, "ppo", None)
-        if not isinstance(group.actor, GraphedActor) or not isinstance(policy, StaticPolicy) or logProbs is None:
+    def _checkOpponentLogProbs(self, report, unit, obs, masks, actions, logProbs):
+        if not isinstance(unit.actor, GraphedActor) or logProbs is None:
             return
-        rows = self.collectRng.choice(len(obs), size=min(64, len(obs)), replace=False)
         dev = self.device
-        with torch.autocast("cuda", enabled=policy.useFP16 and dev.type == "cuda"):
-            probs = policyProbs(policy.models, torch.from_numpy(obs[rows]).to(dev),
-                                torch.from_numpy(masks[rows]).to(dev).bool(), policy.temperature)
-        taken = torch.from_numpy(actions[rows].astype(np.int64)).to(dev).unsqueeze(-1)
-        ref = probs.float().log().gather(-1, taken).flatten().cpu().numpy()
-        err = np.abs(ref - logProbs[rows])
-        report.addAvg("Debug/Opponent LogProb Err", float(err.mean()))
-        if not np.isfinite(err).all() or err.max() > 0.05 or err.mean() > 5e-3:
-            raise RuntimeError(f"Opponent {group.id} log probs don't match its weights: "
-                               f"mean |err| {err.mean():.3g}, max {err.max():.3g}")
+        for versionId, policy, span in unit.members:
+            rows = np.arange(span.start, span.stop)
+            rows = self.collectRng.choice(rows, size=min(64, len(rows)), replace=False)
+            players = unit.playerIdx[rows]
+            with torch.autocast("cuda", enabled=policy.useFP16 and dev.type == "cuda"):
+                probs = policyProbs(policy.models, torch.from_numpy(obs[players]).to(dev),
+                                    torch.from_numpy(masks[players]).to(dev).bool(), policy.temperature)
+            taken = torch.from_numpy(actions[rows].astype(np.int64)).to(dev).unsqueeze(-1)
+            ref = probs.float().log().gather(-1, taken).flatten().cpu().numpy()
+            err = np.abs(ref - logProbs[rows])
+            report.addAvg("Debug/Opponent LogProb Err", float(err.mean()))
+            if not np.isfinite(err).all() or err.max() > 0.05 or err.mean() > 5e-3:
+                raise RuntimeError(f"Opponent {versionId} log probs don't match its weights: "
+                                   f"mean |err| {err.mean():.3g}, max {err.max():.3g}")
 
     def addRewardMetrics(self, report):
         lastRewards = self.envSet.getLastRewards()
@@ -740,7 +788,31 @@ class Learner:
         for name, val in zip(self.envSet.rewardNames, lastRewards[games].mean(0)):
             report.addAvg("Rewards/" + name, val)
 
+    # The finished episodes as one flat batch
     def takeEpisodes(self):
+        return self._planEpisodes()()
+
+    # Same, but the copying runs on the gather worker and a future is returned. The
+    # bookkeeping is already done on return, so collect() can carry on right away
+    def takeEpisodesAsync(self):
+        # Drop finished gathers before planning: a future holds its batch's pinned
+        # buffers, which this batch's allocation should be able to reuse. Failed ones
+        # stay listed, so drainGathers() raises even if nobody read them
+        self.gatherFutures = [f for f in self.gatherFutures if not f.done() or f.exception()]
+        future = self.gatherExecutor.submit(self._planEpisodes())
+        self.gatherFutures.append(future)
+        return future
+
+    # Waits for every outstanding gather and raises its error. Only with no collector
+    # thread running
+    def drainGathers(self):
+        futures, self.gatherFutures = self.gatherFutures, []
+        for future in futures:
+            future.result()
+
+    # Works out which steps belong in the batch and advances the bookkeeping. Returns
+    # the function that does the copying (and must run before the next one's)
+    def _planEpisodes(self):
         steps = self.steps
         terminals = np.stack(steps["terminals"])
         numSteps, numPlayers = terminals.shape
@@ -756,8 +828,9 @@ class Learner:
         stepIdx = np.repeat(self.epStart, counts) + offsets
 
         # Gather step by step, stacking every stored step gets slow once long episodes carry over
-        order = np.argsort(stepIdx, kind="stable")
-        bounds = np.searchsorted(stepIdx[order], np.arange(numSteps + 1))
+        playerIdx = playerIdx.astype(np.int64)
+        order = np.argsort(stepIdx, kind="stable").astype(np.int64)
+        bounds = np.searchsorted(stepIdx[order], np.arange(numSteps + 1)).astype(np.int64)
         active = np.flatnonzero(np.diff(bounds))
         exp = {}
         for key, vals in steps.items():
@@ -765,28 +838,13 @@ class Learner:
             # Keys destined for the GPU land in fresh pinned buffers (torch's caching
             # host allocator reuses the blocks, and tracks pending async copies, so
             # this is cheap and safe even while the previous batch is still uploading)
-            buf = None
             if self.pinExp and key in self.uploadKeys:
                 dtype = torch.float16 if key == "obs" and self.obsHalf else torch.from_numpy(vals[0]).dtype
-                buf = torch.empty(shape, dtype=dtype, pin_memory=True)
-                out = buf.numpy()
+                exp[key] = torch.empty(shape, dtype=dtype, pin_memory=True)
             else:
-                out = np.empty(shape, vals[0].dtype)
+                exp[key] = np.empty(shape, vals[0].dtype)
 
-            def gather(ts):
-                for t in ts:
-                    rows = order[bounds[t]:bounds[t + 1]]
-                    out[rows] = vals[t][playerIdx[rows]]
-
-            # Each timestep writes its own rows, and numpy drops the GIL for the copy
-            # (and the fp16 conversion, most of this function's time), so chunks of
-            # timesteps run in parallel. 1D arrays are too small to be worth it
-            if out.ndim > 1:
-                list(self.gatherPool.map(gather, np.array_split(active, self.gatherThreads * 2)))
-            else:
-                gather(active)
-            exp[key] = buf if buf is not None else out
-        truncRows = np.flatnonzero(exp["terminals"] == 2)
+        truncRows = np.flatnonzero(terminals[stepIdx, playerIdx] == 2)
         exp["truncNextObs"] = np.array(
             [self.truncNextObs.pop((self.stepBase + stepIdx[r], playerIdx[r])) for r in truncRows], np.float32
         ).reshape(len(truncRows), self.envSet.obsSize)
@@ -796,14 +854,32 @@ class Learner:
         # their stuck epStart would pin cut at 0 and nothing would ever be freed
         newStart = np.where(lastTerm >= self.epStart, lastTerm + 1, self.epStart)
         cut = newStart.min()
-        # The gathers above copied everything out, so these buffers are free again
-        for key, vals in steps.items():
-            if key in self.spare:
-                self.spare[key].extend(vals[:cut])
+        # The copy below reads these lists, whatever happens to self.steps meanwhile
+        sources = {key: vals[:] for key, vals in steps.items()}
+        for vals in steps.values():
             del vals[:cut]
         self.epStart = newStart - cut
         self.stepBase += cut
-        return exp
+
+        def gather():
+            for key, vals in sources.items():
+                out = exp[key]
+                if isinstance(out, torch.Tensor):
+                    out = out.numpy()
+                if out.ndim > 1:
+                    # Converts to fp16 where the buffer is fp16, GIL released
+                    sim.gatherRows(vals, order, bounds, playerIdx, out, self.gatherThreads)
+                else:
+                    for t in active:
+                        rows = order[bounds[t]:bounds[t + 1]]
+                        out[rows] = vals[t][playerIdx[rows]]
+            # Everything is copied out, so these buffers are free again. Only now:
+            # collect() may be running, and would overwrite them
+            for key, spare in self.spare.items():
+                spare.extend(sources[key][:cut])
+            return exp
+
+        return gather
 
     # The consumption half of an iteration: value pass, uploads, GAE and the PPO
     # update. Runs on the learner thread; safe to call while a collector thread
@@ -1041,8 +1117,11 @@ class Learner:
         quit = self.quitEvent.is_set()
         try:
             while msvcrt is not None and msvcrt.kbhit():
-                if msvcrt.getwch().upper() == "Q":
+                key = msvcrt.getwch().upper()
+                if key == "Q":
                     quit = True
+                elif key == "B":
+                    self.backupEvent.set()
         except OSError:
             pass  # No console attached (piped/bench runs) - nothing to read
         return quit
@@ -1071,6 +1150,7 @@ class Learner:
             # exploiter's progress needs saving (a restart resumes the phase)
             if quit or self.exploiter.saveDue:
                 self.exploiter.saveProgress()
+            self.backupIfDue(prevTimesteps)
             return quit
 
         # Same weights the skill matches just rated: nothing learns between
@@ -1087,7 +1167,42 @@ class Learner:
 
         if cfg.checkpointFolder and (quit or self.totalTimesteps // cfg.tsPerSave > prevTimesteps // cfg.tsPerSave):
             self.save()
+        self.backupIfDue(prevTimesteps)
         return quit
+
+    # Makes the backup asked for with 'B' and/or the tsPerBackup one
+    def backupIfDue(self, prevTimesteps):
+        cfg = self.cfg
+        manual = self.backupEvent.is_set()
+        auto = cfg.tsPerBackup > 0 and self.totalTimesteps // cfg.tsPerBackup > prevTimesteps // cfg.tsPerBackup
+        if manual or auto:
+            self.backupEvent.clear()
+            self.backup(auto=not manual)
+
+    # A failed backup (full disk, locked file) is reported and training carries on.
+    # During an exploiter phase it holds the main checkpoint the phase started from
+    # plus the phase's progress
+    def backup(self, auto=False):
+        cfg = self.cfg
+        if not cfg.checkpointFolder or not cfg.backupFolder:
+            print("Backup: needs cfg.checkpointFolder and cfg.backupFolder")
+            return None
+        try:
+            if self.exploiting:
+                self.exploiter.saveProgress()
+            elif self.lastSavedTimesteps != self.totalTimesteps:
+                self.save()
+            print("Backing up...")
+            weights = self.rewardScheduler.last if self.rewardScheduler else {}
+            folder = self.backups.write(cfg, cfg.checkpointFolder, cfg.backupFolder,
+                                        self.totalTimesteps, weights, auto)
+            print(f' > Backed up to "{os.path.abspath(folder)}"')
+            if auto:
+                pruneAutoBackups(cfg.backupFolder, cfg.backupsToKeep)
+            return folder
+        except Exception:
+            print("Backup: FAILED, training continues:\n" + traceback.format_exc())
+            return None
 
     def start(self, stepCallback=None):
         self.stepCallback = stepCallback or self.stepCallback
@@ -1106,7 +1221,7 @@ class Learner:
             if cfg.checkpointFolder:
                 self.save()  # Keeps the distilled baseline even if the run dies early
 
-        print("Press 'Q' to save and quit!")
+        print("Press 'Q' to save and quit, 'B' to back up!")
 
         if cfg.overlapCollectAndLearn and self.device.type == "cuda":
             return self.startOverlapped()
@@ -1170,8 +1285,7 @@ class Learner:
             if manager.groups:
                 # Opponent graphs built so far were captured at normal priority: drop
                 # them and let the collector re-deploy under its stream on its first pass
-                manager.groups = []
-                manager.externalActors.clear()
+                manager.dropActors()
                 manager.refreshDue = True
 
         collectorErrors = []
@@ -1222,7 +1336,7 @@ class Learner:
                     if stepsCollected == 0:
                         break
                     tTake = time.perf_counter()
-                    exp = self.takeEpisodes()
+                    exp = self.takeEpisodesAsync()
                     colReport["Timing/Take Episodes"] = time.perf_counter() - tTake
                     colReport["Collection Time"] = time.perf_counter() - t
                     while not stopEvent.is_set():
@@ -1263,6 +1377,9 @@ class Learner:
                     stepsCollected, exp, report = item
                     # Time spent waiting for experience: > 0 means collection is the bottleneck
                     report["Timing/Learner Idle"] = time.perf_counter() - waitStart
+                    gatherStart = time.perf_counter()
+                    exp = exp.result()  # Raises here if the gather failed
+                    report["Timing/Learner Gather Wait"] = time.perf_counter() - gatherStart
 
                     self.ppo.applyLRDecay(self.totalTimesteps, report,
                                           self.klController.factor if self.klController else 1)
@@ -1314,6 +1431,7 @@ class Learner:
                             raise RuntimeError("Collector didn't stop for the exploiter phase switch")
                         if collectorErrors:
                             break  # Raised from the finally below
+                        self.drainGathers()  # Batches dropped here still own step buffers
                         self.exploiter.switch()
                         publishSnapshot()
                         collectorStream.synchronize()
@@ -1326,6 +1444,12 @@ class Learner:
                 run.stopEvent.set()
                 if collectorExited:
                     collectorExited = joinThreadLoud(run.thread, "collector")
+                if collectorExited:
+                    try:
+                        self.drainGathers()
+                    except Exception:
+                        # Printed, not raised: it would mask the exception in flight
+                        print("Learner: a gather failed:\n" + traceback.format_exc())
                 # After the join: every learn() that used the teacher has finished
                 # (they all run on this thread), so freeing it can't race one
                 self._freeTeacherPull()

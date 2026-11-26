@@ -11,6 +11,7 @@ __pycache__/
 /rlbot/model/*
 !/rlbot/model/.gitkeep
 checkpoints/
+backups/
 checkpoints.backup-*/
 checkpoints.incoming-*/
 wandb/

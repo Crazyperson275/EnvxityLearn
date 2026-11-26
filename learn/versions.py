@@ -12,7 +12,7 @@ import torch
 import sim
 from .distill import makeObsAdapter
 from .opponents import StaticPolicy, shortTs
-from .ppo import loadPPO, makeActorFor, policyProbs, sampleActions
+from .ppo import GraphedActor, loadPPO, makeActorFor, policyProbs, sampleActions
 
 
 @dataclass
@@ -230,10 +230,19 @@ class PolicyVersions:
             # ~2.6ms step at 16 arenas). Fancy indexing copies, so the views can be
             # read before stepFirstHalf
             inputs = [(actor, idx, obs[idx], masks[idx]) for actor, idx in sides]
-            envSet.stepFirstHalf()
             actions = np.empty(envSet.numPlayers, np.int32)
-            for actor, idx, sideObs, sideMasks in inputs:
-                actions[idx] = actor(sideObs, sideMasks)[0]
+            if all(isinstance(actor, GraphedActor) for actor, _ in sides):
+                # Both replays queued, then one sync, with the first half running meanwhile
+                for actor, _, sideObs, sideMasks in inputs:
+                    actor.launch(sideObs, sideMasks)
+                envSet.stepFirstHalf()
+                torch.cuda.current_stream().synchronize()
+                for actor, idx, _, _ in inputs:
+                    actions[idx] = actor.fetch()[0]
+            else:
+                envSet.stepFirstHalf()
+                for actor, idx, sideObs, sideMasks in inputs:
+                    actions[idx] = actor(sideObs, sideMasks)[0]
             envSet.stepSecondHalf(actions)
 
             # Only read the ball on the rare passes where a goal actually ended a

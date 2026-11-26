@@ -23,14 +23,14 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
         (sim.ZeroSumReward(sim.PossessionReward(stepInterval=4), 0, 1), 0.25),
-        #(sim.ZeroSumReward(sim.AerialDistanceReward(50, 500, minSeparation=0.0), 1, 1), 1),
+        #(sim.ZeroSumReward(sim.AerialDistanceReward(0, 500, minSeparation=0.0), 1, 1), 1),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
-        (sim.WalldashReward(), 50),
-        (sim.WavedashReward(), 50),
+        (sim.WalldashReward(), 100),
+        (sim.WavedashReward(), 100),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -97,6 +97,13 @@ def main():
 
     cfg.tsPerSave = 10_000_000
     cfg.checkpointsToKeep = 50
+
+    # Press 'B' while training to back up the model, all settings, the rewards and this
+    # file to cfg.backupFolder. tsPerBackup > 0 also does it every that many steps,
+    # keeping the newest backupsToKeep of those (one is ~1GB with a full version pool)
+    cfg.backupFolder = "backups"
+    cfg.tsPerBackup = 500_000_000
+    cfg.backupsToKeep = 3
 
     # This is the scale for normalized entropy, it doesn't need changing if you add more actions
     # Starting point for the entropy controller below, it takes over from here
@@ -226,7 +233,7 @@ def main():
     # folder) - use frozen checkpoints, not a folder an active run is still writing.
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
-    cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/1s 26b"]
+   # cfg.externalOpponents = [r""]
     cfg.pfsp.externalFloor = 0.0
 
     # Main exploiter phases (AlphaStar): every everySteps the main run pauses and the
@@ -239,7 +246,7 @@ def main():
     # logs the phase under Exploiter/ keys, checkpoints/exploiters/phases.jsonl
     # every finished phase. 'Q' mid-phase saves the phase progress, the next start
     # resumes it
-    cfg.exploiter.enabled = True
+    cfg.exploiter.enabled = False
     cfg.exploiter.everySteps = 5_000_000_000
     cfg.exploiter.minSteps = 500_000_000
     cfg.exploiter.maxSteps = 1_500_000_000
@@ -250,10 +257,14 @@ def main():
     # Main side: exploiters the agent hasn't beaten yet hold exploiterFloor of the
     # past-opponent games (0.4 of pastOpponentChance 0.2 = 8% of all games), and once
     # all are beaten exploiterCheckShare keeps checking it hasn't forgotten them
-    cfg.pfsp.exploiterFloor = 0.2
+    cfg.pfsp.exploiterFloor = 0.0
     cfg.pfsp.exploiterCheckShare = 0.03
 
     cfg.overlapCollectAndLearn = True
+
+    # Windows: keep full CPU speed while the window is minimized or unfocused (uses
+    # more power, and competes harder with other programs)
+    cfg.disablePowerThrottling = True
 
     # Reward weight schedules: {name: (start, end, endSteps)}, linear from step 0
     # cfg.rewardSchedules = {
@@ -267,7 +278,7 @@ def main():
 
     cfg.renderTimeScale = 1.5
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = True
+    cfg.renderMode = False
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 
