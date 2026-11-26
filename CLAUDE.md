@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-RLMind: a personal rework of GigaLearnCPP, a Rocket League PPO training framework. The environment/simulation is C++ (RocketSim v3, written in Rust, bridged to C++), exposed to Python via nanobind as the `sim` module; the learning loop (PPO, distillation, opponent pools) is Python/PyTorch. Windows x64 only (uses `msvcrt`, MSVC, `.bat` scripts).
+RLMind: a personal rework of GigaLearnCPP, a Rocket League PPO training framework. The environment/simulation is C++ (RocketSim v3, written in Rust, bridged to C++), exposed to Python via nanobind as the `sim` module; the learning loop (PPO, distillation, opponent pools) is Python/PyTorch. Local training is Windows x64 (MSVC, `.bat` scripts); the `_sim` module and `learn/` also build and run on Linux for Modal.
 
 ## Requirements
 
@@ -44,6 +44,10 @@ $env:TTP_SEED=7; out\ttp_bench.exe G   # other scenario set; TTP_DUMP=1 prints p
 Suite X (`bench/suite_x.inc`) is the aerial benchmark: per scenario it searches strong arrival-time aerial policies in RocketSim; its truth is cached in `out/ttp_cache_X_<seed>_<n>_v<version>.bin` (bump `X_CACHE_VERSION` after changing the harness). Suite H is the old scripted aerial suite and does not grade aerials (its controller reaches few targets). Tools: `Y` traces one X case (`TTP_XI`), `J`/`Q` probe the jump profile and air rotation the aerial model's constants come from. `docs/aerial_timetopos_plan.md` has the aerial test plan, findings and results. Rollout gotchas: `SetState` leaves `flipTime = 0`, which pitch-locks air control for 0.3s (set it high), dead boost pads re-arm after their normal cooldown (re-kill them), and keep cars away from the ball's default spawn at the center.
 
 Last results are in `bench/results/`; `TimeToBall` calls the shared `timeToBallScan` in `TimeToPos.h`, so the bench exercises the production code path.
+
+## Modal
+
+`modal_app.py` (settings: `modal_config.py`, usage: README) trains `main.py` on Modal. It builds `_sim` on Linux, so keep C++ portable (GCC needs explicit standard includes; `RLMind.exe` is `WIN32`-only in CMake). A new top-level Python file or package must be added to its image. It wraps `main.Learner` to apply `modal_config.OVERRIDES` and to set `learner.quitEvent` (the non-keyboard 'Q'), so `main.py` has to keep building its learner through that name. `RLMIND_THREADS` sets the global env thread pool size. Run it with `py -3.13`; it spends the user's money, so don't start it unasked.
 
 ## Tests
 

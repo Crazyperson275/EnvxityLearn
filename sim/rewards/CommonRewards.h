@@ -118,7 +118,7 @@ namespace RLGC {
 			}
 
 			else if (player.isOnGround && (player.prev->isFlipping && !player.prev->isOnGround)) {
-				float r = RS_CLAMP((player.prev->vel.Length() - player.vel.Length()) / 500.f, 0, 1);
+				float r = RS_CLAMP((player.vel.Length() - player.prev->vel.Length()) / 500.f, 0, 1);
 				return r;
 			} else {
 				return 0;
@@ -137,7 +137,7 @@ namespace RLGC {
 			}
 
 			else if (player.isOnGround && (player.prev->isFlipping && !player.prev->isOnGround)) {
-				float r = RS_CLAMP((player.prev->vel.Length() - player.vel.Length()) / 500.f, 0, 1);
+				float r = RS_CLAMP((player.vel.Length() - player.prev->vel.Length()) / 500.f, 0, 1);
 				return r;
 			}
 			else {

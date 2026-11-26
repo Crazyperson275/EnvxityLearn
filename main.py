@@ -23,14 +23,14 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
         (sim.ZeroSumReward(sim.PossessionReward(stepInterval=4), 0, 1), 0.25),
-        #(sim.ZeroSumReward(sim.AerialDistanceReward(250, 500, minSeparation=0.0), 1, 1), 1),
+        #(sim.ZeroSumReward(sim.AerialDistanceReward(50, 500, minSeparation=0.0), 1, 1), 1),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
-        (sim.WalldashReward(), 20),
-        (sim.WavedashReward(), 20),
+        (sim.WalldashReward(), 50),
+        (sim.WavedashReward(), 50),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -84,7 +84,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 3_00_000
+    ts_itr = 1_000_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -179,7 +179,7 @@ def main():
     # too (this 1v1 model teaching the 2v2 student): the teacher watches a projected
     # obs - itself + the opponent nearest the ball - so its 1s habits become the
     # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
-    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/other models/1s 26b"
+    cfg.transferFrom = r""
     cfg.transferDistillSteps = 50_000_000          # total env steps of distillation
     cfg.transferDistillPhaseSteps = 1_000_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
@@ -227,7 +227,7 @@ def main():
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
     cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/1s 26b"]
-    cfg.pfsp.externalFloor = 0.2
+    cfg.pfsp.externalFloor = 0.0
 
     # Main exploiter phases (AlphaStar): every everySteps the main run pauses and the
     # model, starting from the main weights, trains as blue in every game against a
@@ -239,8 +239,8 @@ def main():
     # logs the phase under Exploiter/ keys, checkpoints/exploiters/phases.jsonl
     # every finished phase. 'Q' mid-phase saves the phase progress, the next start
     # resumes it
-    cfg.exploiter.enabled = False
-    cfg.exploiter.everySteps = 10_000_000_000
+    cfg.exploiter.enabled = True
+    cfg.exploiter.everySteps = 5_000_000_000
     cfg.exploiter.minSteps = 500_000_000
     cfg.exploiter.maxSteps = 1_500_000_000
     cfg.exploiter.targetWinRate = 0.7
@@ -267,7 +267,7 @@ def main():
 
     cfg.renderTimeScale = 1.5
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = False
+    cfg.renderMode = True
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

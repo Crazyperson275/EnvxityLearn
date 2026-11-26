@@ -11,6 +11,8 @@ __pycache__/
 /rlbot/model/*
 !/rlbot/model/.gitkeep
 checkpoints/
+checkpoints.backup-*/
+checkpoints.incoming-*/
 wandb/
 .vs/
 CMakeUserPresets.json

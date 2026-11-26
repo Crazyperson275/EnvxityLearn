@@ -4,6 +4,14 @@
 #define RS_VERSION "3.0.0"
 
 #include <stdint.h>
+// MSVC pulls these in transitively, GCC (the Modal build) does not
+#include <cfloat>
+#include <climits>
+#include <cstddef>
+#include <cstdlib>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
 #include <iostream>
 #include <string>
 #include <vector>

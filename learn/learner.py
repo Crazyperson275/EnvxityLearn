@@ -3,7 +3,6 @@ import faulthandler
 import glob
 import json
 import math
-import msvcrt
 import os
 import pickle
 import queue
@@ -14,8 +13,14 @@ import threading
 import time
 import traceback
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+
+try:
+	import msvcrt  # 'Q' to quit, Windows consoles only
+except ImportError:
+	msvcrt = None  # Linux (modal_app.py): quitting goes through Learner.quitEvent
 
 import numpy as np
 import torch
@@ -324,6 +329,8 @@ class Learner:
     def __init__(self, makeEnv, cfg, stepCallback=None):
         self.cfg = cfg
         self.stepCallback = stepCallback
+        # Set from any thread to save and quit after the current iteration, same as 'Q'
+        self.quitEvent = threading.Event()
 
         if cfg.renderMode:
             cfg.numGames = 1
@@ -480,6 +487,9 @@ class Learner:
         self.playerGame = np.repeat(np.arange(len(starts)), np.diff(np.append(starts, numPlayers)))
         self.steps = {key: [] for key in ("obs", "masks", "actions", "logProbs", "rewards", "terminals")}
         self.stepBase = 0  # Absolute index of steps[...][0]
+        # Buffers of finished steps, reused by collect(): a fresh multi-MB array every step
+        # costs several times more in page faults than the copy itself, far more on Linux VMs
+        self.spare = {"obs": [], "masks": []}
         self.epStart = np.zeros(numPlayers, np.int64)  # Where each player's current episode starts in steps
         self.epLen = np.zeros(numPlayers, np.int64)
         self.truncNextObs = {}  # (absolute step, player): obs after the truncated step
@@ -521,6 +531,9 @@ class Learner:
         # Experience keys that get uploaded to the GPU: gathered straight into pinned
         # buffers so the H2D copies in consume() are fast and asynchronous
         self.pinExp = self.device.type == "cuda"
+        # takeEpisodes() gathers the wide arrays (obs, masks) on these threads
+        self.gatherThreads = min(8, os.cpu_count() or 1)
+        self.gatherPool = ThreadPoolExecutor(self.gatherThreads, "gather")
         self.uploadKeys = ("obs", "masks", "actions", "logProbs")
         # Under fp16 autocast the first Linear rounds obs to fp16 anyway, so the
         # gathered obs are stored as fp16: same numbers, half the VRAM/upload. The
@@ -564,8 +577,8 @@ class Learner:
             # old np.isfinite scan over the whole obs buffer was ~0.2ms per pass
             if not envSet.obsFinite.all():
                 raise RuntimeError("Obs builder produced a NaN/inf value")
-            obs = envSet.obs.copy()
-            masks = envSet.actionMasks.copy()
+            obs = self._keep("obs", envSet.obs)
+            masks = self._keep("masks", envSet.actionMasks)
 
             envSet.stepFirstHalf()
             t2 = time.perf_counter()
@@ -674,6 +687,13 @@ class Learner:
             report["Timing/Collect " + name] = val
         return numSteps * int(self.trainMask.sum())
 
+    # A copy of an env view that lives in self.steps[key] until takeEpisodes() is done with it
+    def _keep(self, key, view):
+        spare = self.spare[key]
+        buf = spare.pop() if spare else np.empty_like(view)
+        np.copyto(buf, view)
+        return buf
+
     # LearnerConfig.checkBehaviourLogProbs: the log probs the actor stored must be
     # the ones the acting weights give for the sampled actions (training's ratio and
     # clip are measured against them). Eager recompute on a few trainable players
@@ -738,6 +758,7 @@ class Learner:
         # Gather step by step, stacking every stored step gets slow once long episodes carry over
         order = np.argsort(stepIdx, kind="stable")
         bounds = np.searchsorted(stepIdx[order], np.arange(numSteps + 1))
+        active = np.flatnonzero(np.diff(bounds))
         exp = {}
         for key, vals in steps.items():
             shape = (len(stepIdx),) + vals[0].shape[1:]
@@ -751,9 +772,19 @@ class Learner:
                 out = buf.numpy()
             else:
                 out = np.empty(shape, vals[0].dtype)
-            for t in np.flatnonzero(np.diff(bounds)):
-                rows = order[bounds[t]:bounds[t + 1]]
-                out[rows] = vals[t][playerIdx[rows]]
+
+            def gather(ts):
+                for t in ts:
+                    rows = order[bounds[t]:bounds[t + 1]]
+                    out[rows] = vals[t][playerIdx[rows]]
+
+            # Each timestep writes its own rows, and numpy drops the GIL for the copy
+            # (and the fp16 conversion, most of this function's time), so chunks of
+            # timesteps run in parallel. 1D arrays are too small to be worth it
+            if out.ndim > 1:
+                list(self.gatherPool.map(gather, np.array_split(active, self.gatherThreads * 2)))
+            else:
+                gather(active)
             exp[key] = buf if buf is not None else out
         truncRows = np.flatnonzero(exp["terminals"] == 2)
         exp["truncNextObs"] = np.array(
@@ -765,7 +796,10 @@ class Learner:
         # their stuck epStart would pin cut at 0 and nothing would ever be freed
         newStart = np.where(lastTerm >= self.epStart, lastTerm + 1, self.epStart)
         cut = newStart.min()
-        for vals in steps.values():
+        # The gathers above copied everything out, so these buffers are free again
+        for key, vals in steps.items():
+            if key in self.spare:
+                self.spare[key].extend(vals[:cut])
             del vals[:cut]
         self.epStart = newStart - cut
         self.stepBase += cut
@@ -1002,16 +1036,21 @@ class Learner:
         prevTimesteps = self.endIteration(report, stepsCollected)
         return report, prevTimesteps
 
-    # Display, send and (if due) save one finished iteration. Returns True on quit
-    def presentIteration(self, report, prevTimesteps):
-        cfg = self.cfg
-        quit = False
+    # True once 'Q' was pressed or quitEvent was set
+    def quitRequested(self):
+        quit = self.quitEvent.is_set()
         try:
-            while msvcrt.kbhit():
+            while msvcrt is not None and msvcrt.kbhit():
                 if msvcrt.getwch().upper() == "Q":
                     quit = True
         except OSError:
             pass  # No console attached (piped/bench runs) - nothing to read
+        return quit
+
+    # Display, send and (if due) save one finished iteration. Returns True on quit
+    def presentIteration(self, report, prevTimesteps):
+        cfg = self.cfg
+        quit = self.quitRequested()
 
         report.finish()
         exploiting = self.exploiting
@@ -1377,9 +1416,8 @@ class Learner:
                 }
             sock.sendto(json.dumps(packet).encode(), renderAddress)
 
-            while msvcrt.kbhit():
-                if msvcrt.getwch().upper() == "Q":
-                    return
+            if self.quitRequested():
+                return
 
             episodeStep = 0 if checkSave else episodeStep + 1
             nextStep += stepTime

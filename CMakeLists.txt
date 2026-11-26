@@ -9,7 +9,12 @@ endif()
 # Release C runtime in every config, Python and the Rust lib both use it
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 
-find_package(Python 3.11 COMPONENTS Interpreter Development.Module Development.Embed REQUIRED)
+# RLMind.exe embeds Python and is Windows only. Linux (modal_app.py) just builds the _sim module
+if (WIN32)
+	find_package(Python 3.11 COMPONENTS Interpreter Development.Module Development.Embed REQUIRED)
+else()
+	find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)
+endif()
 execute_process(
 	COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
 	OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT)
@@ -21,7 +26,13 @@ file(TO_CMAKE_PATH "${PYTHON_HOME}" PYTHON_HOME)
 
 # RocketSim v3 (Rust) plus the C functions in sim/rocketsim/bridge.rs, built by cargo
 file(GLOB_RECURSE ROCKETSIM_SRC CONFIGURE_DEPENDS "RocketSim/src/*.rs")
-set(BRIDGE_LIB "${CMAKE_BINARY_DIR}/cargo/release/rsbridge.lib")
+if (WIN32)
+	set(BRIDGE_LIB "${CMAKE_BINARY_DIR}/cargo/release/rsbridge.lib")
+	set(BRIDGE_DEPS ntdll userenv ws2_32 dbghelp)
+else()
+	set(BRIDGE_LIB "${CMAKE_BINARY_DIR}/cargo/release/librsbridge.a")
+	set(BRIDGE_DEPS pthread ${CMAKE_DL_LIBS} m)
+endif()
 add_custom_command(
 	OUTPUT "${BRIDGE_LIB}"
 	COMMAND cargo build --release --locked --manifest-path "${CMAKE_SOURCE_DIR}/sim/rocketsim/Cargo.toml" --target-dir "${CMAKE_BINARY_DIR}/cargo"
@@ -29,23 +40,30 @@ add_custom_command(
 	USES_TERMINAL)
 add_custom_target(rsbridge DEPENDS "${BRIDGE_LIB}")
 
-# The game side, as the python module sim/_sim.pyd (the last config built is the one used)
+# The game side, as the python module sim/_sim.pyd or .so (the last config built is the one used)
 file(GLOB_RECURSE SIM_SRC CONFIGURE_DEPENDS "sim/*.cpp" "sim/*.h")
 list(REMOVE_ITEM SIM_SRC "${CMAKE_SOURCE_DIR}/sim/RLMind.cpp")
-nanobind_add_module(_sim NOMINSIZE ${SIM_SRC})
+if (WIN32)
+	nanobind_add_module(_sim NOMINSIZE ${SIM_SRC})
+else()
+	# LTO inlines the small out-of-line Vec ops that TimeToPos is hot on
+	nanobind_add_module(_sim NOMINSIZE LTO ${SIM_SRC})
+endif()
 add_dependencies(_sim rsbridge)
-target_link_libraries(_sim PRIVATE "${BRIDGE_LIB}" ntdll userenv ws2_32 dbghelp)
+target_link_libraries(_sim PRIVATE "${BRIDGE_LIB}" ${BRIDGE_DEPS})
 set_target_properties(_sim PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/sim")
 
-# RLMind.exe, starts Python and runs main.py
-add_executable(RLMind sim/RLMind.cpp)
-target_link_libraries(RLMind PRIVATE Python::Python)
-target_compile_definitions(RLMind PRIVATE
-	"PYTHON_HOME=L\"${PYTHON_HOME}\""
-	"PYTHON_EXE=L\"${Python_EXECUTABLE}\"")
-add_dependencies(RLMind _sim)
+if (WIN32)
+	# RLMind.exe, starts Python and runs main.py
+	add_executable(RLMind sim/RLMind.cpp)
+	target_link_libraries(RLMind PRIVATE Python::Python)
+	target_compile_definitions(RLMind PRIVATE
+		"PYTHON_HOME=L\"${PYTHON_HOME}\""
+		"PYTHON_EXE=L\"${Python_EXECUTABLE}\"")
+	add_dependencies(RLMind _sim)
 
-# Copy the Python DLLs next to RLMind.exe so it starts without them being on PATH
-file(GLOB PYTHON_DLLS "${Python_RUNTIME_LIBRARY_DIRS}/python*.dll")
-add_custom_command(TARGET RLMind POST_BUILD
-	COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PYTHON_DLLS} "$<TARGET_FILE_DIR:RLMind>")
+	# Copy the Python DLLs next to RLMind.exe so it starts without them being on PATH
+	file(GLOB PYTHON_DLLS "${Python_RUNTIME_LIBRARY_DIRS}/python*.dll")
+	add_custom_command(TARGET RLMind POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PYTHON_DLLS} "$<TARGET_FILE_DIR:RLMind>")
+endif()
