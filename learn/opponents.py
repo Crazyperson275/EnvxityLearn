@@ -5,12 +5,14 @@ import numpy as np
 import torch
 from torch import nn
 
+from .galactus import GalactusActor, GalactusController
 from .ppo import HalfLayerNorm, makeActorFor, maskedProbs, policyProbs, sampleActions
 
 
 # A frozen policy version duck-typed to what makeActorFor needs (no critic, no optimizer)
 class StaticPolicy:
-    def __init__(self, models, device, useFP16, temperature):
+    def __init__(self, models, device, useFP16, temperature, deterministic=False):
+        self.deterministic = deterministic
         self.models = models
         self.device = device
         self.useFP16 = useFP16
@@ -18,7 +20,7 @@ class StaticPolicy:
 
     @torch.no_grad()
     def act(self, obs, masks):
-        return sampleActions(policyProbs(self.models, obs, masks, self.temperature), False)
+        return sampleActions(policyProbs(self.models, obs, masks, self.temperature), self.deterministic)
 
 
 # The models policyProbs runs, in order
@@ -208,6 +210,8 @@ class OpponentGroup:
 # rotation while dominated ones fade out (externalFloor can veto the fading for
 # the externals)
 class PastOpponentManager:
+    galactus = None  # Class level too: ExploiterOpponents skips __init__
+
     def __init__(self, learner):
         cfg = learner.cfg
         self.versions = learner.versions
@@ -233,6 +237,9 @@ class PastOpponentManager:
         # graph instead of recapturing (regular versions aren't cached: their
         # weights are stale snapshots anyway, and the pool churns through them)
         self.externalActors = OrderedDict()
+        self.playerGame = learner.playerGame
+        # Made on the first GalactusV2 deploy, holds its per-player decision state
+        # (see the class attribute)
 
         # The last games, so game 0 (what render mode shows) stays self-play
         numGames = len(self.envSet.arenaPlayerStartIdx)
@@ -320,7 +327,8 @@ class PastOpponentManager:
 
         ppo = self.ppo
         actor = makeActorFor(StaticPolicy(version["models"], ppo.device, ppo.useFP16,
-                                          version.get("temperature", ppo.cfg.policyTemperature)),
+                                          version.get("temperature", ppo.cfg.policyTemperature),
+                                          version.get("deterministic", False)),
                              key[1], key[2], self.envSet.numActions)
         if version.get("adapter") is not None:
             actor = projectedActor(actor, version["adapter"])
@@ -377,6 +385,10 @@ class PastOpponentManager:
                                          self.envSet.obsSize, self.envSet.numActions)
                 else:
                     actor = self.externalActor(version, playerIdx)
+                    if version.get("galactus"):
+                        if self.galactus is None:
+                            self.galactus = GalactusController(self.envSet, self.playerGame)
+                        actor = GalactusActor(self.galactus, actor, playerIdx)
                 group = OpponentGroup(version["id"], chunk, playerIdx, actor)
             groups.append(group)
             # Externals behind an adapter aren't actors over raw obs, nothing to check
@@ -387,6 +399,9 @@ class PastOpponentManager:
             units.append(self.stackedUnit(members))
         self.groups = groups
         self.inferUnits = units
+        if self.galactus is not None:
+            driven = [g.playerIdx for g in groups if isinstance(g.actor, GalactusActor)]
+            self.galactus.setPlayers(np.concatenate(driven) if driven else [])
 
     def staticPolicy(self, version):
         ppo = self.ppo
@@ -415,6 +430,8 @@ class PastOpponentManager:
         self.groups = []
         self.inferUnits = []
         self.externalActors.clear()
+        if self.galactus is not None:
+            self.galactus.setPlayers([])
 
     # Weighted sampling without replacement from the priority distribution
     def sample(self, versions, numGames=None):

@@ -1,7 +1,8 @@
 
 // ---------------------------------------------------------------------------
-// Suite R: the production PossessionReward must report exactly what the shared scan
-// computes (it is the same code path; this guards the wiring)
+// Suite R: the production PossessionReward must decide possession exactly as the shared
+// scan does (it is the same code path; this guards the wiring). The teams take turns
+// sweeping first, so each state is computed twice. A tie gives neither team possession
 // ---------------------------------------------------------------------------
 static void SuiteR() {
 	static const int TICKS[] = { 0, 30, 60, 90, 120, 180, 240, 330, 420, 510, 600 };
@@ -25,9 +26,13 @@ static void SuiteR() {
 		}
 		BallState bs; bs.pos = ballPos; bs.vel = ballVel; arena->ball->SetState(bs);
 		RLGC::GameState gs(arena);
-		RLGC::PossessionReward rew; rew.Reset(gs); rew.PreStep(gs);
-		std::vector<std::pair<std::string, float>> dbg; rew.GetDebugInfo(dbg);
-		float minBlue = dbg[0].second, minOrange = dbg[1].second;
+		RLGC::PossessionReward rew; rew.Reset(gs);
+		float minBlue[2], minOrange[2]; // [0] = orange swept first, [1] = blue
+		for (int pass = 0; pass < 2; pass++) {
+			rew.PreStep(gs);
+			std::vector<std::pair<std::string, float>> dbg; rew.GetDebugInfo(dbg);
+			minBlue[pass] = dbg[0].second; minOrange[pass] = dbg[1].second;
+		}
 
 		BallPredTracker tracker(arena, 600);
 		TrackerPred tp{ &tracker, TICKS };
@@ -37,23 +42,35 @@ static void SuiteR() {
 			const auto& pl = gs.players[c];
 			t[c] = V1::scan(ToEst<V1>(pl.pos, pl.vel, pl.rotMat.forward, pl.boost, !pl.isOnGround, pl.HasFlipOrJump()), tp, TICKS, 11, 9999.f);
 		}
-		// Production order: orange uncapped, then blue capped at orange's time
-		float tBlueCapped;
-		{
-			tp.Reset();
-			const auto& pl = gs.players[0];
-			tBlueCapped = V1::scan(ToEst<V1>(pl.pos, pl.vel, pl.rotMat.forward, pl.boost, !pl.isOnGround, pl.HasFlipOrJump()), tp, TICKS, 11, t[1]);
-		}
-		// Exact production semantics: orange uncapped, blue capped at orange's time, and a
-		// capped time that does not beat the cap reads as "unreachable" (9999)
-		float refOrange = t[1];
-		float refBlue = tBlueCapped < t[1] ? tBlueCapped : 9999.f;
 		n++;
-		bool mis = std::abs(refOrange - minOrange) > 1e-4f || std::abs(refBlue - minBlue) > 1e-4f;
-		if (mis) { bad++; printf("   mismatch: ref blue %.4f orange %.4f | reward blue %.4f orange %.4f\n", refBlue, refOrange, minBlue, minOrange); }
-		// Informational: the capped sweep missing a touch the uncapped sweep finds (the scan's
-		// refinement can land before the previous sample, which the cap-break skips)
-		if (t[0] < t[1] - 1e-4f && std::abs(t[0] - tBlueCapped) > 1e-4f) capQuirk++;
+		bool mis = false, quirk = false;
+		for (int pass = 0; pass < 2; pass++) {
+			const int first = pass == 0 ? 1 : 0, second = 1 - first; // 0 = blue, 1 = orange
+			tp.Reset();
+			const auto& pl = gs.players[second];
+			float capped = V1::scan(ToEst<V1>(pl.pos, pl.vel, pl.rotMat.forward, pl.boost, !pl.isOnGround, pl.HasFlipOrJump()), tp, TICKS, 11,
+				std::nextafter(t[first], 10000.f));
+			float got[2] = { minBlue[pass], minOrange[pass] };
+			bool secondWins = capped < t[first], tie = capped == t[first];
+			// The first team's minimum is exact. The second's is exact on a tie, an upper bound
+			// on its arrival (still below the first's) when it wins, and 9999 when it loses
+			bool ok = std::abs(got[first] - t[first]) <= 1e-4f
+				&& (got[second] < got[first]) == secondWins
+				&& (got[first] < got[second]) == (!secondWins && !tie && t[first] < 9999.f);
+			if (secondWins)
+				ok = ok && got[second] >= capped - 1e-4f;
+			if (!ok) {
+				mis = true;
+				printf("   mismatch (%s first): ref blue %.4f orange %.4f capped %.4f | reward blue %.4f orange %.4f
+",
+					first ? "orange" : "blue", t[0], t[1], capped, got[0], got[1]);
+			}
+			// Informational: the capped sweep missing a touch the uncapped sweep finds (the scan's
+			// refinement can land before the previous sample, which the cap-break skips)
+			if (t[second] <= t[first] && std::abs(t[second] - capped) > 1e-4f) quirk = true;
+		}
+		if (mis) bad++;
+		if (quirk) capQuirk++;
 		delete arena;
 	}
 	printf("\n== R: production PossessionReward vs shared scan: %d/%d states identical ==\n", n - bad, n);

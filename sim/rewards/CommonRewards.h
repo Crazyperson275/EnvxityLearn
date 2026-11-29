@@ -3,6 +3,7 @@
 #include "TimeToPos.h"
 #include "../util/Math.h"
 #include "../rocketsim/BallPredTracker.h"
+#include <cmath>
 #include <memory>
 
 namespace RLGC {
@@ -107,54 +108,147 @@ namespace RLGC {
 		}
 	};
 
-	class WavedashReward : public Reward {
+	// Finds dodge landings (dashes) and measures the time and speed gain of each one.
+	// The dodge impulse lands the moment the flip starts, so the gain is taken from the
+	// velocity BEFORE the flip to the velocity at landing, both projected onto the landing
+	// surface (the car's up vector), which works on the floor and on walls alike
+	class DashTracker {
 	public:
-		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
-			if (!player.prev)
-				return 0;
+		// Longest flip-start-to-landing time that still counts as a dash, a normal flip takes longer
+		float maxTime;
+		DashTracker(float maxTime = 0.3f) : maxTime(maxTime) {}
 
-			if (player.pos.z >= 100) {
-				return 0;
-			}
+		struct Dash {
+			bool landed = false;
+			float gain = 0;  // Surface speed gained over the whole dodge (uu/s), can be negative
+			float speed = 0; // Surface speed at landing
+			float time = 0;  // Steps from the one the flip started in to the landing one, in seconds
+		};
 
-			else if (player.isOnGround && (player.prev->isFlipping && !player.prev->isOnGround)) {
-				float r = RS_CLAMP((player.vel.Length() - player.prev->vel.Length()) / 500.f, 0, 1);
-				return r;
-			} else {
-				return 0;
+	private:
+		struct Flip {
+			bool active = false;
+			Vec startVel = {};
+			float time = 0; // Time since the step the flip started in
+		};
+
+		std::vector<Flip> flips;
+		std::vector<Dash> dashes;
+
+		static float SurfaceSpeed(const Vec& vel, const Vec& up) {
+			return (vel - up * vel.Dot(up)).Length();
+		}
+
+	public:
+		void Reset(size_t numPlayers) {
+			flips.assign(numPlayers, Flip());
+			dashes.assign(numPlayers, Dash());
+		}
+
+		void Update(const GameState& state) {
+			size_t n = state.players.size();
+			if (flips.size() != n)
+				Reset(n);
+
+			for (size_t i = 0; i < n; i++) {
+				const Player& p = state.players[i];
+				Flip& flip = flips[i];
+				dashes[i] = Dash();
+
+				if (!p.prev || p.isDemoed || p.prev->isDemoed) {
+					flip = Flip();
+					continue;
+				}
+
+				if (flip.active)
+					flip.time += state.deltaTime;
+
+				// No check that the car was airborne at the previous step: a quick walldash
+				// jumps and dodges so fast that it still read as on the surface there
+				if (!p.prev->hasFlipped && p.hasFlipped) {
+					// Flip started during this step
+					flip = { true, p.prev->vel, 0 };
+				}
+
+				// A flip that starts and lands inside one step is already cleared from
+				// hasFlipped, but it leaves isFlipping set or flipTime restarted
+				bool sameStep = !flip.active && !p.prev->hasFlipped && p.prev->HasFlipOrJump()
+					&& ((p.isFlipping && !p.prev->isFlipping) || p.flipTime < p.prev->flipTime);
+
+				if (!p.isOnGround)
+					continue;
+
+				if (sameStep || (flip.active && flip.time <= maxTime + state.deltaTime * 0.5f)) {
+					Vec startVel = sameStep ? p.prev->vel : flip.startVel;
+					Vec up = p.rotMat.up;
+					float speed = SurfaceSpeed(p.vel, up);
+					dashes[i] = { true, speed - SurfaceSpeed(startVel, up), speed, flip.time };
+				}
+
+				flip = Flip(); // On the ground, so any flip is over
 			}
+		}
+
+		Dash Get(int playerIndex) const {
+			if (playerIndex < 0 || playerIndex >= (int)dashes.size())
+				return Dash();
+			return dashes[playerIndex];
 		}
 	};
 
+	// Pays once per dash, for the speed gained (full reward at +500 uu/s)
+	class WavedashReward : public Reward {
+	private:
+		DashTracker tracker;
+	public:
+		virtual void Reset(const GameState& state) override { tracker.Reset(state.players.size()); }
+		virtual void PreStep(const GameState& state) override { tracker.Update(state); }
+
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
+			DashTracker::Dash dash = tracker.Get(player.index);
+			if (!dash.landed || player.pos.z >= 100)
+				return 0;
+			return RS_CLAMP(dash.gain / 500.f, 0, 1);
+		}
+	};
+
+	// Dashes landing above the floor. Unlike WavedashReward this doesn't ask for a speed
+	// gain: gravity and the push into the wall eat it on a good walldash. Pays for getting
+	// back onto the surface quickly (1 for landing at once, falling to 0 at maxTime),
+	// scaled by speed along the surface at landing / CAR_MAX_SPEED, never less than minSpeedFactor
 	class WalldashReward : public Reward {
 	public:
-		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
-			if (!player.prev)
+		float maxTime, minSpeedFactor;
+	private:
+		DashTracker tracker;
+	public:
+		// 0.65s is how long a flip's torque lasts
+		WalldashReward(float maxTime = 0.65f, float minSpeedFactor = 0.025f)
+			: maxTime(maxTime), minSpeedFactor(minSpeedFactor), tracker(maxTime) {}
+
+		virtual void Reset(const GameState& state) override { tracker.Reset(state.players.size()); }
+		virtual void PreStep(const GameState& state) override { tracker.Update(state); }
+
+		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {
+			DashTracker::Dash dash = tracker.Get(player.index);
+			if (!dash.landed || player.pos.z < 100)
 				return 0;
 
-			if (player.pos.z < 100) {
-				return 0;
-			}
-
-			else if (player.isOnGround && (player.prev->isFlipping && !player.prev->isOnGround)) {
-				float r = RS_CLAMP((player.vel.Length() - player.prev->vel.Length()) / 500.f, 0, 1);
-				return r;
-			}
-			else {
-				return 0;
-			}
+			float quickness = RS_CLAMP(1 - dash.time / (maxTime + state.deltaTime), 0, 1);
+			return quickness * RS_CLAMP(dash.speed / CommonValues::CAR_MAX_SPEED, minSpeedFactor, 1);
 		}
 	};
 
 	// Rewards ground dashes chained back to back (same dash detection as WavedashReward).
-	// The first dash of a chain pays nothing; each follow-up that lands within `window` seconds
-	// pays min(chain - 1, maxChain) / maxChain, scaled by speed / CAR_MAX_SPEED.
-	// A dash losing more than `maxSpeedLoss` breaks the chain.
+	// Only dashes gaining at least `minGain` count. The first dash of a chain pays nothing;
+	// each follow-up that lands within `window` seconds pays min(chain - 1, maxChain) / maxChain,
+	// scaled by speed / CAR_MAX_SPEED. A dash losing more than `maxSpeedLoss` breaks the chain.
 	class ChainDashReward : public Reward {
 	public:
 		float window;
 		int maxChain;
 		float maxSpeedLoss;
+		float minGain;
 
 	private:
 		struct Chain {
@@ -162,14 +256,16 @@ namespace RLGC {
 			float timeSinceDash = 0;
 		};
 
+		DashTracker tracker;
 		std::vector<Chain> chains;
 		std::vector<float> rewards;
 
 	public:
-		ChainDashReward(float window = 0.8f, int maxChain = 3, float maxSpeedLoss = 50.f)
-			: window(window), maxChain(RS_MAX(maxChain, 1)), maxSpeedLoss(maxSpeedLoss) {}
+		ChainDashReward(float window = 1.4f, int maxChain = 3, float maxSpeedLoss = 50.f, float minGain = 100.f)
+			: window(window), maxChain(RS_MAX(maxChain, 1)), maxSpeedLoss(maxSpeedLoss), minGain(minGain) {}
 
 		virtual void Reset(const GameState& state) override {
+			tracker.Reset(state.players.size());
 			chains.assign(state.players.size(), Chain());
 			rewards.assign(state.players.size(), 0);
 		}
@@ -179,6 +275,7 @@ namespace RLGC {
 			if (chains.size() != n)
 				chains.assign(n, Chain());
 			rewards.assign(n, 0);
+			tracker.Update(state);
 
 			for (size_t i = 0; i < n; i++) {
 				const Player& p = state.players[i];
@@ -191,23 +288,26 @@ namespace RLGC {
 
 				c.timeSinceDash += state.deltaTime;
 
-				bool dashed = p.prev && p.pos.z < 100 && p.isOnGround && p.prev->isFlipping && !p.prev->isOnGround;
-				if (!dashed)
+				DashTracker::Dash dash = tracker.Get((int)i);
+				if (!dash.landed || p.pos.z >= 100)
 					continue;
 
-				float speed = p.vel.Length();
-				if (p.prev->vel.Length() - speed > maxSpeedLoss) {
+				if (dash.gain < -maxSpeedLoss) {
 					c = Chain();
 					continue;
 				}
 
+				if (dash.gain < minGain)
+					continue;
+
 				// Half a step of slack so float accumulation can't drop a dash landing exactly on the window
 				bool linked = c.count > 0 && c.timeSinceDash <= window + state.deltaTime * 0.5f;
+				//std::cout << c.timeSinceDash << "\n";
 				c.count = linked ? c.count + 1 : 1;
 				c.timeSinceDash = 0;
 
 				float chainFrac = RS_MIN(c.count - 1, maxChain) / (float)maxChain;
-				rewards[i] = chainFrac * RS_CLAMP(speed / CommonValues::CAR_MAX_SPEED, 0, 1);
+				rewards[i] = chainFrac * RS_CLAMP(dash.speed / CommonValues::CAR_MAX_SPEED, 0, 1);
 			}
 		}
 
@@ -382,14 +482,18 @@ namespace RLGC {
 	class PossessionReward : public Reward {
 	private:
 		// 600 ticks = 5s, the furthest TimeToBall ever samples
-		std::unique_ptr<BallPredTracker> bpt;
+		static constexpr int PRED_TICKS = 600;
+		// The arena's shared tracker (GameState::ballPred). ownBpt only exists for
+		// GameStates made without an EnvSet (tests/benches)
+		BallPredTracker* bpt = nullptr;
+		std::unique_ptr<BallPredTracker> ownBpt;
 		float minBlue = 9999.f;
 		float minOrange = 9999.f;
 		float timeSinceTouch = 1.f;
 		int stepInterval = 1;
 		int stepCount = 0;
 		bool hasComputed = false;
-		std::vector<float> orangeTimes, blueTimes; // Reused scratch buffers, cleared every PreStep
+		uint32_t computeCount = 0; // Picks which team sweeps first, runs on across resets
 
 		// Sample horizons (ticks): fine early where possession gets decided, coarse far.
 		// Each sample costs a full timeToPos3D, so fewer samples = most of the reward's cost.
@@ -422,7 +526,7 @@ namespace RLGC {
 		// cap: a time already known to be at or below this player's result. Returns the
 		// true time whenever it beats the cap, and the cap otherwise, so a caller
 		// computing a minimum gets the exact value while doing far less work
-		float TimeToBall(const Player& player, float cap = 9999.f) {
+		float TimeToBall(const Player& player, float cap = 9999.f, float decideAt = -1.f) {
 			// Ball radius + car nose: contact happens at roughly this center distance
 			constexpr float BALL_TOUCH_REACH = 150;
 
@@ -441,7 +545,7 @@ namespace RLGC {
 				Vec SamplePos(int i) { return self->GetPredSample(i).pos; }
 				Vec PosAtTime(float sec) { return self->bpt->GetBallStateForTime(sec).pos; }
 			} view{ this };
-			return timeToBallScan(car, view, SAMPLE_TICKS, NUM_SAMPLES, cap, BALL_TOUCH_REACH);
+			return timeToBallScan(car, view, SAMPLE_TICKS, NUM_SAMPLES, cap, BALL_TOUCH_REACH, decideAt);
 		}
 
 		public:
@@ -454,9 +558,16 @@ namespace RLGC {
 				// Compute fresh on the first step after any (re)spawn
 				stepCount = 0;
 				hasComputed = false;
-				if (bpt) return;
-				bpt = std::make_unique<BallPredTracker>(state.lastArena, 600);
+				if (state.ballPred) {
+					bpt = state.ballPred;
+				} else {
+					if (!ownBpt)
+						ownBpt = std::make_unique<BallPredTracker>(state.lastArena, PRED_TICKS);
+					bpt = ownBpt.get();
+				}
 			}
+
+			virtual int GetBallPredTicks() override { return PRED_TICKS; }
 
 			// Reads only state computed by PreStep/GetReward, no extra work
 			virtual void GetDebugInfo(std::vector<std::pair<std::string, float>>& out) override {
@@ -486,36 +597,32 @@ namespace RLGC {
 
 			memset(predSampled, 0, sizeof(predSampled));
 
-			orangeTimes.clear();
-			blueTimes.clear();
+			// One team sweeps first (each player capped at their team's running minimum),
+			// then the other sweeps capped just above the first team's minimum, which
+			// does far less work. The cap can hide a rare arrival that a full scan would
+			// find, so the colours take turns going first and neither is favoured
+			const Team firstTeam = (computeCount++ % 2) ? Team::BLUE : Team::ORANGE;
 
-			// One team sweeps first, then the other sweeps capped at that team's minimum
-			// (and each player at their own team's running minimum). A capped sweep
-			// still finds any time that beats the cap exactly, so every time below
-			// minOrange is exact and minBlue ends up exact whenever it wins. When blue
-			// loses, its capped sweeps only return lower bounds >= minOrange, so
-			// minBlue stays 9999 ("unreachable") instead of the true larger value:
-			// both teams' rewards (minOrange < minBlue / minBlue < minOrange) come out
-			// identical to an uncapped sweep either way
-			minOrange = 9999.f;
+			float firstMin = 9999.f;
 			for (const Player& player : state.players)
-				if (player.team == Team::ORANGE && !player.isDemoed) {
-					float time = TimeToBall(player, minOrange);
-					orangeTimes.push_back(time);
-					minOrange = RS_MIN(minOrange, time);
+				if (player.team == firstTeam && !player.isDemoed)
+					firstMin = RS_MIN(firstMin, TimeToBall(player, firstMin));
+
+			// One float above firstMin, so an arrival that ties it still comes back as
+			// itself and not as a capped lower bound: a tie gives neither team possession.
+			// The second team only has to be placed below, at or above firstMin, so its
+			// minimum is an upper bound when it wins and 9999 when it loses
+			const float tieCap = std::nextafter(firstMin, 10000.f);
+			float secondMin = 9999.f;
+			for (const Player& player : state.players)
+				if (player.team != firstTeam && !player.isDemoed) {
+					float time = TimeToBall(player, RS_MIN(tieCap, secondMin), firstMin);
+					if (time <= firstMin)
+						secondMin = RS_MIN(secondMin, time);
 				}
 
-			minBlue = 9999.f;
-			for (const Player& player : state.players)
-				if (player.team != Team::ORANGE && !player.isDemoed) {
-					float time = TimeToBall(player, RS_MIN(minOrange, minBlue));
-					//std::cout << "time: " << time << "\n";
-					blueTimes.push_back(time);
-					// Only exact arrivals can be below minOrange; capped-sweep lower
-					// bounds are always >= the cap they failed to beat
-					if (time < minOrange)
-						minBlue = RS_MIN(minBlue, time);
-				}
+			minOrange = (firstTeam == Team::ORANGE) ? firstMin : secondMin;
+			minBlue = (firstTeam == Team::ORANGE) ? secondMin : firstMin;
 		}
 
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {

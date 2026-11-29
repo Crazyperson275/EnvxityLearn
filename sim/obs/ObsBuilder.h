@@ -11,6 +11,10 @@ namespace RLGC {
 	public:
 		virtual void Reset(const GameState& initialState) {}
 
+		// Ticks of ball prediction this builder reads from GameState::ballPred (0 = none).
+		// EnvSet makes one tracker per arena, shared with every other consumer
+		virtual int GetBallPredTicks() { return 0; }
+
 		// NOTE: May be called once during environment initialization to determine policy neuron size
 		virtual FList BuildObs(const Player& player, const GameState& state) = 0;
 

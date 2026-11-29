@@ -12,6 +12,7 @@
 #include "obs/AdvancedObs.h"
 #include "obs/EnvixityObsPadded.h"
 #include "obs/AttentionObs.h"
+#include "obs/GalactusObs.h"
 #include "rewards/CommonRewards.h"
 #include "rewards/ZeroSumReward.h"
 #include "actions/LookupTableAction.h"
@@ -36,6 +37,7 @@ struct PyZeroSumReward : ZeroSumReward {
 // Holds on to the python env objects so the rewards etc. live as long as the env set
 struct PyEnvSet : EnvSet {
 	std::vector<nb::object> envs;
+	nb::object altObsBuilderRef;
 	using EnvSet::EnvSet;
 };
 
@@ -509,6 +511,21 @@ NB_MODULE(_sim, m) {
 		.def_prop_ro("arenaPlayerStartIdx", [](PyEnvSet& e) {
 			return View(e.state.arenaPlayerStartIdx, { e.state.arenaPlayerStartIdx.size() });
 		}, nb::rv_policy::reference_internal)
+		.def("setAltObs", [](PyEnvSet& e, nb::object builder, const std::vector<int>& players, int period) {
+			if (period <= 0)
+				RG_ERR_CLOSE("setAltObs(): period must be positive");
+			e.SetAltObs(nb::cast<ObsBuilder*>(builder), players, period);
+			e.altObsBuilderRef = builder;
+		}, "builder"_a, "players"_a, "period"_a)
+		.def_prop_ro("altObs", [](PyEnvSet& e) {
+			if (!e.altObsBuilder)
+				RG_ERR_CLOSE("altObs: call setAltObs() first");
+			return View(e.altObs.data, { e.altObs.size[0], e.altObs.size[1] });
+		}, nb::rv_policy::reference_internal)
+		// Per arena, 0 on the first obs after a reset
+		.def_prop_ro("stepsSinceReset", [](PyEnvSet& e) {
+			return View(e.stepsSinceReset, { e.stepsSinceReset.size() });
+		}, nb::rv_policy::reference_internal)
 		.def("getStats", &GetStats)
 		.def("getBallPos", &GetBallPos)
 		.def("getLastRewards", &GetLastRewards)
@@ -554,6 +571,8 @@ NB_MODULE(_sim, m) {
 	nb::class_<AdvancedObs, ObsBuilder>(m, "AdvancedObs").def(nb::init<>());
 	nb::class_<EnvixityObsPadded, AdvancedObs>(m, "EnvixityOBSPadded").def(nb::init<int, bool>(), "maxPlayers"_a, "shuffleSlots"_a = true);
 	nb::class_<AttentionObs, AdvancedObs>(m, "AttentionObs").def(nb::init<int>(), "maxPlayers"_a = 3);
+	nb::class_<GalactusObs, AdvancedObs>(m, "GalactusObs")
+		.def(nb::init<int, bool>(), "maxPlayers"_a = 3, "shuffleSlots"_a = true);
 
 	// Action parsers
 	nb::class_<ActionParser>(m, "ActionParser");
@@ -606,7 +625,8 @@ NB_MODULE(_sim, m) {
 	nb::class_<StrongTouchReward, Reward>(m, "StrongTouchReward")
 		.def(nb::init<float, float>(), "minSpeedKPH"_a = 20, "maxSpeedKPH"_a = 130);
 	nb::class_<ChainDashReward, Reward>(m, "ChainDashReward")
-		.def(nb::init<float, int, float>(), "window"_a = 0.8f, "maxChain"_a = 3, "maxSpeedLoss"_a = 50.f);
+		.def(nb::init<float, int, float, float>(), "window"_a = 1.4f, "maxChain"_a = 3, "maxSpeedLoss"_a = 50.f,
+			"minGain"_a = 100.f);
 	nb::class_<AerialDistanceReward, Reward>(m, "AerialDistanceReward")
 		.def(nb::init<float, float, float, float>(),
 			"heightScale"_a, "distanceScale"_a, "minTouchGap"_a = 0.3f, "minSeparation"_a = 250.f);

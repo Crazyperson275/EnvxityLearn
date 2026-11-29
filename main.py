@@ -29,9 +29,9 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
-        (sim.WalldashReward(), 50),
-        (sim.WavedashReward(), 100),
-        (sim.ChainDashReward(), 100),
+        #(sim.WalldashReward(), 2),
+        #(sim.WavedashReward(), 4),
+        #(sim.ChainDashReward(window = 0.5), 10),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -46,9 +46,9 @@ def makeEnv(idx):
     env.obsBuilder = sim.EnvixityOBSPadded(maxPlayers=3)
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.7),
-        (sim.RandomMutator(True, True, False), 0.3),
-        #(sim.RandomMutator(True, True, True), 0.2)
+        (sim.KickoffMutator(), 0.3),
+        (sim.RandomMutator(True, True, False), 0.5),
+        (sim.RandomMutator(True, True, True), 0.2)
 
     ])
     return env
@@ -97,14 +97,19 @@ def main():
     cfg.ppo.klEvalSamples = 25_000
 
     cfg.tsPerSave = 10_000_000
-    cfg.checkpointsToKeep = 50
+    cfg.checkpointsToKeep = 10
+
+    # wandb run name. Change it (e.g. "rlmind-run-2") to start a new wandb run with clean
+    # graphs; the model carries on from its checkpoint. Restarts with the same name
+    # keep logging to the same run
+    cfg.metricsRunName = "cata1.2 1ss"
 
     # Press 'B' while training to back up the model, all settings, the rewards and this
     # file to cfg.backupFolder. tsPerBackup > 0 also does it every that many steps,
     # keeping the newest backupsToKeep of those (one is ~1GB with a full version pool)
     cfg.backupFolder = "backups"
-    cfg.tsPerBackup = 500_000_000
-    cfg.backupsToKeep = 3
+    cfg.tsPerBackup = 1_000_000_000
+    cfg.backupsToKeep = 5
 
     # This is the scale for normalized entropy, it doesn't need changing if you add more actions
     # Starting point for the entropy controller below, it takes over from here
@@ -113,7 +118,7 @@ def main():
     # Gamma slider: gaeGamma ramps linearly up to gammaEnd over gammaSteps RL steps
     # (survives restarts, held at the end afterwards). Shows as "GAE Gamma" in the
     # printout and graphs in wandb
-    cfg.ppo.gammaEnd = 0.997
+    cfg.ppo.gammaEnd = 0.9985
     cfg.ppo.gammaSteps = 10_000_000_000
     cfg.ppo.policyLR = 1.5e-4
     cfg.ppo.criticLR = 1.5e-4
@@ -123,8 +128,8 @@ def main():
     cfg.ppo.normalizeAdvantages = True
 
     cfg.ppo.sharedHead.layerSizes = [2048, 1024, 1024]  # Must leave blank if attention
-    cfg.ppo.policy.layerSizes = [1024, 1024]
-    cfg.ppo.critic.layerSizes = [1024, 1024]
+    cfg.ppo.policy.layerSizes = [1024]
+    cfg.ppo.critic.layerSizes = [1024]
 
     # Muon (learn/muon.py): the hidden 1024-wide matrices get orthogonalized momentum
     # updates; the input layer, the logit/value heads, biases and LayerNorm stay on
@@ -146,18 +151,14 @@ def main():
     cfg.ppo.useTF32 = False
     cfg.ppo.useFP16 = True
 
-    # Entropy controller: keeps normalized entropy ABOVE 0.48 (floorMode: only pushes when
+    # Entropy controller: keeps normalized entropy ABOVE 0.5 (floorMode: only pushes when
     # below it, otherwise the scale slowly relaxes). Set targetStart/targetEnd to anneal
     # the floor down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
-    ent.enabled = True
-    ent.floorMode = True
+    ent.enabled = False
+    ent.floorMode = False
     ent.targetStart = 0.5
     ent.targetEnd = 0.5
-    ent.controllerLR = 0.02  # Softer than the 0.05 default: entropy lags the scale by many iterations
-    ent.maxScale = 0.1       # ~3x the starting 0.035, not 6x
-    ent.relaxRate = 0.0003
-    ent.relaxMargin = 0.03
 
     cfg.skillTracker.enabled = True
 
@@ -165,7 +166,7 @@ def main():
     # best by minDelta for patienceSteps. Each new best is copied to checkpoints/best.
     # A stopped run stops again on resume: raise patienceSteps or set resetOnStart
     cfg.earlyStop.enabled = True
-    cfg.earlyStop.patienceSteps = 7_000_000_000
+    cfg.earlyStop.patienceSteps = 5_000_000_000
     cfg.earlyStop.minDelta = 10.0
 
     # Health-aware LR controller: holds the real update size (Post-Update KL, measured
@@ -187,8 +188,8 @@ def main():
     # too (this 1v1 model teaching the 2v2 student): the teacher watches a projected
     # obs - itself + the opponent nearest the ball - so its 1s habits become the
     # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
-    cfg.transferFrom = r""
-    cfg.transferDistillSteps = 50_000_000          # total env steps of distillation
+    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/other models/1s 18.5b"
+    cfg.transferDistillSteps = 30_000_000          # total env steps of distillation
     cfg.transferDistillPhaseSteps = 1_000_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
     cfg.transferDistillLR = 3e-4
@@ -200,21 +201,21 @@ def main():
     #   Constant: end weight == start weight -> the pull holds that strength forever
     #             (transferPullSteps is ignored; the teacher stays resident for the
     #             whole run, paying its forward pass every learn step)
-    #   Fade:     end weight < start weight -> linear fade down to 0.05, then a
-    #             geometric tail to 1e-3, all within transferPullSteps RL steps, then
-    #             held at the end weight (teacher freed once the tail ends at end 0). Watch "Teacher Pull Loss" next to "Policy Loss"/"Policy
+    #   Fade:     end weight < start weight -> linear fade over transferPullSteps
+    #             RL steps, then held at the end weight (teacher freed when it hits
+    #             ~0). Watch "Teacher Pull Loss" next to "Policy Loss"/"Policy
     #             Entropy": if the pull dominates (orders of magnitude larger),
     #             lower the weights; if the model drifts off the teacher too fast,
     #             raise them. A permanent pull also suppresses measured KL, so the
     #             KL controller may hold LR high - lower klTarget if it pins
-    cfg.transferPullWeight = .3
+    cfg.transferPullWeight = .1
     cfg.transferPullEndWeight = 0
     cfg.transferPullSteps = 3_000_000_000           # fade length (only used when end < start)
 
     # 10% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~5%
-    cfg.pastOpponentChance = 0.2
+    cfg.pastOpponentChance = 0.1
     cfg.tsPerVersion = 50_000_000
     cfg.maxOldVersions = 32
     # Full pool: drop the version the agent beats most (not the oldest)
@@ -234,7 +235,12 @@ def main():
     # folder) - use frozen checkpoints, not a folder an active run is still writing.
     # externalFloor reserves a minimum share of the opponent draws for them, so they
     # don't fade out of the rotation once the agent starts beating them
-    #cfg.externalOpponents = [r""]
+    # GalactusV2 (learn/galactus.py): it plays from its own obs and at its own tick
+    # skip 8, only the .lt weights in this folder are read
+    #cfg.externalOpponents = [r"GalactusV2/rlbot"]
+    cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/1s 18.5b", r"out/build/x64-RelWithDebInfo/other models/1s 26b"]
+    cfg.galactusDeterministic = True  # False samples its actions instead
+    # At least this share of the opponent draws, so it stays in rotation once beaten
     cfg.pfsp.externalFloor = 0.0
 
     # Main exploiter phases (AlphaStar): every everySteps the main run pauses and the
@@ -279,7 +285,7 @@ def main():
 
     cfg.renderTimeScale = 1.5
     cfg.sendMetrics = True  # wandb
-    cfg.renderMode = True
+    cfg.renderMode = False
     cfg.vizRewards = cfg.renderMode
     cfg.ppo.deterministic = cfg.renderMode
 

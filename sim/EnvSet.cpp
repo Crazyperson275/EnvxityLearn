@@ -81,11 +81,12 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 				eventTrackers.push_back(NULL);
 			}
 
-			if (config.ballPredTicks > 0) {
-				ballPredTrackers.push_back(new BallPredTracker(arena, config.ballPredTicks));
-			} else {
-				ballPredTrackers.push_back(NULL);
-			}
+			// One tracker per arena, as long as the longest horizon anything reads
+			int predTicks = config.ballPredTicks;
+			for (auto& weighted : createResult.rewards)
+				predTicks = RS_MAX(predTicks, weighted.reward->GetBallPredTicks());
+			predTicks = RS_MAX(predTicks, createResult.obsBuilder->GetBallPredTicks());
+			ballPredTrackers.push_back(predTicks > 0 ? new BallPredTracker(arena, predTicks) : NULL);
 
 			userInfos.push_back(createResult.userInfo);
 
@@ -130,6 +131,8 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 		}
 
 		state.Resize(arenas);
+		stepsSinceReset.assign(arenas.size(), 0);
+		altPlayers.assign(state.numPlayers, 0);
 
 	// Allocate reward viz capture buffers
 	if (config.vizRewards) {
@@ -146,6 +149,7 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 		stateMutators[0]->ResetArena(arenas[0]);
 		GameState testState = GameState(arenas[0]);
 		testState.userInfo = userInfos[0];
+		testState.ballPred = ballPredTrackers[0];
 		obsBuilders[0]->Reset(testState);
 		if (testState.players.empty())
 			RG_ERR_CLOSE("EnvSet: arena 0 has no players, playersPerTeam must be >= 1");
@@ -367,6 +371,9 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 				state.obsFinite[arenaIdx] = finite;
 			}
 
+			stepsSinceReset[arenaIdx]++;
+			BuildAltObs(arenaIdx);
+
 			// Update action masks
 			{
 				thread_local std::vector<uint8_t> maskScratch;
@@ -384,17 +391,15 @@ void RLGC::EnvSet::ResetArena(int index) {
 	stateMutators[index]->ResetArena(arenas[index]);
 	GameState newState = GameState(arenas[index]);
 	newState.userInfo = userInfos[index];
+	// The arena's shared ball pred tracker, reachable from gamestates. Not updated here:
+	// prediction is lazy, the next UpdatePredFromArena() call refreshes it (mismatch vs
+	// the reset ball forces a full repred)
+	newState.ballPred = ballPredTrackers[index];
 	state.gameStates[index] = newState;
 
 	// Update event tracker
 	if (eventTrackers[index])
 		eventTrackers[index]->ResetPersistentInfo();
-
-	// Make the shared ball pred tracker reachable from gamestates
-	// NOTE: Not updated here, prediction is lazy — data refreshes on the next
-	// UpdatePredFromArena() call (mismatch vs the reset ball forces a full repred)
-	if (ballPredTrackers[index])
-		state.gameStates[index].ballPred = ballPredTrackers[index];
 
 	// Reset all the other stuff
 	obsBuilders[index]->Reset(newState);
@@ -427,6 +432,9 @@ void RLGC::EnvSet::ResetArena(int index) {
 	}
 	state.obsFinite[index] = finite;
 
+	stepsSinceReset[index] = 0;
+	BuildAltObs(index);
+
 	// Remove previous state
 	state.prevGameStates[index].MakeEmpty();
 }
@@ -439,4 +447,78 @@ void RLGC::EnvSet::Reset() {
 			pool->StartJobAsync([this, i] { ResetArena(i); });
 	std::fill(state.terminals.begin(), state.terminals.end(), 0);
 	pool->WaitUntilDone();
+}
+
+void RLGC::EnvSet::RequireBallPred(int arenaIdx, int numTicks) {
+	auto*& tracker = ballPredTrackers[arenaIdx];
+	if (!tracker) {
+		tracker = new BallPredTracker(arenas[arenaIdx], numTicks);
+		state.gameStates[arenaIdx].ballPred = tracker;
+		state.prevGameStates[arenaIdx].ballPred = tracker;
+	} else if (tracker->numPredTicks < (size_t)numTicks) {
+		tracker->numPredTicks = numTicks; // The horizon is simulated lazily, nothing to redo
+	}
+}
+
+void RLGC::EnvSet::BuildAltObs(int arenaIdx) {
+	if (!altObsBuilder || stepsSinceReset[arenaIdx] % altPeriod != 0)
+		return;
+
+	auto& gs = state.gameStates[arenaIdx];
+	int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
+	thread_local FList obsScratch;
+	bool finite = true;
+	for (int i = 0; i < gs.players.size(); i++) {
+		if (!altPlayers[playerStartIdx + i])
+			continue;
+		altObsBuilder->BuildObsInto(gs.players[i], gs, obsScratch);
+		for (float v : obsScratch)
+			finite &= std::isfinite(v);
+		altObs.Set(playerStartIdx + i, obsScratch);
+	}
+	if (!finite)
+		state.obsFinite[arenaIdx] = 0;
+}
+
+void RLGC::EnvSet::SetAltObs(ObsBuilder* builder, const std::vector<int>& players, int period) {
+	RG_ASSERT(builder && period > 0);
+	if (firstHalfPending)
+		RG_ERR_CLOSE("SetAltObs() called between stepFirstHalf() and stepSecondHalf()");
+	pool->WaitUntilDone();
+
+	altPlayers.assign(state.numPlayers, 0);
+	for (int player : players) {
+		if (player < 0 || player >= state.numPlayers)
+			RG_ERR_CLOSE("SetAltObs(): no player " << player);
+		altPlayers[player] = 1;
+	}
+	altPeriod = period;
+
+	std::vector<int> flagged;
+	for (int i = 0; i < arenas.size(); i++) {
+		int start = state.arenaPlayerStartIdx[i];
+		for (int j = 0; j < arenas[i]->_cars.size(); j++)
+			if (altPlayers[start + j]) {
+				flagged.push_back(i);
+				break;
+			}
+	}
+
+	if (builder->GetBallPredTicks() > 0)
+		for (int i : flagged)
+			RequireBallPred(i, builder->GetBallPredTicks());
+
+	if (builder != altObsBuilder) {
+		// Size the buffer from one build
+		if (builder->GetBallPredTicks() > 0)
+			RequireBallPred(0, builder->GetBallPredTicks());
+		GameState& gs = state.gameStates[0];
+		builder->Reset(gs);
+		altObs = DimList2<float>(state.numPlayers, builder->BuildObs(gs.players[0], gs).size());
+		altObsBuilder = builder;
+	}
+
+	// Arenas between decision steps get theirs at their next one
+	for (int i : flagged)
+		BuildAltObs(i);
 }

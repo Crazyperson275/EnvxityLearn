@@ -51,6 +51,25 @@ _OVERLAP_JOIN_GIVEUP_S = 60
 _EMERGENCY_SAVE_TIMEOUT_S = 30
 
 
+# stats.json moves between computers (modal_app.py push/pull), so a teacher inside
+# the project is saved relative to it
+def savedTeacherPath(path):
+    full = os.path.abspath(path)
+    if full.startswith(projectFolder + os.sep):
+        return os.path.relpath(full, projectFolder).replace(os.sep, "/")
+    return path
+
+
+# Older saves hold the other computer's absolute path: take cfg.transferFrom when
+# the saved path ends in it, never a different teacher
+def findTeacherPath(saved, transferFrom):
+    path = os.path.join(projectFolder, saved)  # An absolute saved path stays as it is
+    wanted = transferFrom.replace("\\", "/")
+    if not os.path.exists(path) and wanted and saved.replace("\\", "/").endswith("/" + wanted):
+        return os.path.join(projectFolder, wanted)
+    return path
+
+
 # Stages a numpy array on the device through pinned memory when one exists (CUDA):
 # pageable .to(dev) blocks the learner thread, pinned copies run asynchronously.
 # pin_memory() needs a CUDA backend, so on CPU it's skipped - a plain .to() there
@@ -81,6 +100,10 @@ def joinThreadLoud(thread, name):
 @dataclass
 class LearnerConfig:
     numGames: int = 300
+
+    # RocketSim's broadphase mode: "light", "balanced" or "heavy". Same simulation
+    # results; light was the fastest measured in 1v1 (not measured with more cars)
+    arenaMemMode: str = "light"
 
     tickSkip: int = 8
     actionDelay: int = 7
@@ -160,6 +183,9 @@ class LearnerConfig:
     # pastOpponentChance > 0; with externals configured, the opponent pool is
     # non-empty from the first iteration of a fresh run
     externalOpponents: list = field(default_factory=list)
+    # A folder with GalactusV2's SHARED_HEAD.lt and POLICY.lt can be listed above too
+    # (see galactus.py). True plays its most likely action, like its RLBot build does
+    galactusDeterministic: bool = True
 
     # AlphaStar-style main exploiter phases (see ExploiterConfig): every
     # exploiter.everySteps, main training pauses while the live model, starting
@@ -384,6 +410,7 @@ class Learner:
             cfg.exploiter.enabled = False
 
         sim.init(cfg.collisionMeshesPath, silent=True)
+        sim.setMemWeightMode(cfg.arenaMemMode)  # Before any arena is made
 
         print("Learner::Learner():")
         if cfg.disablePowerThrottling:
@@ -425,6 +452,7 @@ class Learner:
         self.totalTimesteps = 0
         self.totalIterations = 0
         self.runId = ""
+        self.runName = ""  # cfg.metricsRunName that runId was started under
 
         if cfg.skillTracker.enabled or cfg.pastOpponentChance > 0:
             cfg.savePolicyVersions = True
@@ -518,9 +546,14 @@ class Learner:
         self.metrics = None
         if cfg.sendMetrics:
             print("Initializing MetricSender...")
+            # A changed run name starts a new wandb run, the model itself carries on
+            if self.runId and cfg.metricsRunName != self.runName:
+                print(f' > Run name changed from "{self.runName}" to "{cfg.metricsRunName}"')
+                self.runId = ""
             self.metrics = Wandb(cfg.metricsProjectName, cfg.metricsGroupName, cfg.metricsRunName, self.runId)
             print(f' > {"Continuing" if self.runId else "Starting"} run with ID : "{self.metrics.runId}"...')
             self.runId = self.metrics.runId
+            self.runName = cfg.metricsRunName
             print(" > MetricSender initalized.")
         print("=" * 40)
 
@@ -587,6 +620,11 @@ class Learner:
         # Windows going over VRAM doesn't OOM, it silently spills into shared system
         # memory and runs ~10x slower - this is most of the memory at large batches
         self.obsHalf = self.pinExp and self.ppo.useFP16
+        # collect() then rounds each step's obs to fp16 once, up front, and both the
+        # actors and the stored steps use that. Attention models need the raw obs
+        self.collectHalf = self.obsHalf and not cfg.ppo.attention
+        self.allPlayers = np.arange(numPlayers, dtype=np.int64)
+        self.oneStep = np.array([0, numPlayers], np.int64)
         self.overlapped = False
 
     def collect(self, report, actor=None, stream=None, stopEvent=None, actorLock=None, actorModels=None):
@@ -623,7 +661,7 @@ class Learner:
             # old np.isfinite scan over the whole obs buffer was ~0.2ms per pass
             if not envSet.obsFinite.all():
                 raise RuntimeError("Obs builder produced a NaN/inf value")
-            obs = self._keep("obs", envSet.obs)
+            obs = self._keepObs()
             masks = self._keep("masks", envSet.actionMasks)
             t2 = time.perf_counter()
             tm["Reset"] += t1 - t0
@@ -643,7 +681,7 @@ class Learner:
                         # sync: a round trip per actor each waited out whatever
                         # learner kernel was running (cfg.batchActorSync)
                         actor.launch(obs, masks)
-                        launched = [u for u in units if isinstance(u.actor, GraphedActor)]
+                        launched = [u for u in units if hasattr(u.actor, "launch")]
                         for u in launched:
                             u.actor.launch(obs[u.playerIdx], masks[u.playerIdx])
                         # The first half (the old actions, actionDelay ticks) runs while the
@@ -653,7 +691,7 @@ class Learner:
                         actions, logProbs = actor.fetch()
                     else:
                         envSet.stepFirstHalf()
-                        actions, logProbs = actor(obs, masks)
+                        actions, logProbs = actor(obs if isinstance(actor, GraphedActor) else envSet.obs, masks)
                         launched = ()
                     t3 = time.perf_counter()
                     # Still under the lock: no publish can land between the replay
@@ -665,7 +703,8 @@ class Learner:
                     if u in launched:
                         oppActions, oppLogProbs = u.actor.fetch()
                     else:
-                        oppActions, oppLogProbs = u.actor(obs[u.playerIdx], masks[u.playerIdx])
+                        unitObs = obs if isinstance(u.actor, GraphedActor) else envSet.obs
+                        oppActions, oppLogProbs = u.actor(unitObs[u.playerIdx], masks[u.playerIdx])
                     if checkEvery > 0 and numSteps % checkEvery == 0:
                         self._checkOpponentLogProbs(report, u, obs, masks, oppActions, oppLogProbs)
                     actions[u.outIdx] = oppActions[u.rows]
@@ -733,6 +772,17 @@ class Learner:
             report["Timing/Collect " + name] = val
         return numSteps * int(self.trainMask.sum())
 
+    # _keep() for the observations, rounded to fp16 on the way if collectHalf
+    def _keepObs(self):
+        view = self.envSet.obs
+        if not self.collectHalf:
+            return self._keep("obs", view)
+        spare = self.spare["obs"]
+        buf = spare.pop() if spare else np.empty(view.shape, np.float16)
+        # One "step" gathered in order on this thread: a vectorized, GIL-free cast
+        sim.gatherRows([view], self.allPlayers, self.oneStep, self.allPlayers, buf, 1)
+        return buf
+
     # A copy of an env view that lives in self.steps[key] until takeEpisodes() is done with it
     def _keep(self, key, view):
         spare = self.spare[key]
@@ -792,7 +842,7 @@ class Learner:
     def takeEpisodes(self):
         return self._planEpisodes()()
 
-    # Same, but the copying runs on the gather worker and a future is returned. The
+    # Same, but the batch is built on the gather worker and a future is returned. The
     # bookkeeping is already done on return, so collect() can carry on right away
     def takeEpisodesAsync(self):
         # Drop finished gathers before planning: a future holds its batch's pinned
@@ -811,7 +861,8 @@ class Learner:
             future.result()
 
     # Works out which steps belong in the batch and advances the bookkeeping. Returns
-    # the function that does the copying (and must run before the next one's)
+    # the function that builds the batch (and must run before the next one's). Only the
+    # bookkeeping happens here: the rest runs on the gather worker in takeEpisodesAsync
     def _planEpisodes(self):
         steps = self.steps
         terminals = np.stack(steps["terminals"])
@@ -820,39 +871,14 @@ class Learner:
         hasTerm = terminals != 0
         lastTerm = numSteps - 1 - np.argmax(hasTerm[::-1], axis=0)
         lastTerm[~hasTerm.any(0)] = -1
+        # Snapshots: collect() moves these on while the batch is being built
+        epStart, stepBase = self.epStart.copy(), self.stepBase
         # Past-opponent players (trainMask False) don't get gathered
-        counts = np.where((lastTerm >= self.epStart) & self.trainMask, lastTerm - self.epStart + 1, 0)
-
-        playerIdx = np.repeat(np.arange(numPlayers), counts)
-        offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
-        stepIdx = np.repeat(self.epStart, counts) + offsets
-
-        # Gather step by step, stacking every stored step gets slow once long episodes carry over
-        playerIdx = playerIdx.astype(np.int64)
-        order = np.argsort(stepIdx, kind="stable").astype(np.int64)
-        bounds = np.searchsorted(stepIdx[order], np.arange(numSteps + 1)).astype(np.int64)
-        active = np.flatnonzero(np.diff(bounds))
-        exp = {}
-        for key, vals in steps.items():
-            shape = (len(stepIdx),) + vals[0].shape[1:]
-            # Keys destined for the GPU land in fresh pinned buffers (torch's caching
-            # host allocator reuses the blocks, and tracks pending async copies, so
-            # this is cheap and safe even while the previous batch is still uploading)
-            if self.pinExp and key in self.uploadKeys:
-                dtype = torch.float16 if key == "obs" and self.obsHalf else torch.from_numpy(vals[0]).dtype
-                exp[key] = torch.empty(shape, dtype=dtype, pin_memory=True)
-            else:
-                exp[key] = np.empty(shape, vals[0].dtype)
-
-        truncRows = np.flatnonzero(terminals[stepIdx, playerIdx] == 2)
-        exp["truncNextObs"] = np.array(
-            [self.truncNextObs.pop((self.stepBase + stepIdx[r], playerIdx[r])) for r in truncRows], np.float32
-        ).reshape(len(truncRows), self.envSet.obsSize)
-        exp["truncRows"] = truncRows
+        counts = np.where((lastTerm >= epStart) & self.trainMask, lastTerm - epStart + 1, 0)
 
         # Masked players don't get gathered, but their bookkeeping still advances, or
         # their stuck epStart would pin cut at 0 and nothing would ever be freed
-        newStart = np.where(lastTerm >= self.epStart, lastTerm + 1, self.epStart)
+        newStart = np.where(lastTerm >= epStart, lastTerm + 1, epStart)
         cut = newStart.min()
         # The copy below reads these lists, whatever happens to self.steps meanwhile
         sources = {key: vals[:] for key, vals in steps.items()}
@@ -862,17 +888,50 @@ class Learner:
         self.stepBase += cut
 
         def gather():
+            # Rows are ordered by player, then step: player p's rows start at first[p]
+            total = counts.sum()
+            first = np.cumsum(counts) - counts
+            playerIdx = np.repeat(np.arange(numPlayers, dtype=np.int64), counts)
+            stepIdx = np.arange(total) + np.repeat(epStart - first, counts)
+            # The same rows listed step by step (order), step t's at bounds[t]:bounds[t + 1]
+            grid = np.arange(numSteps)[:, None]
+            covered = (grid >= epStart) & (grid < epStart + counts)
+            t, p = np.nonzero(covered)
+            order = ((first - epStart)[p] + t).astype(np.int64, copy=False)
+            bounds = np.zeros(numSteps + 1, np.int64)
+            np.cumsum(covered.sum(1), out=bounds[1:])
+            active = np.flatnonzero(np.diff(bounds))
+
+            exp = {}
+            for key, vals in sources.items():
+                shape = (total,) + vals[0].shape[1:]
+                # Keys destined for the GPU land in fresh pinned buffers (torch's caching
+                # host allocator reuses the blocks, and tracks pending async copies, so
+                # this is cheap and safe even while the previous batch is still uploading)
+                if self.pinExp and key in self.uploadKeys:
+                    dtype = torch.float16 if key == "obs" and self.obsHalf else torch.from_numpy(vals[0]).dtype
+                    exp[key] = torch.empty(shape, dtype=dtype, pin_memory=True)
+                else:
+                    exp[key] = np.empty(shape, vals[0].dtype)
+
+            truncRows = np.flatnonzero(terminals[stepIdx, playerIdx] == 2)
+            # collect() only ever adds later keys to this dict meanwhile
+            exp["truncNextObs"] = np.array(
+                [self.truncNextObs.pop((stepBase + stepIdx[r], playerIdx[r])) for r in truncRows], np.float32
+            ).reshape(len(truncRows), self.envSet.obsSize)
+            exp["truncRows"] = truncRows
+
             for key, vals in sources.items():
                 out = exp[key]
                 if isinstance(out, torch.Tensor):
                     out = out.numpy()
                 if out.ndim > 1:
-                    # Converts to fp16 where the buffer is fp16, GIL released
+                    # Converts to fp16 where the steps are fp32 and the buffer fp16, GIL released
                     sim.gatherRows(vals, order, bounds, playerIdx, out, self.gatherThreads)
                 else:
-                    for t in active:
-                        rows = order[bounds[t]:bounds[t + 1]]
-                        out[rows] = vals[t][playerIdx[rows]]
+                    for step in active:
+                        rows = order[bounds[step]:bounds[step + 1]]
+                        out[rows] = vals[step][playerIdx[rows]]
             # Everything is copied out, so these buffers are free again. Only now:
             # collect() may be running, and would overwrite them
             for key, spare in self.spare.items():
@@ -1019,8 +1078,9 @@ class Learner:
             print(" > Teacher pull already faded out, not reloading the teacher")
             return
         try:
+            path = findTeacherPath(info["path"], cfg.transferFrom)
             teacher, _ = loadTeacher(
-                info["path"], self.envSet.numActions, self.device,
+                path, self.envSet.numActions, self.device,
                 self.envSet.obsQuerySize, self.envSet.obsTokenSize,
                 {"obs": self.envSet.obsVersion, "actionTable": self.envSet.actionTableHash})
             adapter = makeObsAdapter(
@@ -1030,8 +1090,8 @@ class Learner:
                 raise RuntimeError("Cross-team-size projection isn't supported for attention obs")
             self.teacherPull = TeacherPull(teacher, adapter, cfg.transferPullValueWeight)
             self.pullAnchor = anchor
-            self.pullTeacherPath = info["path"]
-            print(f' > Teacher pull re-armed from "{info["path"]}" (weight {weight:.3g})')
+            self.pullTeacherPath = path
+            print(f' > Teacher pull re-armed from "{path}" (weight {weight:.3g})')
         except Exception:
             print("!" * 70)
             print(f"Learner: TEACHER PULL DROPPED - couldn't reload \"{info['path']}\":\n"
@@ -1597,6 +1657,7 @@ class Learner:
         os.makedirs(folder, exist_ok=True)
         stats = {
             "totalTimesteps": self.totalTimesteps, "totalIterations": self.totalIterations, "runId": self.runId,
+            "runName": self.runName,
             "tickSkip": self.cfg.tickSkip, "actionDelay": self.cfg.actionDelay,
         }
         if self.returnStat:
@@ -1613,7 +1674,7 @@ class Learner:
         # Written only while the pull is armed: after a drop (teacher reload
         # failed) the key disappears, so restarts don't retry a broken path
         if self.teacherPull is not None:
-            stats["teacherPull"] = {"path": self.pullTeacherPath, "startTimesteps": self.pullAnchor}
+            stats["teacherPull"] = {"path": savedTeacherPath(self.pullTeacherPath), "startTimesteps": self.pullAnchor}
         # Both files renamed into place: a crash mid-save can leave a folder missing
         # a file, but never a truncated one (the root cause of corrupt stats.jsons)
         with open(os.path.join(folder, "stats.json.tmp"), "w") as f:
@@ -1745,6 +1806,8 @@ class Learner:
             self.totalTimesteps = totalTimesteps
             self.totalIterations = totalIterations
             self.runId = runId
+            # Saves from before runName was stored all used the default name
+            self.runName = stats.get("runName", type(self.cfg).metricsRunName)
             self.loadedCheckpoint = True  # Suppresses the transferFrom distillation
             if self.returnStat and "returnStat" in stats:
                 vars(self.returnStat).update(stats["returnStat"])

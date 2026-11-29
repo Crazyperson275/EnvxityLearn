@@ -14,6 +14,10 @@ namespace RLGC {
 
 		virtual void PreStep(const GameState& state) {}
 
+		// Ticks of ball prediction this reward reads from GameState::ballPred (0 = none).
+		// EnvSet makes one tracker per arena, shared with every other consumer
+		virtual int GetBallPredTicks() { return 0; }
+
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) {
 			throw std::runtime_error("GetReward() is unimplemented");
 			return 0;

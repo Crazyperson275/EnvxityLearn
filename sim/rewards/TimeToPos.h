@@ -1030,8 +1030,12 @@ namespace RLGC {
 	// meeting between the previous sample and this one. cap: a time already known to be
 	// at or below this player's result; returns the true time whenever it beats the cap
 	// and the cap otherwise.
+	// decideAt (>= 0): the caller only needs to know whether the result is below, equal to or
+	// above this time. The refinement stops once that is settled, so a result below decideAt
+	// is then an upper bound on the arrival instead of the refined value. -1 = refine fully
 	template <class Pred>
-	inline float timeToBallScan(const EstimateCar& car, Pred& pred, const int* sampleTicks, int numSamples, float cap, float reach = 150.f) {
+	inline float timeToBallScan(const EstimateCar& car, Pred& pred, const int* sampleTicks, int numSamples, float cap, float reach = 150.f,
+		float decideAt = -1.f) {
 		const float secondsPerTick = 1.0f / 120.0f;
 
 		float best = RS_MIN(9999.f, cap);
@@ -1054,6 +1058,9 @@ namespace RLGC {
 				float lo = (r <= prevSampleTime) ? 0.f : prevSampleTime;
 				float hi = sampleTime;
 				while (hi - lo > 2.f / 120.f) {
+					// The arrival stays in (lo, hi] from here on
+					if (decideAt >= 0 && (hi < decideAt || lo >= decideAt))
+						break;
 					float mid = 0.5f * (lo + hi);
 					float rm = timeToPos3D(car, pred.PosAtTime(mid), reach, mid);
 					if (rm <= mid) hi = mid; else lo = mid;

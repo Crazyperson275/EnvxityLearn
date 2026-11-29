@@ -23,6 +23,12 @@ void BallPredTracker::UpdatePredFromArena(Arena* arena) {
 	BallState bs = arena->ball->GetState();
 
 	int ticksSinceLastUpdate = (int)(arena->tickCount - lastUpdateTickCount);
+
+	// The tracker is shared by several consumers per step: when it's already current,
+	// leave it alone so the earlier readers' demand still sizes the next re-prediction
+	if (ticksSinceLastUpdate == 0 && LogicalSize() > 0 && predData[headOffset].Matches(bs))
+		return;
+
 	UpdatePredManual(bs, ticksSinceLastUpdate);
 }
 
@@ -95,7 +101,14 @@ const BallState& BallPredTracker::GetBallStateForTime(float predTime) {
 	if (predData.empty())
 		RS_ERR_CLOSE("BallPredTracker::GetBallStateForTime(): Predicted ball data is empty, update prediction before calling");
 
-	int index = (int)RS_CLAMP(predTime / ballPredArena->tickTime, 0.f, (float)(numPredTicks - 1));
+	return GetBallStateForTick((int)RS_CLAMP(predTime / ballPredArena->tickTime, 0.f, (float)(numPredTicks - 1)));
+}
+
+const BallState& BallPredTracker::GetBallStateForTick(int tick) {
+	if (predData.empty())
+		RS_ERR_CLOSE("BallPredTracker::GetBallStateForTick(): Predicted ball data is empty, update prediction before calling");
+
+	int index = RS_CLAMP(tick, 0, (int)numPredTicks - 1);
 	if ((size_t)index >= LogicalSize()) {
 		// Lazily simulate farther ahead on demand, in chunks so small reads don't cause tiny simulations
 		size_t target = RS_MIN(RS_MAX((size_t)index + 1, LogicalSize() + PRED_CHUNK_TICKS), numPredTicks);

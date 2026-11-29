@@ -73,6 +73,10 @@ image = (
     .add_local_dir(ROOT / "sim", f"{REMOTE}/sim", ignore=_skipNonPython)
     .add_local_python_source("modal_config")
 )
+# main.py's external opponent: just the weights, not the whole GalactusV2 folder
+for name in ("SHARED_HEAD.lt", "POLICY.lt"):
+    if (ROOT / "GalactusV2" / "rlbot" / name).is_file():
+        image = image.add_local_file(ROOT / "GalactusV2" / "rlbot" / name, f"{REMOTE}/GalactusV2/rlbot/{name}")
 for folder in config.UPLOAD_FOLDERS:
     if (ROOT / folder).is_dir():
         image = image.add_local_dir(ROOT / folder, f"{REMOTE}/{folder}")
@@ -296,8 +300,13 @@ def push(force):
     names = [str(local)] + [n for n in EXTRA_FOLDERS if (localCheckpoints() / n).is_dir()]
     print(f"Uploading {', '.join(names)}...")
     with volume.batch_upload(force=True) as batch:
+        print(names)
         for name in names:
+            print(len(names))
             batch.put_directory(localCheckpoints() / name, f"/{remoteCheckpointRoot()}/{name}")
+
+        print("done?")
+    print("huh")
     print(f'Done, Modal run "{config.RUN_NAME}" is at {describe(local)}')
 
 

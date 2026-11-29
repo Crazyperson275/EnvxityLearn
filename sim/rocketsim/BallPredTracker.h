@@ -52,6 +52,9 @@ struct BallPredTracker {
 	// May simulate more of the trajectory to cover times nobody has asked for before
 	const BallState& GetBallStateForTime(float predTime);
 
+	// Same, indexed by whole ticks after the last update point
+	const BallState& GetBallStateForTick(int tick);
+
 private:
 	// Highest tick + 1 asked for since the last update, demand has to be re-earned every step
 	int demandedTicks = 0;

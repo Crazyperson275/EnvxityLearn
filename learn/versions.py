@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 import sim
+from . import galactus
 from .distill import makeObsAdapter
 from .opponents import StaticPolicy, shortTs
 from .ppo import GraphedActor, loadPPO, makeActorFor, policyProbs, sampleActions
@@ -345,17 +346,30 @@ class PolicyVersions:
             json.dump(extStats, f, indent=4)
         os.replace(extPath + ".tmp", extPath)
 
+    # Renames a version folder that can't join the pool to <name>-<why>: nothing is
+    # deleted, and the non-digit name hides it from load() and save()'s pruning.
+    # A failed rename raises, since save() would delete the folder left in place
+    def setAside(self, name, why):
+        folder = os.path.join(self.folder, name)
+        target = f"{folder}-{why}"
+        n = 1
+        while os.path.exists(target):
+            n += 1
+            target = f"{folder}-{why}{n}"
+        os.rename(folder, target)
+        print(f'PolicyVersions: moved version {name} to "{target}"')
+
     def load(self, curTimesteps):
         if not os.path.isdir(self.folder):
             return
         names = sorted((n for n in os.listdir(self.folder) if n.isdigit()), key=int)
         if curTimesteps == 0:
-            # Fresh model: saved versions belong to a deleted model and can never be
-            # loaded, clear them so the pool starts over instead of crashing
+            # Fresh model: saved versions belong to another model, move them out of
+            # the way so the pool starts over instead of crashing
             if names:
-                print(f"PolicyVersions: fresh model, clearing {len(names)} stale saved versions")
+                print(f"PolicyVersions: fresh model, setting aside {len(names)} stale saved versions")
                 for name in names:
-                    shutil.rmtree(os.path.join(self.folder, name), ignore_errors=True)
+                    self.setAside(name, "stale")
             return
         # Everything on disk is loaded unpruned (save() only keeps the pool, so this
         # is at most maxOldVersions unless it was lowered), then pruned once the
@@ -364,14 +378,14 @@ class PolicyVersions:
             timesteps = int(name)
             folder = os.path.join(self.folder, name)
             if timesteps > curTimesteps:
-                print(f"PolicyVersions: version {timesteps} is newer than the loaded model "
-                      f"({curTimesteps}), deleting it")
-                shutil.rmtree(folder, ignore_errors=True)
+                print(f"PolicyVersions: version {timesteps} is newer than the loaded model ({curTimesteps})")
+                self.setAside(name, "newer")
                 continue
             self.add(timesteps, prune=False)
             version = next(v for v in self.versions if v["timesteps"] == timesteps)
             try:
-                state = torch.load(os.path.join(folder, "policy.pt"), map_location=self.ppo.device)
+                # cpu first: deserializing can't hit device OOM, load_state_dict copies over
+                state = torch.load(os.path.join(folder, "policy.pt"), map_location="cpu")
                 for modelName, model in version["models"].items():
                     model.load_state_dict(state[modelName])
                 with open(os.path.join(folder, "stats.json")) as f:
@@ -381,11 +395,16 @@ class PolicyVersions:
                 version["winRate"] = state.get("winRate")
                 version["games"] = state.get("games", 0)
             except Exception as e:
-                # Corrupt/half-written file or an old architecture; loud, but it can
-                # never load, so drop the version instead of blocking the whole run
+                # Out of memory and file access errors (locked, permissions) are
+                # transient: stop instead of dropping a good version. A missing file
+                # is a half-written save
+                if isinstance(e, torch.cuda.OutOfMemoryError) or (
+                        isinstance(e, OSError) and not isinstance(e, FileNotFoundError)):
+                    raise
+                # Corrupt or an old architecture: it can't load, so don't block the run
                 print(f"PolicyVersions: failed to load version {timesteps} ({e!r}), skipping it")
                 self.versions.remove(version)
-                shutil.rmtree(folder, ignore_errors=True)
+                self.setAside(name, "corrupt")
         self.prune()
         print(f"Loaded {len(self.versions)} policy versions")
 
@@ -427,6 +446,9 @@ class PolicyVersions:
             pass  # First run with externals, or a corrupt write: they start unmeasured
 
         for path in paths:
+            if galactus.isGalactusFolder(path):
+                self.loadGalactus(path, savedStats)
+                continue
             file = os.path.join(path, "models.pt") if os.path.isdir(path) else path
             id = self.fileHash(file)
             if any(v.get("external") and v["id"] == id for v in self.versions):
@@ -479,6 +501,33 @@ class PolicyVersions:
                     else f"agent win rate {saved['winRate']:.0%} over {saved['games']} games")
             print(f'{"Exploiters" if exploiter else "ExternalOpponents"}: loaded "{name}" from "{path}" '
                   f"(obs {ppo.obsSize}, {'projected' if adapter else 'direct'}, {rate})")
+
+    # GalactusV2 (see galactus.py): an external with its own obs builder and decision
+    # rate, so none of the obs checks or projections above apply
+    def loadGalactus(self, path, savedStats):
+        envSet = self.learner.envSet
+        id = galactus.fileHash(path)
+        if any(v.get("external") and v["id"] == id for v in self.versions):
+            print(f'ExternalOpponents: "{path}" is already in the pool, skipping')
+            return
+        playersPerGame = envSet.numPlayers // len(envSet.arenaPlayerStartIdx)
+        if envSet.numActions != galactus.NUM_ACTIONS or playersPerGame > 2 * galactus.MAX_TEAM_SIZE:
+            raise RuntimeError(f"{galactus.NAME} needs LookupTableAction and at most "
+                               f"{galactus.MAX_TEAM_SIZE}v{galactus.MAX_TEAM_SIZE}")
+        galactus.timing(envSet.tickSkip, envSet.actionDelay)  # Fail at startup, not at deploy
+        ppo = self.ppo
+        deterministic = self.learner.cfg.galactusDeterministic
+        saved = savedStats.get(id, {})
+        self.versions.append({
+            "id": id, "models": galactus.loadModels(path, ppo.device), "ratings": {},
+            "winRate": saved.get("winRate"), "games": saved.get("games", 0),
+            "external": True, "exploiter": False, "path": path, "name": galactus.NAME,
+            "obsSize": galactus.OBS_SIZE, "temperature": 1.0, "adapter": None,
+            "galactus": True, "deterministic": deterministic})
+        rate = ("unmeasured" if saved.get("winRate") is None
+                else f"agent win rate {saved['winRate']:.0%} over {saved['games']} games")
+        print(f'ExternalOpponents: loaded {galactus.NAME} from "{path}" '
+              f"({'deterministic' if deterministic else 'sampled'} actions, {rate})")
 
     # Caps the published exploiters in the pool: retires the one the live agent
     # beats most (over >= minGames games), else the oldest; never the newest. The

@@ -7,7 +7,7 @@
 RUN_NAME = "test"
 
 # Machine
-GPU = "A100"       # "T4", "L4", "A10", "L40S", "A100", "H100", ...
+GPU = "A10"       # "T4", "L4", "A10", "L40S", "A100", "H100", ...
 CPU_CORES = 16    # Physical cores (2 threads each). Stepping the games is CPU bound, so this matters a lot
 MEMORY_GB = 32
 ENV_THREADS = 0   # Game stepping threads, 0 = 2 * CPU_CORES
@@ -31,6 +31,7 @@ WANDB_SECRET = "wandb-secret"
 UPLOAD_FOLDERS = [
     "collision_meshes",
     "out/build/x64-RelWithDebInfo/other models",
+
 ]
 
 # Where your own computer's checkpoints are, for "push" and "pull". RLMind.exe saves here;

@@ -23,44 +23,23 @@ RETURN_STAT_SEED_COUNT_CAP = 100_000
 # (with a zero end weight) - a weight this small does nothing, but its teacher
 # forward still costs. A nonzero end weight never frees (the pull is configured
 # to persist)
-TRANSFER_PULL_FREE_WEIGHT = 1e-3
-
-# A fade toward a smaller end weight is linear down to this weight, then geometric
-# (constant ratio per step) down to max(end weight, TRANSFER_PULL_FREE_WEIGHT).
-# The pull's gradient is coherent (every sample points at the teacher) while PPO's
-# mostly cancels, and the optimizers don't shrink steps with the gradient, so a
-# weight of 0.01 still anchors the policy: a linear fade that ended 0.01 -> 0 in one
-# iteration made the policy collapse (Elo ~250 -> ~120) right after the teacher was
-# freed. The geometric tail spends the last stretch at small weights instead
-TRANSFER_PULL_KNEE_WEIGHT = 0.05
+TRANSFER_PULL_FREE_WEIGHT = 1e-2
 
 
-# The teacher-pull weight at a given RL timestep count: from cfg.transferPullWeight
-# to cfg.transferPullEndWeight over cfg.transferPullSteps starting at `anchor`, held
-# at the end weight afterwards - linear, except that a fade to a smaller weight
-# turns geometric once it drops below TRANSFER_PULL_KNEE_WEIGHT (the whole fade
-# still takes transferPullSteps). ts < anchor gives the start weight; steps == 0
-# gives the end weight immediately (for ts >= anchor, regardless of which weight
-# is higher)
+# The teacher-pull weight at a given RL timestep count: linear from
+# cfg.transferPullWeight to cfg.transferPullEndWeight over cfg.transferPullSteps
+# starting at `anchor`, held at the end weight afterwards. ts < anchor gives the
+# start weight; steps == 0 gives the end weight immediately (for ts >= anchor,
+# regardless of which weight is higher)
 def transferPullWeightAt(cfg, totalTimesteps, anchor=0):
-	start, end = cfg.transferPullWeight, cfg.transferPullEndWeight
-	if start <= 0:
+	if cfg.transferPullWeight <= 0:
 		return 0
 	if totalTimesteps < anchor:
-		return start
+		return cfg.transferPullWeight
 	if cfg.transferPullSteps <= 0:
-		return end
+		return cfg.transferPullEndWeight
 	progress = min(1.0, (totalTimesteps - anchor) / cfg.transferPullSteps)
-	if progress >= 1.0:
-		return end
-	floor = max(end, TRANSFER_PULL_FREE_WEIGHT)
-	if start > TRANSFER_PULL_KNEE_WEIGHT > floor:
-		# Progress at which the linear fade would reach the knee
-		kneeProgress = (start - TRANSFER_PULL_KNEE_WEIGHT) / (start - end)
-		if progress > kneeProgress:
-			tail = (progress - kneeProgress) / (1.0 - kneeProgress)
-			return TRANSFER_PULL_KNEE_WEIGHT * (floor / TRANSFER_PULL_KNEE_WEIGHT) ** tail
-	return start + (end - start) * progress
+	return cfg.transferPullWeight + (cfg.transferPullEndWeight - cfg.transferPullWeight) * progress
 
 
 # The teacher kept alive after distillation: learn() adds a decaying

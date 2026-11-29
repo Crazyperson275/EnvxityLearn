@@ -124,6 +124,15 @@ struct EnvSetConfig {
 		std::vector<std::vector<float>> vizRewardValues;
 		std::vector<std::vector<float>> vizRawValues;
 
+		// Second observation for players driven by a model with its own obs layout and
+		// decision rate (GalactusV2). Built only for the flagged players, every altPeriod
+		// steps of their arena (counted from its last reset). See SetAltObs()
+		ObsBuilder* altObsBuilder = NULL; // Not owned, must be stateless (shared by all arenas)
+		int altPeriod = 1;
+		std::vector<uint8_t> altPlayers;  // Per player
+		DimList2<float> altObs;           // [player, altObsSize], only flagged rows are kept current
+		std::vector<int> stepsSinceReset; // Per arena, 0 on the first obs after a reset
+
 		EnvState state = {};
 
 		std::unique_ptr<ThreadPool> ownPool;
@@ -162,6 +171,14 @@ struct EnvSetConfig {
 		void Sync() { pool->WaitUntilDone(); }
 		void ResetArena(int index);
 		void Reset();
+
+		// Flags the players that need builder's obs (replacing the previous set; empty =
+		// none). altObs rows of flagged players are refreshed when their arena's
+		// stepsSinceReset is a multiple of period. Not while a step is running
+		void SetAltObs(ObsBuilder* builder, const std::vector<int>& players, int period);
+		void BuildAltObs(int arenaIdx);
+		// Makes sure the arena has a tracker covering numTicks
+		void RequireBallPred(int arenaIdx, int numTicks);
 
 		// Sets one reward's weight in every arena (reward lists are index-aligned
 		// across arenas, checked at construction). Used by the Python reward scheduler

@@ -16,6 +16,8 @@ namespace RLGC {
 			delete child;
 		}
 
+		virtual int GetBallPredTicks() override { return child->GetBallPredTicks(); }
+
 	protected:
 		virtual void Reset(const GameState& initialState) override {
 			child->Reset(initialState);

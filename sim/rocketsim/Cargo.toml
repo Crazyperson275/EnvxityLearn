@@ -6,7 +6,8 @@ publish = false
 
 [lib]
 path = "bridge.rs"
-crate-type = ["staticlib", "rlib"]
+# staticlib only: with an rlib listed too, cargo silently drops the lto setting below
+crate-type = ["staticlib"]
 
 [dependencies]
 rocketsim = { path = "../../RocketSim" }

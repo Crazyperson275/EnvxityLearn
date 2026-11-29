@@ -502,7 +502,8 @@ class PPO:
                     obs, masks = exp["obs"][mb].float(), exp["masks"][mb]
                     advantages = exp["advantages"][mb]
                     if cfg.normalizeAdvantages:
-                        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+                        # correction=0: a one-sample leftover minibatch gives 0, not NaN
+                        advantages = (advantages - advantages.mean()) / (advantages.std(correction=0) + 1e-8)
                     oldLogProbs = exp["logProbs"][mb]
                     sizeRatio = len(mb) / len(batch)
                     timer.mark("Learn Gather")
@@ -779,16 +780,31 @@ def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersion
     return ppo
 
 
+# Whether a policy gives the same outputs for observations already rounded to fp16:
+# under fp16 autocast the first Linear rounds them anyway. Not for attention models,
+# whose encoder looks at the raw obs (empty slots are the all-zero ones)
+def takesHalfObs(policy):
+    if not policy.useFP16:
+        return False
+    models = getattr(policy, "models", None)
+    if models is None:
+        return True  # StackedPolicy: flat models only, and it casts to fp16 itself
+    first = models["sharedHead"] if "sharedHead" in models else models["policy"]
+    return isinstance(first[0], nn.Linear)
+
+
 # Weights are read in place, so optimizer steps and loads show up in the graph without recapturing
 class GraphedActor:
     def __init__(self, ppo, numPlayers, obsSize, numActions):
         self.ppo = ppo
         dev = ppo.device
-        self.hostObs = torch.zeros(numPlayers, obsSize, pin_memory=True)
+        # fp16 where the policy rounds to it anyway: half the staging copy and upload
+        obsType = torch.float16 if takesHalfObs(ppo) else torch.float32
+        self.hostObs = torch.zeros(numPlayers, obsSize, dtype=obsType, pin_memory=True)
         self.hostMasks = torch.zeros(numPlayers, numActions, dtype=torch.uint8, pin_memory=True)
         self.hostActions = torch.zeros(numPlayers, dtype=torch.int32, pin_memory=True)
         self.hostLogProbs = torch.zeros(numPlayers, pin_memory=True)
-        self.obs = torch.zeros(numPlayers, obsSize, device=dev)
+        self.obs = torch.zeros(numPlayers, obsSize, dtype=obsType, device=dev)
         self.masks = torch.ones(numPlayers, numActions, dtype=torch.uint8, device=dev)
 
         # Captured on a PRIVATE stream with the current stream's priority. Graph
