@@ -141,7 +141,7 @@ class PFSPConfig:
     # without replacement, so they're always different versions
     numOpponents: int = 4
 
-    ema: float = 0.05  # Win-rate EMA step per finished past-opponent game
+    ema: float = 0.01  # Win-rate EMA step per finished past-opponent game
     explore: float = 0.1  # Fraction of picks kept uniform, refreshing stale estimates
 
     # Priority as a function of the agent's win rate p against a version: max at
@@ -151,7 +151,9 @@ class PFSPConfig:
     easyWinRate: float = 0.85
 
     reselectEvery: int = 4  # Iterations between re-picks (each switch re-captures CUDA graphs)
-    stalenessRate: float = 0.02  # Per reselect, unplayed past versions' win rate drifts up toward 1 (not externals)
+    # Per reselect, unplayed past versions look easier to the picker, as if their win
+    # rate drifted toward 1 (not externals). The measured winRate itself isn't changed
+    stalenessRate: float = 0.02
 
     # Minimum total sampling probability reserved for the external opponents
     # (cfg.externalOpponents) when PFSP would otherwise give them less: they're few
@@ -171,7 +173,8 @@ class PFSPConfig:
     # ~15% of all games on exploiters they haven't beaten yet; at
     # pastOpponentChance 0.2 a 0.4 floor is 8%. Once all are beaten it shrinks to
     # exploiterCheckShare (at least one game), a permanent check-in that catches the
-    # agent forgetting how to beat one. 0/0 = exploiters just join the regular draw
+    # agent forgetting how to beat one. Whenever the share that applies is 0,
+    # exploiters join the regular draw instead
     exploiterFloor: float = 0.4
     exploiterCheckShare: float = 0.03
     # Distinct exploiters in the slice at once, picked by AlphaStar's f_hard =
@@ -237,6 +240,10 @@ class PastOpponentManager:
         # graph instead of recapturing (regular versions aren't cached: their
         # weights are stale snapshots anyway, and the pool churns through them)
         self.externalActors = OrderedDict()
+        # Per game: the version playing it, and whether its running episode started
+        # under another opponent (that result isn't counted)
+        self.gameOwner = {}
+        self.skipGame = np.zeros(len(learner.envSet.arenaPlayerStartIdx), bool)
         self.playerGame = learner.playerGame
         # Made on the first GalactusV2 deploy, holds its per-player decision state
         # (see the class attribute)
@@ -256,6 +263,7 @@ class PastOpponentManager:
 
         self.ppo = learner.ppo
         self.refresh()
+        self.skipGame[:] = False  # No episode has started yet
 
     def refresh(self, report=None):
         versions = self.versions.versions if self.versions else []
@@ -279,26 +287,27 @@ class PastOpponentManager:
             pool = {v["id"] for v in versions}
             deployed = {g.id for g in self.groups}
             if (self.groups and deployed <= pool and newest == self.seenNewest
-                    and self.iterationsSincePick < self.pfsp.reselectEvery):
+                    and self.iterationsSincePick + 1 < self.pfsp.reselectEvery):
                 self.iterationsSincePick += 1
                 return
             self.iterationsSincePick = 0
 
-            # The agent only ever improves, so win rates measured against younger
-            # selves are optimistic about the opponent - drift unplayed versions'
-            # estimates up and let explore keep re-measuring them. Externals are
-            # skipped: they're fixed models, so drifting them would just invent an
-            # unmeasured climb in their logged External/ win rate
+            # The agent only ever improves, so an old measurement overrates the
+            # opponent: unplayed versions build up staleness, which only the picker
+            # reads (see priorities). Externals are fixed opponents, left alone
             for v in versions:
                 if (v["id"] not in deployed and v["winRate"] is not None
                         and not v.get("external")):
-                    v["winRate"] += self.pfsp.stalenessRate * (1 - v["winRate"])
+                    stale = v.get("staleness", 0)
+                    v["staleness"] = stale + self.pfsp.stalenessRate * (1 - stale)
 
             # Exploiters play their own slice (the last games), the rest of the pool
             # the remaining games; each side sampled without replacement
             exploiters = [v for v in versions if v.get("exploiter")]
             regular = [v for v in versions if not v.get("exploiter")]
             numX = self.exploiterGames(exploiters, regular)
+            if numX == 0:
+                regular = versions  # No slice: exploiters compete in the regular draw
             split = len(self.gameIdx) - numX
             pickedR = self.sample(regular, split) if split > 0 else []
             pickedX = self.sampleExploiters(exploiters, numX) if numX > 0 else []
@@ -355,6 +364,11 @@ class PastOpponentManager:
             # for numGames); deploying it would build a 0-player actor
             if len(playerIdx):
                 entries.append((chunk, version, playerIdx))
+                for game in chunk:
+                    if self.gameOwner.get(game) != version["id"]:
+                        self.gameOwner[game] = version["id"]
+                        # An ended game resets before its next step, so it starts clean
+                        self.skipGame[game] = self.envSet.terminals[game] == 0
 
         # Same-architecture versions share one forward, everything else gets its own
         ppo = self.ppo
@@ -463,11 +477,10 @@ class PastOpponentManager:
     def sampleExploiters(self, exploiters, numGames):
         pfsp = self.pfsp
         weights = np.array([1.0 if v["winRate"] is None else (1 - v["winRate"]) ** 2 for v in exploiters])
-        probs = np.full(len(exploiters), pfsp.explore / len(exploiters))
+        # The tiny floor keeps every entry drawable with explore = 0
+        probs = np.full(len(exploiters), pfsp.explore / len(exploiters) + 1e-9)
         if weights.sum() > 0:
             probs += (1 - pfsp.explore) * weights / weights.sum()
-        else:
-            probs[:] = 1 / len(exploiters)
         probs /= probs.sum()
         k = min(max(pfsp.exploiterOpponents, 1), len(exploiters), numGames)
         idx = self.rng.choice(len(exploiters), size=k, replace=False, p=probs)
@@ -517,11 +530,15 @@ class PastOpponentManager:
     # uniform, so stale and unmeasured versions keep coming back for re-measurement
     def priorities(self, versions):
         pfsp = self.pfsp
-        weights = np.array([
-            1 if v["winRate"] is None else np.clip(
-                (pfsp.easyWinRate - v["winRate"]) / (pfsp.easyWinRate - pfsp.hardWinRate), 0, 1)
-            for v in versions])
-        probs = np.full(len(versions), pfsp.explore / len(versions))
+        def weight(v):
+            if v["winRate"] is None:
+                return 1
+            rate = v["winRate"] + v.get("staleness", 0) * (1 - v["winRate"])
+            return np.clip((pfsp.easyWinRate - rate) / (pfsp.easyWinRate - pfsp.hardWinRate), 0, 1)
+
+        weights = np.array([weight(v) for v in versions])
+        # The tiny floor keeps every entry drawable with explore = 0
+        probs = np.full(len(versions), pfsp.explore / len(versions) + 1e-9)
         if weights.sum() > 0:
             probs += (1 - pfsp.explore) * weights / weights.sum()
         probs /= probs.sum()
@@ -530,8 +547,8 @@ class PastOpponentManager:
         # total is under the floor they're set to exactly floor (split evenly) and
         # the regulars are scaled to fill the rest, keeping their relative weights.
         # No renormalize afterwards, so nothing can drift back under the floor
-        # Exploiter snapshots are externals too, but in PFSP mode they never reach
-        # this draw (they play their own slice, see exploiterGames)
+        # Exploiter snapshots are externals too, but the floor isn't for them (they
+        # only reach this draw when they have no slice, see exploiterGames)
         floor = pfsp.externalFloor
         if floor > 0:
             ext = np.array([v.get("external", False) and not v.get("exploiter") for v in versions])
@@ -542,8 +559,8 @@ class PastOpponentManager:
 
     # Win/loss tracking: goal-terminal past-opponent games decide a winner by ball
     # position (same read as PolicyVersions' skill matches); truncations have none.
-    # Externals update through this same path, so their winRate/games follow the
-    # exact EMA/cumulative rule the regular versions use
+    # Externals update through this same path, with the same EMA rule. A game's first
+    # result after its opponent changed is dropped: both versions played that episode
     def recordOutcomes(self, envSet, report):
         byId = {v["id"]: v for v in self.versions.versions} if self.versions else {}
         ballPos = None
@@ -551,7 +568,10 @@ class PastOpponentManager:
             version = byId.get(g.id)
             if version is None:
                 continue  # Evicted from the pool; refresh() re-picks next iteration
-            ended = g.gameIdx[envSet.terminals[g.gameIdx] == 1]
+            done = g.gameIdx[envSet.terminals[g.gameIdx] != 0]
+            counted = done[~self.skipGame[done]]
+            self.skipGame[done] = False
+            ended = counted[envSet.terminals[counted] == 1]
             if not len(ended):
                 continue
             if ballPos is None:  # Only paid on the rare steps where a game ended
@@ -569,5 +589,6 @@ class PastOpponentManager:
             for result in won:
                 winRate = float(result) if winRate is None else winRate + ema * (result - winRate)
             version["winRate"] = float(winRate)
+            version["staleness"] = 0
             version["games"] += len(ended)
         self.reportDeployed(report)

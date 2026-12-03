@@ -22,8 +22,8 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=4), 0, 1), 0.25),
-        #(sim.ZeroSumReward(sim.AerialDistanceReward(0, 250, minSeparation=0.0), 1, 1), 1),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 0, 1), 0.15),
+        #(sim.ZeroSumReward(sim.AerialDistanceReward(0, 125, minSeparation=0.0), 1, 1), 1),
 
         #Movement
         #(sim.ZeroSumReward(sim.SaveBoostReward(), 1, 1), 0.2),
@@ -31,7 +31,7 @@ def makeEnv(idx):
         #(sim.KickoffProximityReward(), 6),
         #(sim.WalldashReward(), 2),
         #(sim.WavedashReward(), 4),
-        #(sim.ChainDashReward(window = 0.5), 10),
+        (sim.ChainDashReward(window = 0.8), 20),
 
         #demo
         #(sim.ZeroSumReward(sim.DemoReward(), 1, 1), 150),
@@ -42,12 +42,12 @@ def makeEnv(idx):
         (sim.GoalReward(), 250),
     ]
 
-    env.terminals = [sim.NoTouchCondition(15), sim.GoalScoreCondition(), sim.TimeoutCondition(300)]
+    env.terminals = [sim.NoTouchCondition(10), sim.GoalScoreCondition(), sim.TimeoutCondition(300)]
     env.obsBuilder = sim.EnvixityOBSPadded(maxPlayers=3)
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.3),
-        (sim.RandomMutator(True, True, False), 0.5),
+        (sim.KickoffMutator(), 0.5),
+        (sim.RandomMutator(True, True, False), 0.3),
         (sim.RandomMutator(True, True, True), 0.2)
 
     ])
@@ -85,12 +85,11 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 1_000_000
+    ts_itr = 2_000_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
-    #cfg.ppo.miniBatchSize = cfg.ppo.timestepsPerIteration // 2  # Lower this if too much VRAM is used
-    cfg.ppo.miniBatchSize = 25_000
+    cfg.ppo.miniBatchSize = 25_000  # Micro-batch per forward/backward (grads accumulate up to batchSize); lower if too much VRAM is used
     cfg.ppo.epochs = 1
     # Samples for the Post-Update KL/Clip/Entropy metrics (default 100k); only the
     # KL controller reads them (off below), so 25k just saves a forward pass
@@ -102,7 +101,7 @@ def main():
     # wandb run name. Change it (e.g. "rlmind-run-2") to start a new wandb run with clean
     # graphs; the model carries on from its checkpoint. Restarts with the same name
     # keep logging to the same run
-    cfg.metricsRunName = "cata1.2 1ss"
+    cfg.metricsRunName = "cata1.2 1s"
 
     # Press 'B' while training to back up the model, all settings, the rewards and this
     # file to cfg.backupFolder. tsPerBackup > 0 also does it every that many steps,
@@ -118,8 +117,8 @@ def main():
     # Gamma slider: gaeGamma ramps linearly up to gammaEnd over gammaSteps RL steps
     # (survives restarts, held at the end afterwards). Shows as "GAE Gamma" in the
     # printout and graphs in wandb
-    cfg.ppo.gammaEnd = 0.9985
-    cfg.ppo.gammaSteps = 10_000_000_000
+    cfg.ppo.gammaEnd = 0.99885
+    cfg.ppo.gammaSteps = 20_000_000_000
     cfg.ppo.policyLR = 1.5e-4
     cfg.ppo.criticLR = 1.5e-4
 
@@ -128,8 +127,8 @@ def main():
     cfg.ppo.normalizeAdvantages = True
 
     cfg.ppo.sharedHead.layerSizes = [2048, 1024, 1024]  # Must leave blank if attention
-    cfg.ppo.policy.layerSizes = [1024]
-    cfg.ppo.critic.layerSizes = [1024]
+    cfg.ppo.policy.layerSizes = [1024, 1024]
+    cfg.ppo.critic.layerSizes = [1024, 1024]
 
     # Muon (learn/muon.py): the hidden 1024-wide matrices get orthogonalized momentum
     # updates; the input layer, the logit/value heads, biases and LayerNorm stay on
@@ -146,7 +145,7 @@ def main():
         modelCfg.optim = "muon"
     cfg.ppo.muonLRScale = 1.0
     cfg.ppo.muonMomentum = 0.95
-    cfg.ppo.muonWeightDecay = 0.0  # Matches the Adam baseline (no decay)
+    cfg.ppo.muonWeightDecay = 0  # Matches the Adam baseline (no decay)
 
     cfg.ppo.useTF32 = False
     cfg.ppo.useFP16 = True
@@ -155,15 +154,15 @@ def main():
     # below it, otherwise the scale slowly relaxes). Set targetStart/targetEnd to anneal
     # the floor down later in the run, e.g. 0.5 -> 0.25 over targetScheduleSteps
     ent = cfg.entropyController
-    ent.enabled = False
-    ent.floorMode = False
+    ent.enabled = True
+    ent.floorMode = True
     ent.targetStart = 0.5
     ent.targetEnd = 0.5
 
     cfg.skillTracker.enabled = True
 
-    # Early stop: saves and quits once the smoothed skill-tracker Elo hasn't beaten its
-    # best by minDelta for patienceSteps. Each new best is copied to checkpoints/best.
+    # Early stop: saves and quits once the skill tracker's Bradley-Terry Elo hasn't beaten
+    # its best period by minDelta (plus zScore standard errors) for patienceSteps. Each new best is copied to checkpoints/best.
     # A stopped run stops again on resume: raise patienceSteps or set resetOnStart
     cfg.earlyStop.enabled = True
     cfg.earlyStop.patienceSteps = 5_000_000_000
@@ -189,10 +188,10 @@ def main():
     # obs - itself + the opponent nearest the ball - so its 1s habits become the
     # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
     cfg.transferFrom = r"out/build/x64-RelWithDebInfo/other models/1s 18.5b"
-    cfg.transferDistillSteps = 30_000_000          # total env steps of distillation
-    cfg.transferDistillPhaseSteps = 1_000_000       # steps per phase (budget/this = phase count)
+    cfg.transferDistillSteps = 20_000_000          # total env steps of distillation
+    cfg.transferDistillPhaseSteps = 500_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
-    cfg.transferDistillLR = 3e-4
+    cfg.transferDistillLR = 2e-4
     cfg.transferDistillStudentActPortion = 0.25   # last portion: student acts, teacher labels
 
     # Teacher pull: after distillation, every learn step adds a KL-toward-teacher
@@ -208,14 +207,14 @@ def main():
     #             lower the weights; if the model drifts off the teacher too fast,
     #             raise them. A permanent pull also suppresses measured KL, so the
     #             KL controller may hold LR high - lower klTarget if it pins
-    cfg.transferPullWeight = .1
+    cfg.transferPullWeight = .2
     cfg.transferPullEndWeight = 0
     cfg.transferPullSteps = 3_000_000_000           # fade length (only used when end < start)
 
     # 10% of games: orange side plays a random saved version (blue still trains).
     # Diversifies self-play past "beat your own mirror"; re-picks a version each time a
     # new one is saved (every tsPerVersion steps). Trained steps/iteration drop by ~5%
-    cfg.pastOpponentChance = 0.1
+    cfg.pastOpponentChance = 0.2
     cfg.tsPerVersion = 50_000_000
     cfg.maxOldVersions = 32
     # Full pool: drop the version the agent beats most (not the oldest)
@@ -238,7 +237,7 @@ def main():
     # GalactusV2 (learn/galactus.py): it plays from its own obs and at its own tick
     # skip 8, only the .lt weights in this folder are read
     #cfg.externalOpponents = [r"GalactusV2/rlbot"]
-    cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/1s 18.5b", r"out/build/x64-RelWithDebInfo/other models/1s 26b"]
+    #cfg.externalOpponents = [r"out/build/x64-RelWithDebInfo/other models/1s 18.5b", r"GalactusV2/rlbot"]
     cfg.galactusDeterministic = True  # False samples its actions instead
     # At least this share of the opponent draws, so it stays in rotation once beaten
     cfg.pfsp.externalFloor = 0.0

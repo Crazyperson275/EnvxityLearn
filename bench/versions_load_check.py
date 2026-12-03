@@ -17,6 +17,7 @@ from learn.versions import PolicyVersions  # noqa: E402
 def makeVersions(folder):
     v = PolicyVersions.__new__(PolicyVersions)  # No Learner needed for load()
     v.folder, v.versions, v.curRatings, v.continuation = folder, [], {}, None
+    v.liveNode = 0
     v.ppo = SimpleNamespace(copyPolicy=lambda: {"policy": torch.nn.Linear(2, 2)})
     v.learner = SimpleNamespace(cfg=SimpleNamespace(maxOldVersions=0))
     return v
@@ -30,7 +31,7 @@ def write(folder, name, policy=True):
         with open(os.path.join(folder, name, "policy.pt"), "wb") as f:
             f.write(b"garbage")
     with open(os.path.join(folder, name, "stats.json"), "w") as f:
-        json.dump({"id": name, "skillRatings": {}}, f)
+        json.dump({"id": name, "skillRatings": {}}, f)  # Pre Bradley-Terry: no node
 
 
 with tempfile.TemporaryDirectory() as folder:
@@ -41,6 +42,17 @@ with tempfile.TemporaryDirectory() as folder:
     v.load(500)
     assert [x["timesteps"] for x in v.versions] == [100]
     assert sorted(os.listdir(folder)) == ["100", "200-corrupt", "900-newer"]
+    assert v.versions[0]["node"] == 0 and v.liveNode == 1
+
+    # Old saves get nodes in timestep order; saved nodes are kept, liveNode stays above
+    write(folder, "300")
+    v = makeVersions(folder)
+    v.load(500)
+    assert [x["node"] for x in v.versions] == [0, 1] and v.liveNode == 2
+    v.save()
+    v = makeVersions(folder)
+    v.load(500)
+    assert [x["node"] for x in v.versions] == [0, 1] and v.liveNode == 2
 
     # Transient errors stop the load and leave the folder where it is
     realLoad = torch.load

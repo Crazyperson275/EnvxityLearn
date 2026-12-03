@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 import sim
-from . import galactus
+from . import bradleyterry, galactus
 from .distill import makeObsAdapter
 from .opponents import StaticPolicy, shortTs
 from .ppo import GraphedActor, loadPPO, makeActorFor, policyProbs, sampleActions
@@ -32,8 +32,10 @@ class SkillTrackerConfig:
     maxSimTime: float = 240
 
     updateInterval: int = 16  # Iterations between rating runs
-    ratingInc: float = 5  # Rating change scale per goal
-    initialRating: float = 0
+    # Bradley-Terry: virtual games (split 50/50) between consecutive snapshot periods.
+    # Keeps unbeaten snapshots finite; higher values pull neighbouring ratings together
+    priorGames: float = 2
+    initialRating: float = 0  # Rating the first snapshot period is pinned at
 
     # Off by default since learning optimizes the random policy
     deterministic: bool = False
@@ -63,7 +65,12 @@ def modeName(teams):
     return f"{min(counts)}v{max(counts)}"
 
 
-# Saved copies of the policy every tsPerVersion steps & Elo ratings from games against them
+# Saved copies of the policy every tsPerVersion steps & Bradley-Terry Elo ratings from
+# games against them. Every goal is kept as a head-to-head result and all ratings are
+# refitted jointly. The rated players are snapshot periods ("nodes"): the live agent
+# plays as liveNode, and the version saved at the end of a period takes that node.
+# shortcut: weights drift within one tsPerVersion period but are rated as one player;
+# shorten tsPerVersion if that's too coarse
 class PolicyVersions:
     def __init__(self, learner, makeEnv):
         self.learner = learner
@@ -71,8 +78,12 @@ class PolicyVersions:
         cfg = learner.cfg
         self.skill = cfg.skillTracker
         self.folder = os.path.join(cfg.checkpointFolder, "policy_versions")
-        self.versions = []  # dicts of timesteps, models, ratings
-        self.curRatings = {}
+        self.versions = []  # dicts of timesteps, models, node
+        self.curRatings = {}  # mode -> live rating
+        self.liveNode = 0
+        self.results = {}  # mode -> {"a-b": [wins of node a, wins of node b]}, a < b
+        self.anchors = {}  # mode -> rating node 0 is pinned at (default initialRating)
+        self.fits = {}  # mode -> (ratings, covariance) by node, from the last refit
         self.iterationsSinceRan = 0
         self.curGoals = 0
         # (old version dict, new team, sim time) when the last run needs more goals.
@@ -104,17 +115,14 @@ class PolicyVersions:
             self.teams = self.envSet.getStats()["team"]
             self.gameModes = [modeName(self.teams[self.playerGame == g]) for g in range(len(starts))]
 
-    def rating(self, ratings, mode):
-        return ratings.setdefault(mode, self.skill.initialRating)
-
-    def add(self, timesteps, prune=True):
+    def add(self, timesteps, prune=True, node=None):
         # winRate/games: the live agent's head-to-head vs this snapshot (PFSP;
         # None = unmeasured, the PastOpponentManager fills them in as games finish).
         # id: lineage marker - versions recreated at a reused timestep (resume from
         # an older checkpoint, manual rollback) carry a new id, so save() rewrites
         # their policy.pt instead of trusting the stale one
         self.versions.append({"timesteps": timesteps, "id": uuid4().hex, "models": self.ppo.copyPolicy(),
-                              "ratings": dict(self.curRatings), "winRate": None, "games": 0})
+                              "node": node, "winRate": None, "games": 0})
         # External opponents (which carry no "timesteps") stay in front in config
         # order; they're never sorted against the regular versions and the pruning
         # below only ever cuts regulars - externals are an explicit config choice,
@@ -150,8 +158,8 @@ class PolicyVersions:
     # 1-game EMA is just 0 or 1. The newest snapshot (just added, unmeasured) and
     # the version an unfinished skill-tracker match is still playing are never
     # picked; if nothing qualifies it falls back to the oldest so the pool stays
-    # bounded. Evicted versions take their skill-tracker Elo ratings with them
-    # (save() deletes their folder); the live agent's rating is unaffected
+    # bounded. An evicted version's results stay in the skill history, so the other
+    # ratings are unaffected
     def evictionVictim(self, regular):
         cfg = self.learner.cfg
         cont = self.continuation[0] if self.continuation else None
@@ -166,7 +174,8 @@ class PolicyVersions:
     def onIteration(self, report, totalTimesteps, prevTimesteps):
         cfg = self.learner.cfg
         if totalTimesteps // cfg.tsPerVersion > prevTimesteps // cfg.tsPerVersion or prevTimesteps == 0:
-            self.add(totalTimesteps)
+            self.add(totalTimesteps, node=self.liveNode)
+            self.liveNode += 1
 
         if self.skill.enabled:
             self.iterationsSinceRan += 1
@@ -174,11 +183,42 @@ class PolicyVersions:
                 self.iterationsSinceRan = 0
                 self.runSkillMatches(report)
 
-    def updateRatings(self, winner, loser, mode):
-        winnerRating, loserRating = self.rating(winner, mode), self.rating(loser, mode)
-        expected = 1 / (10 ** ((loserRating - winnerRating) / 400) + 1)
-        winner[mode] = winnerRating + self.skill.ratingInc * (1 - expected)
-        loser[mode] = loserRating + self.skill.ratingInc * (expected - 1)
+    # One goal between the live agent and the version at oldNode
+    def recordGoal(self, mode, oldNode, liveWon):
+        pair = self.results.setdefault(mode, {}).setdefault(f"{oldNode}-{self.liveNode}", [0, 0])
+        pair[1 if liveWon else 0] += 1
+
+    # Refits every mode from the full history
+    def refit(self):
+        for mode, results in self.results.items():
+            ratings, cov = bradleyterry.fit(results, self.liveNode + 1,
+                                            self.anchors.get(mode, self.skill.initialRating),
+                                            self.skill.priorGames)
+            self.fits[mode] = ratings, cov
+            self.curRatings[mode] = float(ratings[self.liveNode])
+
+    # Games recorded for the current period
+    def liveGames(self, mode):
+        suffix = f"-{self.liveNode}"
+        return sum(sum(wins) for key, wins in self.results.get(mode, {}).items() if key.endswith(suffix))
+
+    def skillState(self):
+        return {"liveNode": self.liveNode, "results": self.results, "anchors": self.anchors}
+
+    # From a checkpoint's stats.json, before load() brings in the versions
+    def loadSkillState(self, stats):
+        self.curRatings = stats.get("skillRatings", {})
+        history = stats.get("skillHistory")
+        if history is None:
+            # Online-Elo save: it has no results to fit, so only the scale carries over
+            self.anchors = dict(self.curRatings)
+            if self.curRatings:
+                print("PolicyVersions: checkpoint predates Bradley-Terry ratings, starting a new "
+                      "result history anchored at its live rating")
+            return
+        self.liveNode = history["liveNode"]
+        self.results = history["results"]
+        self.anchors = history["anchors"]
 
     @torch.no_grad()
     def runSkillMatches(self, report):
@@ -258,16 +298,13 @@ class PolicyVersions:
                 for g in goals:
                     ballY = ballPos[g, 1]
                     concededTeam = 0 if ballY < 0 else 1
-                    mode = self.gameModes[g]
-                    if concededTeam != newTeam:
-                        self.updateRatings(self.curRatings, old["ratings"], mode)
-                    else:
-                        self.updateRatings(old["ratings"], self.curRatings, mode)
+                    self.recordGoal(self.gameModes[g], old["node"], concededTeam != newTeam)
                     self.curGoals += 1
 
             t += stepTime
             totalSimTime += stepTime
 
+        self.refit()
         for mode, rating in self.curRatings.items():
             delta = rating - prevRatings.get(mode, skill.initialRating)
             print(f" > {mode} = {rating:.2f} ({delta:+.2f})")
@@ -332,8 +369,9 @@ class PolicyVersions:
                 torch.save({name: model.state_dict() for name, model in version["models"].items()}, path + ".tmp")
                 os.replace(path + ".tmp", path)
             with open(statsPath + ".tmp", "w") as f:
-                json.dump({"id": version["id"], "skillRatings": version["ratings"],
-                           "winRate": version["winRate"], "games": version["games"]}, f, indent=4)
+                json.dump({"id": version["id"], "node": version["node"],
+                           "winRate": version["winRate"], "games": version["games"],
+                           "staleness": version.get("staleness", 0)}, f, indent=4)
             os.replace(statsPath + ".tmp", statsPath)
 
         # External opponents' PFSP stats, keyed by content hash so they survive
@@ -390,10 +428,11 @@ class PolicyVersions:
                     model.load_state_dict(state[modelName])
                 with open(os.path.join(folder, "stats.json")) as f:
                     state = json.load(f)
-                version["ratings"] = state["skillRatings"]
+                version["node"] = state.get("node")  # None: saved before Bradley-Terry
                 # Older saves predate PFSP; missing win-rate data just means unmeasured
                 version["winRate"] = state.get("winRate")
                 version["games"] = state.get("games", 0)
+                version["staleness"] = state.get("staleness", 0)
             except Exception as e:
                 # Out of memory and file access errors (locked, permissions) are
                 # transient: stop instead of dropping a good version. A missing file
@@ -405,6 +444,14 @@ class PolicyVersions:
                 print(f"PolicyVersions: failed to load version {timesteps} ({e!r}), skipping it")
                 self.versions.remove(version)
                 self.setAside(name, "corrupt")
+        # Versions saved by the old tracker get nodes in timestep order; liveNode
+        # stays above every version either way
+        for version in self.versions:
+            if version.get("external"):
+                continue
+            if version["node"] is None:
+                version["node"] = self.liveNode
+            self.liveNode = max(self.liveNode, version["node"] + 1)
         self.prune()
         print(f"Loaded {len(self.versions)} policy versions")
 
@@ -492,7 +539,6 @@ class PolicyVersions:
             saved = savedStats.get(id, {})
             self.versions.append({
                 "id": id, "models": {k: v for k, v in ppo.models.items() if k != "critic"},
-                "ratings": {},  # Externals never join the skill tracker's Elo matches
                 "winRate": saved.get("winRate"), "games": saved.get("games", 0),
                 "external": True, "exploiter": exploiter, "path": os.path.dirname(file),
                 "name": name, "obsSize": ppo.obsSize,
@@ -519,7 +565,7 @@ class PolicyVersions:
         deterministic = self.learner.cfg.galactusDeterministic
         saved = savedStats.get(id, {})
         self.versions.append({
-            "id": id, "models": galactus.loadModels(path, ppo.device), "ratings": {},
+            "id": id, "models": galactus.loadModels(path, ppo.device),
             "winRate": saved.get("winRate"), "games": saved.get("games", 0),
             "external": True, "exploiter": False, "path": path, "name": galactus.NAME,
             "obsSize": galactus.OBS_SIZE, "temperature": 1.0, "adapter": None,

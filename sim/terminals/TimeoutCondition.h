@@ -18,6 +18,7 @@ namespace RLGC {
 
 		virtual bool IsTerminal(const GameState& currentState) {
 			timeElapsed += currentState.deltaTime;
+			//std::cout << "Time elapsed: " << timeElapsed << " / " << maxTime << std::endl;
 			return timeElapsed >= maxTime;
 		}
 

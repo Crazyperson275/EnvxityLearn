@@ -27,7 +27,7 @@ import torch
 
 import sim
 from .backup import Backups, pruneAutoBackups
-from .earlystop import EarlyStopConfig, EarlyStopper, poolFingerprint
+from .earlystop import EarlyStopConfig, EarlyStopper
 from .entropy import EntropyController, EntropyControllerConfig
 from .exploiter import ExploiterConfig, ExploiterPhase
 from .kl import KLController, KLControllerConfig
@@ -156,7 +156,7 @@ class LearnerConfig:
     evictBeatenVersions: bool = False
     evictMinGames: int = 20
 
-    # Elo ratings from games against old versions (turns on savePolicyVersions)
+    # Bradley-Terry Elo ratings from games against old versions (turns on savePolicyVersions)
     skillTracker: SkillTrackerConfig = field(default_factory=SkillTrackerConfig)
 
     # Fraction of games where the orange side plays a random saved policy version
@@ -360,8 +360,8 @@ displayRows = [
     "-Exploiter/Decisive Fraction",
     "-Exploiter/Games",
     "EarlyStop/Steps Since Best",
-    "-EarlyStop/2v2 Smoothed",
     "-EarlyStop/2v2 Best",
+    "-EarlyStop/2v2 Gain",
 ]
 
 
@@ -471,8 +471,7 @@ class Learner:
         if cfg.klController.enabled:
             self.klController = KLController(cfg.klController)
 
-        # Restored after the version pool is rebuilt below (its state is only valid
-        # against the pool it was saved with)
+        # Restored after load() and the version pool below
         self.earlyStop = None
         self.savedEarlyStop = None
         if cfg.earlyStop.enabled:
@@ -519,7 +518,7 @@ class Learner:
                         self.versions.pruneExploiters(cfg.exploiter.maxInPool, cfg.evictMinGames,
                                                       os.path.join(exploiterFolder, "retired"))
             if self.earlyStop:
-                self.earlyStop.restore(self.savedEarlyStop, poolFingerprint(self.versions), self.totalTimesteps)
+                self.earlyStop.restore(self.savedEarlyStop, self.totalTimesteps)
                 self.savedEarlyStop = None
 
         self.transferPath = ""
@@ -1129,7 +1128,7 @@ class Learner:
             self.versions.onIteration(report, self.totalTimesteps, prevTimesteps)
         # After the skill matches, which write this iteration's Rating/* keys
         if self.earlyStop:
-            self.earlyStop.onIteration(report, self.totalTimesteps)
+            self.earlyStop.onIteration(report, self.totalTimesteps, self.versions)
         if self.opponents:
             if self.overlapped:
                 # Opponent actor rebuilds capture CUDA graphs, which belongs on the
@@ -1664,13 +1663,14 @@ class Learner:
             stats["returnStat"] = vars(self.returnStat)
         if self.versions:
             stats["skillRatings"] = self.versions.curRatings
+            stats["skillHistory"] = self.versions.skillState()
             self.versions.save()
         if self.entropyController:
             stats["entropyController"] = self.entropyController.state()
         if self.klController:
             stats["klController"] = self.klController.state()
         if self.earlyStop:
-            stats["earlyStop"] = self.earlyStop.state(poolFingerprint(self.versions))
+            stats["earlyStop"] = self.earlyStop.state()
         # Written only while the pull is armed: after a drop (teacher reload
         # failed) the key disappears, so restarts don't retry a broken path
         if self.teacherPull is not None:
@@ -1811,8 +1811,8 @@ class Learner:
             self.loadedCheckpoint = True  # Suppresses the transferFrom distillation
             if self.returnStat and "returnStat" in stats:
                 vars(self.returnStat).update(stats["returnStat"])
-            if self.versions and "skillRatings" in stats:
-                self.versions.curRatings = stats["skillRatings"]
+            if self.versions:
+                self.versions.loadSkillState(stats)
             if self.entropyController and "entropyController" in stats:
                 self.entropyController.loadState(stats["entropyController"])
             if self.klController and "klController" in stats:

@@ -726,7 +726,7 @@ namespace RLGC {
 					c.active = true;
 					c.lastTouchBallPos = ballPos;
 					rewards[i] = heightScale * RS_MAX(p.pos.z + ballPos.z - 2 * CommonValues::RAMP_HEIGHT, 0.f);
-				} else if (c.active) {
+				} else if (c.active && !p.isOnGround) {
 					c.carDist += p.pos.Dist(lastCarPos[i]);
 					c.ballDist += ballStep;
 

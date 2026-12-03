@@ -36,8 +36,8 @@ class ModelConfig:
 @dataclass
 class PPOConfig:
     timestepsPerIteration: int = 50_000
-    batchSize: int = 50_000
-    miniBatchSize: int = 0  # 0 = batchSize
+    batchSize: int = 50_000  # samples per optimizer step (the effective gradient batch)
+    miniBatchSize: int = 0  # 0 = batchSize. Per-forward/backward micro-batch, grads accumulate to batchSize; lower it for VRAM
 
     maxEpisodeDuration: float = 120  # Seconds
 
@@ -497,13 +497,15 @@ class PPO:
                 if batchIdx == numBatches - 1:
                     batch = order[batchIdx * cfg.batchSize:]
 
-                for mb in batch.split(cfg.miniBatchSize):
+                batchAdv = exp["advantages"][batch]
+                if cfg.normalizeAdvantages:
+                    # Whole-batch stats (not per chunk) so miniBatchSize doesn't change the update.
+                    # correction=0: a one-sample leftover batch gives 0, not NaN
+                    batchAdv = (batchAdv - batchAdv.mean()) / (batchAdv.std(correction=0) + 1e-8)
+
+                for mb, advantages in zip(batch.split(cfg.miniBatchSize), batchAdv.split(cfg.miniBatchSize)):
                     timer.mark("Learn Other")
                     obs, masks = exp["obs"][mb].float(), exp["masks"][mb]
-                    advantages = exp["advantages"][mb]
-                    if cfg.normalizeAdvantages:
-                        # correction=0: a one-sample leftover minibatch gives 0, not NaN
-                        advantages = (advantages - advantages.mean()) / (advantages.std(correction=0) + 1e-8)
                     oldLogProbs = exp["logProbs"][mb]
                     sizeRatio = len(mb) / len(batch)
                     timer.mark("Learn Gather")
