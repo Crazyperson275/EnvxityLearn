@@ -124,7 +124,7 @@ def configureRun(cfg):
 
 # PPO, the networks and the optimizer
 def configurePPO(cfg):
-    tsPerIteration = 100_000
+    tsPerIteration = 200_000
     cfg.ppo.timestepsPerIteration = tsPerIteration
     cfg.ppo.batchSize = tsPerIteration
     cfg.ppo.miniBatchSize = 25_000  # Micro-batch per forward/backward (grads accumulate up to batchSize); lower if too much VRAM is used

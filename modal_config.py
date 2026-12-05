@@ -7,15 +7,15 @@
 RUN_NAME = "test"
 
 # Machine
-GPU = "A10"       # "T4", "L4", "A10", "L40S", "A100", "H100", ...
-CPU_CORES = 16    # Physical cores (2 threads each). Stepping the games is CPU bound, so this matters a lot
+GPU = "A100"       # "T4", "L4", "A10", "L40S", "A100", "H100", ...
+CPU_CORES = 32    # Physical cores (2 threads each). Stepping the games is CPU bound, so this matters a lot
 MEMORY_GB = 32
 ENV_THREADS = 0   # Game stepping threads, 0 = 2 * CPU_CORES
 
 # Settings from main.py that should be different on Modal, by their name on cfg. Examples:
 #   {"numGames": 2048}
 #   {"ppo.timestepsPerIteration": 1_000_000, "ppo.batchSize": 1_000_000, "ppo.miniBatchSize": 50_000}
-OVERRIDES = {}
+OVERRIDES = {"ppo.miniBatchSize": 200_000, "tsPerBackup": 0, "numGames": 1500}
 
 # Training saves and restarts itself in a fresh container this often (Modal's limit is 24 hours).
 # It can do that 10 times, then stops

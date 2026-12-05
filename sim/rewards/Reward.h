@@ -7,6 +7,10 @@
 #include <typeinfo>
 #include <utility>
 #include <vector>
+#ifdef __GNUC__
+#include <cstdlib>
+#include <cxxabi.h>
+#endif
 
 // https://github.com/AechPro/rocket-league-gym-sim/blob/main/rlgym_sim/utils/reward_functions/reward_function.py
 namespace RLGC {
@@ -42,6 +46,13 @@ namespace RLGC {
 				return _cachedName;
 
 			std::string rewardName = typeid(*this).name();
+#ifdef __GNUC__
+			// GCC's name() is mangled ("N4RLGC10GoalRewardE"), main.py needs "GoalReward" like on MSVC
+			if (char* demangled = abi::__cxa_demangle(rewardName.c_str(), nullptr, nullptr, nullptr)) {
+				rewardName = demangled;
+				std::free(demangled);
+			}
+#endif
 
 			// Trim the string to after cetain keys
 			{
