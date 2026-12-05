@@ -1,4 +1,6 @@
 #include "Common.h"
+#include "../Gather.h"
+#include <cstring>
 #include <string>
 #include <unordered_set>
 
@@ -8,6 +10,35 @@ static T* GetObj(nb::handle env, const char* name) {
 	if (obj.is_none())
 		RG_ERR_CLOSE("Env." << name << " was not set");
 	return nb::cast<T*>(obj);
+}
+
+// The current obs (rounded to fp16) and action masks, copied out on the env pool.
+// Keeps the GIL: the copy is far shorter than the wait to get it back from the learner thread
+static void CopyStep(
+	PyEnvSet& e,
+	nb::ndarray<nb::ndim<2>, nb::c_contig, nb::device::cpu> obsOut,
+	nb::ndarray<uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> masksOut) {
+
+	auto& obs = e.state.obs;
+	auto& masks = e.state.actionMasks;
+	if (obsOut.dtype().code != (uint8_t)nb::dlpack::dtype_code::Float || obsOut.dtype().bits != 16 ||
+		obsOut.shape(0) != obs.size[0] || obsOut.shape(1) != obs.size[1])
+		RG_ERR_CLOSE("copyStep(): obsOut must be fp16 and shaped like obs");
+	if (masksOut.shape(0) != masks.size[0] || masksOut.shape(1) != masks.size[1])
+		RG_ERR_CLOSE("copyStep(): masksOut must be shaped like actionMasks");
+	if (e.firstHalfPending)
+		RG_ERR_CLOSE("copyStep() called between stepFirstHalf() and stepSecondHalf()");
+
+	uint16_t* pObs = (uint16_t*)obsOut.data();
+	uint8_t* pMasks = masksOut.data();
+	// A few big chunks, waking every env thread would cost more than it saves
+	constexpr int CHUNKS = 8;
+	e.pool->StartBatchedJobs([&](int i) {
+		size_t from = obs.data.size() * i / CHUNKS, to = obs.data.size() * (i + 1) / CHUNKS;
+		RLGC::Gather::ToHalf(obs.data.data() + from, pObs + from, to - from);
+		from = masks.data.size() * i / CHUNKS, to = masks.data.size() * (i + 1) / CHUNKS;
+		memcpy(pMasks + from, masks.data.data() + from, to - from);
+	}, CHUNKS, false);
 }
 
 static PyEnvSet* MakeEnvSet(nb::list envList, int tickSkip, int actionDelay, bool saveRewards, int ballPredTicks, bool vizRewards, int numThreads) {
@@ -140,6 +171,7 @@ void BindEnvSet(nb::module_& m) {
 		.def_prop_ro("stepsSinceReset", [](PyEnvSet& e) {
 			return View(e.stepsSinceReset, { e.stepsSinceReset.size() });
 		}, nb::rv_policy::reference_internal)
+		.def("copyStep", &CopyStep, "obsOut"_a, "masksOut"_a)
 		.def("getStats", &GetStats)
 		.def("getBallPos", &GetBallPos)
 		.def("getLastRewards", &GetLastRewards)

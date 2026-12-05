@@ -137,6 +137,12 @@ def main():
 			ok = False
 		check(ok == shouldLoad, f"envVersions {saved}: {'loads' if shouldLoad else 'refused'}")
 
+	# collect()'s step copy: the same numbers as numpy's fp16 cast
+	halfObs, masksCopy = np.empty(envSet.obs.shape, np.float16), np.empty_like(envSet.actionMasks)
+	envSet.copyStep(halfObs, masksCopy)
+	check(np.array_equal(halfObs, envSet.obs.astype(np.float16)) and np.array_equal(masksCopy, envSet.actionMasks),
+		"copyStep() matches the fp16-rounded obs and the action masks")
+
 	# collectHalf for attention (learn/actors.py takesHalfObs): fp16-rounded obs must act the same
 	if torch.cuda.is_available():
 		print("Attention policy on fp16-rounded obs")

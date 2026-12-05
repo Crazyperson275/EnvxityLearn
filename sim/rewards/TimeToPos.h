@@ -85,12 +85,11 @@ namespace RLGC {
 		// A falling car faces the target on landing if the fall outlasts the turn by this
 		constexpr float LAND_TURN_MARGIN = 0.15f;
 		// Spacing of the jump times tried for grounded cars (drive on, then jump)
-		constexpr float AERIAL_JUMP_STEP = 0.1f;
+		constexpr float AERIAL_JUMP_STEP = 0.15f;
 		// Minimum step of the arrival-time scan (the gap-driven step is usually larger)
-		constexpr float AERIAL_MIN_STEP = 0.08f;
-		// Jump times are tried every AERIAL_JUMP_COARSE steps first, then refined
+		constexpr float AERIAL_MIN_STEP = 0.16f;
+		// Jump times are tried every AERIAL_JUMP_COARSE steps first, then next to the best
 		constexpr int AERIAL_JUMP_COARSE = 3;
-		constexpr float AERIAL_NEAR_GAP = 150.f; // uu: coarse near misses get the fine pass
 
 		constexpr float UNREACHABLE = 9999.f;
 		constexpr float AERIAL_MAX_TIME = 6.f;          // give up aerials after this long
@@ -286,10 +285,6 @@ namespace RLGC {
 		int kind;       // 0 out of time, 1 reached, 2 lined up
 	};
 
-	// Pursuit states recorded every PURSUIT_SNAP_EVERY steps (aerial jumps mid-turn)
-	constexpr int PURSUIT_SNAP_EVERY = 9;
-	constexpr int PURSUIT_MAX_SNAPS = 12;
-
 	// Pursuit throttle policy while turning
 	enum PursuitMode {
 		PURSUIT_DRIVE = 0,      // throttle, boost once nearly facing, brake inside the turn circle
@@ -304,9 +299,8 @@ namespace RLGC {
 
 	// Steers greedily at a flat target (`toTarget` from the car, nose along `fwd`, speed s0
 	// along the nose): yaw rate = v*k(v), capped by the error. Runs until lined up.
-	// `snaps` (optional, PURSUIT_MAX_SNAPS entries) receives the states along the way
 	inline PursuitEnd pursuitLineup(RocketSim::Vec toTarget, RocketSim::Vec fwd, float s0, float reach,
-		float boost, float maxTime, int mode, PursuitEnd* snaps = nullptr, int* nSnaps = nullptr) {
+		float boost, float maxTime, int mode) {
 		using namespace DriveEstimator;
 
 		float hx = fwd.x, hy = fwd.y;       // heading
@@ -318,11 +312,8 @@ namespace RLGC {
 		const float boostDrain = BOOST_USED_PER_SEC * DT;
 		// Brake-away: brake to a crawl once (while the target is behind), then turn
 		int brakePhase = 0;                 // 0 not yet, 1 braking, 2 done
-		if (nSnaps) *nSnaps = 0;
 
 		for (int it = 0; it < 180 && t < maxTime; it++) {
-			if (snaps && it > 0 && it % PURSUIT_SNAP_EVERY == 0 && *nSnaps < PURSUIT_MAX_SNAPS)
-				snaps[(*nSnaps)++] = { t, px, py, hx, hy, s, curBoost, 0 };
 			float rx = tx - px, ry = ty - py;
 			float dist2 = rx * rx + ry * ry;
 			if (dist2 <= reach2)
@@ -643,13 +634,11 @@ namespace RLGC {
 	// Earliest s in [sLo, sHi] where the target is reachable, -1 if none. Steps by the gap
 	// over a bound on how fast it can close, then refines the crossing to 1/240s by
 	// false position (the gap is close to linear across one step)
-	// minGap (optional) receives the smallest gap seen while stepping
+	// anyHit: return the first step found reachable without refining the crossing
 	inline float aerialFirstReach(const AerialStart& a, RocketSim::Vec target, float reach, float sLo, float sHi,
-		float* minGap = nullptr) {
+		bool anyHit) {
 		using namespace DriveEstimator;
 		float g = aerialGap(a, target, reach, sLo);
-		if (minGap)
-			*minGap = g;
 		if (g <= 0)
 			return sLo;
 		// The gap closes no faster than the ballistic point moves (|v| + jumps + gravity)
@@ -671,13 +660,13 @@ namespace RLGC {
 				s = sHi;
 			}
 			g = aerialGap(a, target, reach, s, &w);
-			if (minGap && g < *minGap)
-				*minGap = g;
 			// Out of fuel and the gap is opening: the burn only grows by the throttle now,
 			// while the ballistic point keeps drifting off, so it won't close again
 			if (g > gPrev && w > a.boost * (1.f / BOOST_USED_PER_SEC) + 0.2f)
 				return -1;
 			if (g <= 0) {
+				if (anyHit)
+					return s;
 				float lo = prev, hi = s, gLo = gPrev, gHi = g;
 				for (int k = 0; k < 8 && hi - lo > 1 / 240.f; k++) {
 					// False position, kept off the bracket ends so it always shrinks
@@ -713,10 +702,9 @@ namespace RLGC {
 	// Aerial starts for a grounded car at time t0: jump right away (turning in the air if
 	// it isn't facing the target), or line up on the ground, drive on, and jump later.
 	// `limit` is the caller's current best/horizon; later jumps stop once they can't beat it
-	// `nearGap` is the smallest gap any search has seen so far (near misses get a finer look)
 	template <class Try>
 	inline void groundedAerialStarts(RocketSim::Vec pos, RocketSim::Vec vel, RocketSim::Vec fwd, float boost,
-		RocketSim::Vec target, float reach, float t0, const float& limit, const float& nearGap, Try& tryStart) {
+		RocketSim::Vec target, float reach, float t0, const float& limit, Try& tryStart) {
 		using namespace DriveEstimator;
 		using RocketSim::Vec;
 
@@ -738,17 +726,7 @@ namespace RLGC {
 		if (dir2.Dot(fwd2) < TURN_SKIP_COS || s0 < 0) {
 			// A target inside the turn circle can be orbited without ever lining up:
 			// arriving underneath it (within the reach) is as good a place to jump
-			PursuitEnd snaps[PURSUIT_MAX_SNAPS];
-			int nSnaps = 0;
-			PursuitEnd e = pursuitLineup(flat, fwd2, s0, reach, boost, limit - t0, AERIAL_TURN_MODE, snaps, &nSnaps);
-			// Jumping mid-turn and finishing the turn in the air
-			for (int i = 0; i < nSnaps; i++) {
-				const PursuitEnd& p = snaps[i];
-				if (t0 + p.t >= limit)
-					break;
-				Vec h(p.hx, p.hy, 0);
-				tryStart(AerialStart{ Vec(pos.x + p.px, pos.y + p.py, pos.z), h * p.s, h, p.boost, AIR_CTRL_DELAY, true, true, Vec() }, t0 + p.t);
-			}
+			PursuitEnd e = pursuitLineup(flat, fwd2, s0, reach, boost, limit - t0, AERIAL_TURN_MODE);
 			if (e.kind == 0)
 				return;
 			tLine = e.t;
@@ -807,21 +785,16 @@ namespace RLGC {
 			for (int k = RS_MAX(k0 - AERIAL_JUMP_COARSE + 1, kFirst); k < k0 + AERIAL_JUMP_COARSE; k++)
 				if ((k - kFirst) % AERIAL_JUMP_COARSE != 0)
 					tryJumpAfter(k);
-		} else if (AERIAL_JUMP_COARSE > 1 && nearGap < AERIAL_NEAR_GAP) {
-			// Nothing reached it but something came close: the window may sit between
-			// the coarse jump times
-			for (int k = kFirst + 1; k < 80; k++)
-				if ((k - kFirst) % AERIAL_JUMP_COARSE != 0 && !tryJumpAfter(k))
-					break;
 		}
 	}
 
-	// Aerial route arrival time (UNREACHABLE if not before `limit`), never below lb
-	inline float aerialRouteTime(const EstimateCar& car, RocketSim::Vec target, float reach, float lb, float limit) {
+	// Aerial route arrival time (UNREACHABLE if not before `limit`), never below lb.
+	// anyHit: stop at the first arrival before `limit` instead of finding the earliest
+	inline float aerialRouteTime(const EstimateCar& car, RocketSim::Vec target, float reach, float lb, float limit,
+		bool anyHit) {
 		using namespace DriveEstimator;
 		using RocketSim::Vec;
 		float best = UNREACHABLE;
-		float nearGap = FLT_MAX;
 		auto tryStart = [&](const AerialStart& a, float t0, float sCap = FLT_MAX) {
 			float sLo = RS_MAX(lb - t0, 0.f);
 			float sHi = RS_MIN(limit - t0, sCap);
@@ -844,20 +817,18 @@ namespace RLGC {
 #ifdef TTP_COUNT
 			g_starts++;
 #endif
-			float mg;
-			float sr = aerialFirstReach(a, target, reach, sLo, sHi, &mg);
-			nearGap = RS_MIN(nearGap, mg);
+			float sr = aerialFirstReach(a, target, reach, sLo, sHi, anyHit);
 			if (aerialTrace)
 				printf("    start t0 %.3f p (%.0f %.0f %.0f) v (%.0f %.0f %.0f) boost %.0f jump %d dj %d -> %.3f\n",
 					t0, a.p.x, a.p.y, a.p.z, a.v.x, a.v.y, a.v.z, a.boost, a.jump, a.dj, sr >= 0 ? t0 + sr : -1.f);
 			if (sr >= 0) {
 				best = t0 + sr;
-				limit = best;
+				limit = anyHit ? -1.f : best; // -1: every later start is skipped
 			}
 		};
 
 		if (!car.airborne) {
-			groundedAerialStarts(car.pos, car.vel, car.forward, car.boost, target, reach, 0.f, limit, nearGap, tryStart);
+			groundedAerialStarts(car.pos, car.vel, car.forward, car.boost, target, reach, 0.f, limit, tryStart);
 			return best;
 		}
 
@@ -894,7 +865,7 @@ namespace RLGC {
 						landVel = toT * landVel.Dot(toT);
 					}
 				}
-				groundedAerialStarts(landPos, landVel, landFwd, car.boost, target, reach, tLand, limit, nearGap, tryStart);
+				groundedAerialStarts(landPos, landVel, landFwd, car.boost, target, reach, tLand, limit, tryStart);
 			}
 		}
 		return best;
@@ -906,8 +877,11 @@ namespace RLGC {
 	// reachability model above: jump now / drive on and jump / fall and jump again, then
 	// burn toward the target). Positions within `reachRadius`
 	// count as reached (use ~150 for ball touches: ball radius + car nose).
-	// Stops early (returning a time >= maxTime) when it can't arrive before maxTime
-	inline float timeToPos3D(const EstimateCar& car, RocketSim::Vec target, float reachRadius, float maxTime = FLT_MAX) {
+	// Stops early (returning a time >= maxTime) when it can't arrive before maxTime.
+	// anyHit: the caller only asks whether the car arrives by maxTime, so any arrival
+	// <= maxTime may be returned instead of the earliest one (much cheaper aerials)
+	inline float timeToPos3D(const EstimateCar& car, RocketSim::Vec target, float reachRadius, float maxTime = FLT_MAX,
+		bool anyHit = false) {
 		using namespace DriveEstimator;
 		using RocketSim::Vec;
 
@@ -950,6 +924,9 @@ namespace RLGC {
 		if (groundT < UNREACHABLE)
 			return groundT;
 
+		if (anyHit && landDriveT <= maxTime)
+			return landDriveT;
+
 		// ---------------- Aerial route ----------------
 		// See the aerial model above. Past landDriveT the land-then-drive route already
 		// wins, and the lower bound rejects hopeless targets without searching
@@ -957,7 +934,7 @@ namespace RLGC {
 		float lb = aerialLowerBound(car, target, reachRadius);
 		if (lb >= limit)
 			return landDriveT;
-		float aerialT = aerialRouteTime(car, target, reachRadius, lb, limit);
+		float aerialT = aerialRouteTime(car, target, reachRadius, lb, limit, anyHit);
 		if (aerialTrace)
 			printf("    aerial lb %.3f limit %.3f -> %.3f (landDrive %.3f)\n", lb, limit, aerialT, landDriveT);
 		return RS_MIN(aerialT, landDriveT);
@@ -1053,16 +1030,16 @@ namespace RLGC {
 				continue;
 			}
 
-			float r = timeToPos3D(car, ballPos, reach, sampleTime);
+			float r = timeToPos3D(car, ballPos, reach, sampleTime, true);
 			if (r <= sampleTime) {
 				float lo = (r <= prevSampleTime) ? 0.f : prevSampleTime;
 				float hi = sampleTime;
-				while (hi - lo > 2.f / 120.f) {
+				while (hi - lo > 4.f / 120.f) {
 					// The arrival stays in (lo, hi] from here on
 					if (decideAt >= 0 && (hi < decideAt || lo >= decideAt))
 						break;
 					float mid = 0.5f * (lo + hi);
-					float rm = timeToPos3D(car, pred.PosAtTime(mid), reach, mid);
+					float rm = timeToPos3D(car, pred.PosAtTime(mid), reach, mid, true);
 					if (rm <= mid) hi = mid; else lo = mid;
 				}
 				best = RS_MIN(best, hi);

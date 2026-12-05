@@ -37,6 +37,14 @@ You'll also need Rocket League's `collision_meshes` in a folder of that name at 
 
 It finds Visual Studio, configures the `x64-RelWithDebInfo` preset on the first run and builds the Rust simulator, the `sim/_sim*.pyd` Python module and `out/build/x64-RelWithDebInfo/RLMind.exe`. Rebuild after any change to the C++ or Rust sources, with training stopped (a running process keeps `_sim` loaded).
 
+For a faster `_sim`, run this instead (with training stopped):
+
+```powershell
+.uild_pgo.bat
+```
+
+It builds an instrumented module, runs `bench/pgo_workload.py` (the games from `makeEnv()` with random actions) and relinks with the recorded profile (MSVC PGO, C++ only). Results are bit-identical to `build.bat`'s. The next `build.bat` that relinks goes back to a normal build, so run it again after changing the C++, and after changing `makeEnv()`: code the profile never saw can end up slightly slower.
+
 ## Run
 
 `main.py` is the config file: edit `makeEnv()` (rewards, terminals, obs, actions, mutators) and the `configure*` functions (hyperparameters and features), then train with either:

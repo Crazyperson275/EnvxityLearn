@@ -18,7 +18,7 @@ The Rust RocketSim (`RocketSim/`, with the C bridge in `sim/rocketsim/bridge.rs`
 .uild.bat                                        # everything below, from any shell (finds VS, configures on first run)
 cmake --preset x64-RelWithDebInfo                  # configure (Ninja + cl.exe; run from a VS2022 x64 dev shell)
 cmake --build out/build/x64-RelWithDebInfo         # builds rsbridge, _sim, RLMind.exe
-tests\build_sim.bat                                # rebuild only _sim (calls vcvars64 itself; run from repo root)
+.\build_pgo.bat                                    # profile-guided _sim (bit-identical, faster; own dir out/build/pgo, bench/pgo_workload.py)
 ```
 
 `_sim` must be rebuilt after any change to `sim/**/*.cpp|h` or the Rust sources; a running training process keeps the old `.pyd` loaded. `collision_meshes/` (gitignored) must be present at the repo root.

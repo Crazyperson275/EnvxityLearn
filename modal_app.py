@@ -222,10 +222,16 @@ def newestLocal():
 
 
 def remoteList(path, recursive=False):
-    try:
-        return list(volume.listdir(path, recursive=recursive))
-    except (FileNotFoundError, modal.exception.NotFoundError):
-        return []
+    for wait in (5, 15, 30, None):
+        try:
+            return list(volume.listdir(path, recursive=recursive))
+        except (FileNotFoundError, modal.exception.NotFoundError):
+            return []
+        except modal.exception.ResourceExhaustedError:
+            if wait is None:
+                raise
+            print(f"modal_app: Modal is rate limiting file listings, retrying in {wait}s")
+            time.sleep(wait)
 
 
 def remoteCheckpointRoot():
@@ -233,13 +239,10 @@ def remoteCheckpointRoot():
 
 
 def newestRemote():
-    saves = []
-    for entry in remoteList(remoteCheckpointRoot()):
-        name = Path(entry.path).name
-        if name.isdigit() and any(Path(f.path).name == "models.pt"
-                                  for f in remoteList(f"{remoteCheckpointRoot()}/{name}")):
-            saves.append(int(name))
-    return max(saves, default=None)
+    # One recursive listing: a call per save folder runs into Modal's rate limit
+    root = remoteCheckpointRoot()
+    paths = (entry.path.strip("/").removeprefix(root + "/").split("/") for entry in remoteList(root, recursive=True))
+    return max((int(p[0]) for p in paths if len(p) == 2 and p[0].isdigit() and p[1] == "models.pt"), default=None)
 
 
 def isRunning():

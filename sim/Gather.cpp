@@ -32,14 +32,14 @@ namespace {
 		for (auto& thread : threads)
 			thread.join();
 	}
+}
 
-	F16C_TARGET void ToHalf(const float* src, uint16_t* dst, size_t n) {
-		size_t i = 0;
-		for (; i + 8 <= n; i += 8)
-			_mm_storeu_si128((__m128i*)(dst + i), _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT));
-		for (; i < n; i++)
-			dst[i] = (uint16_t)_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(src[i]), _MM_FROUND_TO_NEAREST_INT), 0);
-	}
+F16C_TARGET void RLGC::Gather::ToHalf(const float* src, uint16_t* dst, size_t n) {
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8)
+		_mm_storeu_si128((__m128i*)(dst + i), _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT));
+	for (; i < n; i++)
+		dst[i] = (uint16_t)_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(src[i]), _MM_FROUND_TO_NEAREST_INT), 0);
 }
 
 void RLGC::Gather::Rows(

@@ -45,8 +45,7 @@ class CollectMixin:
             # old np.isfinite scan over the whole obs buffer was ~0.2ms per pass
             if not envSet.obsFinite.all():
                 raise RuntimeError("Obs builder produced a NaN/inf value")
-            obs = self._keepObs()
-            masks = self._keep("masks", envSet.actionMasks)
+            obs, masks = self._keepStep()
             t2 = time.perf_counter()
             tm["Reset"] += t1 - t0
             tm["Obs Copy"] += t2 - t1
@@ -160,16 +159,17 @@ class CollectMixin:
             self.rewardTuner.record(report, tuneSums, numSteps)
         return numSteps * int(self.trainMask.sum())
 
-    # _keep() for the observations, rounded to fp16 on the way if collectHalf
-    def _keepObs(self):
-        view = self.envSet.obs
+    # _keep() for the observations and masks, the obs rounded to fp16 on the way if collectHalf
+    def _keepStep(self):
+        envSet = self.envSet
         if not self.collectHalf:
-            return self._keep("obs", view)
+            return self._keep("obs", envSet.obs), self._keep("masks", envSet.actionMasks)
         spare = self.spare["obs"]
-        buf = spare.pop() if spare else np.empty(view.shape, np.float16)
-        # One "step" gathered in order on this thread: a vectorized, GIL-free cast
-        sim.gatherRows([view], self.allPlayers, self.oneStep, self.allPlayers, buf, 1)
-        return buf
+        obs = spare.pop() if spare else np.empty(envSet.obs.shape, np.float16)
+        spare = self.spare["masks"]
+        masks = spare.pop() if spare else np.empty_like(envSet.actionMasks)
+        envSet.copyStep(obs, masks)
+        return obs, masks
 
     # A copy of an env view that lives in self.steps[key] until takeEpisodes() is done with it
     def _keep(self, key, view):

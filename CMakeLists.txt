@@ -59,6 +59,14 @@ if (MSVC)
 	# /fp:precise: /fp:fast or /fp:contract would change the simulation's results
 	target_compile_options(_sim PRIVATE "$<$<NOT:$<CONFIG:Debug>>:/Ob3;/GL;/arch:AVX2>")
 	target_link_options(_sim PRIVATE "$<$<NOT:$<CONFIG:Debug>>:/LTCG;/INCREMENTAL:NO;/OPT:REF;/OPT:ICF>")
+
+	# Profile-guided build of _sim, driven by build_pgo.bat in its own build dir: "gen" links an
+	# instrumented module, "use" relinks with what the training workload recorded
+	if (RLMIND_PGO STREQUAL "gen")
+		target_link_options(_sim PRIVATE "/GENPROFILE:PGD=${CMAKE_BINARY_DIR}/_sim.pgd")
+	elseif (RLMIND_PGO STREQUAL "use")
+		target_link_options(_sim PRIVATE "/USEPROFILE:PGD=${CMAKE_BINARY_DIR}/_sim.pgd")
+	endif()
 endif()
 
 if (WIN32)

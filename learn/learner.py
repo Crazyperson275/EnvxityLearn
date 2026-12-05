@@ -274,8 +274,6 @@ class Learner(CollectMixin, ConsumeMixin, OverlapMixin, CheckpointMixin, RenderM
         # collect() then rounds each step's obs to fp16 once, up front, and both the
         # actors and the stored steps use that (attention too, see takesHalfObs)
         self.collectHalf = self.obsHalf
-        self.allPlayers = np.arange(numPlayers, dtype=np.int64)
-        self.oneStep = np.array([0, numPlayers], np.int64)
         self.overlapped = False
 
     # Shared iteration tail: counters, version saves and the adaptive controllers

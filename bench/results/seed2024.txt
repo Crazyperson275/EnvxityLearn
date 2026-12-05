@@ -2,70 +2,64 @@ seed 2024
 
 == G: ground, facing target (160 scenarios) ==
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
-  v0     160   0.0514  +0.0286   0.0155   0.4110   0.6542      0      0        806
-  pre    160   0.0282  -0.0282   0.0136   0.0937   0.2400      0      0        385
-  v1     160   0.0282  -0.0282   0.0136   0.0937   0.2400      0      0        388
+  v0     160   0.0515  +0.0285   0.0155   0.4110   0.6542      0      0        806
+  pre    160   0.0283  -0.0283   0.0136   0.0937   0.2400      0      0        379
+  v1     160   0.0283  -0.0283   0.0136   0.0937   0.2400      0      0        380
 
 == O: ground, off-facing (160 scenarios) ==
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
-  v0     160   0.2484  -0.0325   0.1752   0.6785   1.1914      0      0       2153
-  pre    160   0.1042  -0.0288   0.0843   0.2731   0.5246      0      0        923
-  v1     160   0.1042  -0.0288   0.0843   0.2731   0.5246      0      0        661
+  v0     160   0.2485  -0.0326   0.1748   0.6785   1.1916      0      0       2018
+  pre    160   0.1042  -0.0289   0.0843   0.2730   0.5248      0      0        833
+  v1     160   0.1042  -0.0289   0.0843   0.2730   0.5248      0      0        600
 
 == A: airborne spawn, low target (land then drive) (160 scenarios) ==
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
-  v0     160   0.5528  -0.4086   0.1300   3.1228   4.0541      0      0       7398
-  pre    160   0.3189  -0.2715   0.0708   3.0563   4.0541      0      0       5159
-  v1     160   0.3707  -0.2020   0.0850   2.3111   4.8580      0      0        952
-
-== H: aerial heights (120 scenarios) ==
-  ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
-  v0      10   0.4259  +0.4189   0.5729   0.6758   0.6758      0     49       7066
-  pre     10   0.4312  +0.4237   0.5729   0.6925   0.6925      0     49       5148
-  v1      10   0.0644  -0.0644   0.0493   0.1217   0.1217      0    109       2821
+  v0     160   0.5345  -0.3820   0.1301   3.0147   4.0541      0      0       6671
+  pre    160   0.3075  -0.2450   0.0708   3.0230   4.0541      0      0       4489
+  v1     160   0.3450  -0.1578   0.0862   1.7200   4.8580      0      0        871
 
 == E: end-to-end random states, real ball + chase truth (260 states, 2 cars each) ==
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call
-  v0     205   0.8329  -0.7449   0.4630   2.4000   3.7000      7    240      35806
-  pre    207   0.8340  -0.7948   0.4247   2.4159   3.7313      5    262      16495
-  v1     209   0.9077  -0.8869   0.7211   2.5143   3.5398      3    270      13670
+  v0     179   1.0017  -0.9573   0.8221   2.6948   3.4646      5    264      33348
+  pre    184   0.9334  -0.9249   0.5708   2.7417   3.4646      0    276      16786
+  v1     184   1.0262  -1.0225   0.8661   2.7417   3.5271      0    296       7763
   -- subset: grounded car, ball low (z<=227) --
-  v0      30   0.3866  -0.1658   0.2737   1.4880   1.5479      3      2          0
-  pre     30   0.4733  -0.4464   0.1503   2.0750   2.3083      3      2          0
-  v1      30   0.4680  -0.4517   0.1378   2.0750   2.3083      3      2          0
-  decision agreement vs true first contact: v0 122/155 (78.7%)   pre 114/155 (73.5%)   v1 114/155 (73.5%)
-  possession label (orange<blue) differs v0 vs v1 in 43/260 states; both-unreachable status differs in 7
+  v0      20   0.4381  -0.3330   0.2539   3.0646   3.0646      1      3          0
+  pre     21   0.3645  -0.3502   0.1500   1.1583   3.2677      0      3          0
+  v1      21   0.3638  -0.3495   0.1500   1.1583   3.2521      0      3          0
+  decision agreement vs true first contact: v0 94/139 (67.6%)   pre 94/139 (67.6%)   v1 94/139 (67.6%)
+  possession label (orange<blue) differs v0 vs v1 in 61/260 states; both-unreachable status differs in 6
   (ns/call here = one full TimeToBall scan, uncapped, per car)
-  pruning check pre: unsound samples aerial/land routes 1/4119, ground route 31/1601
-  pruning check v1 : unsound samples aerial/land routes 0/4119, ground route 31/1601
+  pruning check pre: unsound samples aerial/land routes 5/4303, ground route 33/1417
+  pruning check v1 : unsound samples aerial/land routes 0/4303, ground route 33/1417
 
 == R: production PossessionReward vs shared scan: 80/80 states identical ==
    (informational: the capped sweep missed a touch the uncapped sweep finds in 0 states)
-  (truth computed in 97.5s on 32 threads, cached to out/ttp_cache_X_2024_120_v8.bin)
+  (truth computed in 44.8s on 32 threads, cached to out/ttp_cache_X_2024_120_v9.bin)
 
 == X: aerial truth (480 scenarios, 397 reachable within 6s) ==
   -- grounded, facing --
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call  ns/capped
-  v0      30   0.4449  +0.3403   0.3512   1.5815   3.0348     68      0       6772       4361
-  pre     30   0.4353  +0.3312   0.3468   1.5472   3.0119     68      0       4526       1892
-  v1      97   0.1256  -0.1115   0.0460   0.4953   2.0690      1      1       2814       2478
+  v0      30   0.4449  +0.3403   0.3512   1.5815   3.0349     68      0       5940       3829
+  pre     30   0.4353  +0.3312   0.3468   1.5472   3.0119     68      0       4168       1744
+  v1      94   0.1295  -0.1050   0.0521   0.4694   2.0677      4      0       1548       1231
   -- grounded, off-facing --
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call  ns/capped
-  v0      17   0.4899  -0.3818   0.4812   1.0238   1.0238     79      1       6319       5052
-  pre     17   0.4943  -0.3963   0.4979   1.0304   1.0304     79      1       4106       2492
-  v1      95   0.1979  +0.0310   0.1207   0.4960   2.5266      1      2       3790       3422
+  v0      17   0.4899  -0.3818   0.4812   1.0239   1.0239     79      1       5678       4540
+  pre     17   0.4943  -0.3963   0.4979   1.0304   1.0304     79      1       4002       2436
+  v1      94   0.1986  +0.0359   0.1232   0.4964   2.4612      2      0       1676       1412
   -- airborne --
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call  ns/capped
-  v0      11   0.9370  -0.6956   0.3375   3.6730   3.6730     72      2       4582       4045
-  pre      4   0.9568  -0.7504   0.2695   3.4143   3.4143     79      1       3148       1992
-  v1      81   0.1980  -0.1365   0.0835   0.8007   1.2999      2      6       2981       2810
+  v0      11   0.9370  -0.6956   0.3375   3.6730   3.6730     72      2       4287       3716
+  pre      4   0.9568  -0.7505   0.2695   3.4144   3.4144     79      1       3017       1908
+  v1      79   0.1930  -0.1268   0.0982   0.8000   1.3000      4      6       1898       1683
   -- airborne, low target (z 93) --
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call  ns/capped
-  v0     120   0.6070  +0.2313   0.3114   2.1531   2.9492      0      0       7149       6087
-  pre    120   0.6133  +0.4267   0.3679   2.0559   2.7862      0      0       4905       2632
-  v1     120   0.3493  +0.2218   0.2248   1.1353   1.7565      0      0        917        756
+  v0     120   0.6069  +0.2317   0.3114   2.1531   2.9174      0      0       6378       5398
+  pre    120   0.6131  +0.4270   0.3679   2.0559   2.7862      0      0       4487       2486
+  v1     120   0.3497  +0.2221   0.2248   1.1354   1.7788      0      0        840        685
   -- ALL --
   ver      n  mean|e|   signed      p50      p95      max   miss   over    ns/call  ns/capped
-  v0     178   0.5889  +0.1339   0.3353   2.1531   3.6730    219      3       6000       4730
-  pre    171   0.5783  +0.3006   0.3468   2.0141   3.4143    226      2       4211       2341
-  v1     393   0.2263  +0.0196   0.1034   0.9022   2.5266      4      9       2534       2344
+  v0     178   0.5888  +0.1341   0.3353   2.1531   3.6730    219      3       5515       4391
+  pre    171   0.5781  +0.3008   0.3468   2.0141   3.4144    226      2       4011       2246
+  v1     387   0.2276  +0.0262   0.1053   0.8945   2.4612     10      6       1628       1385
