@@ -188,6 +188,8 @@ def requireInstance():
 
 def offerQuery():
     gpu = f"gpu_name={config.GPU_NAME} " if config.GPU_NAME else ""
+    if config.MIN_CPU_GHZ:
+        gpu += f"cpu_ghz>={config.MIN_CPU_GHZ} "
     return (f"{gpu}num_gpus=1 cpu_cores_effective>={config.MIN_CPUS} cpu_ram>={config.MIN_CPU_RAM_GB} "
             f"gpu_ram>={config.MIN_GPU_RAM_GB} cuda_vers>={config.MIN_CUDA} reliability>{config.MIN_RELIABILITY} "
             f"disk_space>={config.DISK_GB} dph<={config.MAX_PRICE} inet_down>=100 verified=true rentable=true")
@@ -199,7 +201,7 @@ def cpuText(offer):
 
 
 def rent():
-    offers = vastJson("search", "offers", offerQuery(), "-o", "dph", "--storage", str(config.DISK_GB))[:8]
+    offers = vastJson("search", "offers", offerQuery(), "-o", "dph", "--storage", str(config.DISK_GB))[:15]
     if not offers:
         raise SystemExit("No offers match, loosen the limits in vast_config.py")
     print(f"\n{'#':>2}  {'GPU':<16}{'vCPUs':>6}{'$/hour':>9}{'reliability':>13}  {'location':<18}CPU")
@@ -248,6 +250,16 @@ def ensureKey():
     return Path(f"{KEY}.pub").read_text().strip()
 
 
+# For commands whose output is hidden: handed the console, one waiting for input (a prompt, or
+# Windows' ssh not letting go of it) would sit there forever without a word
+def quietly(args, timeout=60):
+    try:
+        return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, "", f"no answer after {timeout}s")
+
+
 class Remote:
     """SSH to one instance, waiting for it to boot (and starting it if it was stopped)."""
 
@@ -278,7 +290,8 @@ class Remote:
 
         # Attaching fails harmlessly when the key is already there
         exe = shutil.which("vastai")
-        subprocess.run([exe, "attach", "ssh", str(instanceId), publicKey], capture_output=True)
+        print("Adding the SSH key...", flush=True)
+        quietly([exe, "attach", "ssh", str(instanceId), publicKey])
         url = urlparse(vast("ssh-url", str(instanceId)).strip())
         self.args = ["ssh", "-i", str(KEY), "-p", str(url.port),
                      # Vast reuses addresses between instances, so each gets its own known_hosts
@@ -286,7 +299,16 @@ class Remote:
                      "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
                      "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30",
                      f"{url.username or 'root'}@{url.hostname}"]
-        while subprocess.run(self.args + ["true"], capture_output=True).returncode:
+        print(f"Connecting to {url.hostname}:{url.port}...", flush=True)
+        hintAt = time.time() + 5 * 60
+        while (attempt := quietly(self.args + ["true"])).returncode:
+            reason = (attempt.stderr.strip().splitlines() or ["no answer"])[-1]
+            print(f"  not yet: {reason}", flush=True)
+            if time.time() > hintAt:
+                hintAt = float("inf")
+                print(f"  Still nothing after 5 minutes, the machine is probably broken. Check: vastai logs {instanceId}\n"
+                      '  "Temporary failure resolving" there = it has no internet: Ctrl+C, '
+                      "py -3.13 vast_app.py destroy --force (if it never trained), then rent another", flush=True)
             if time.time() > deadline:
                 raise SystemExit(f"Can't SSH into instance {instanceId}: {' '.join(self.args)}\n"
                                  '  If its log at cloud.vast.ai repeats "ssh: command not found", the image or host is '
@@ -294,7 +316,8 @@ class Remote:
             time.sleep(POLL_S)
 
     def run(self, command, input=None, capture=False):
-        run = subprocess.run(self.args + [command], input=input, capture_output=capture)
+        stdin = {"stdin": subprocess.DEVNULL} if input is None else {"input": input}  # See quietly()
+        run = subprocess.run(self.args + [command], capture_output=capture, **stdin)
         if run.returncode:
             raise RuntimeError(f"Remote command failed ({run.returncode}): {command.splitlines()[0]}"
                                + (f"\n{run.stderr.decode(errors='replace')}" if capture else ""))

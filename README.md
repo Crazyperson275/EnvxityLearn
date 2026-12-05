@@ -173,7 +173,7 @@ It lists the cheapest matching machines and rents the one you pick. `Ctrl+C` sav
 | `pull` | Downloads the instance's checkpoints |
 | `destroy` | Downloads them, then deletes the instance (`--force` skips the download) |
 
-While `train` is watching it copies the newest checkpoint here every 30 minutes. If training ends and nothing is watching, the instance stops itself after 10 minutes; storage still bills until you destroy it. The GPU (`GPU_NAME`, an RTX 5090 by default), other machine limits, price cap and per-Vast overrides of `main.py` settings are in `vast_config.py`. Don't train the same run in two places at once.
+While `train` is watching it copies the newest checkpoint here every 30 minutes. If training ends and nothing is watching, the instance stops itself after 10 minutes; storage still bills until you destroy it. The GPU (`GPU_NAME`, an RTX 5090 by default), the minimum CPU clock (`MIN_CPU_GHZ`), other machine limits, price cap and per-Vast overrides of `main.py` settings are in `vast_config.py`. Don't train the same run in two places at once.
 
 ## Backups
 

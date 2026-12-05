@@ -35,7 +35,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.EnergyReward(), 1, 1), 1.5),
         #(sim.KickoffProximityReward(), 6),
         #(sim.WalldashReward(), 2),
-        #(sim.WavedashReward(), 4),
+        (sim.WavedashReward(), 1),
         (sim.ChainDashReward(window = 0.8), 20),
 
         #demo
@@ -153,7 +153,7 @@ def configurePPO(cfg):
     cfg.ppo.attentionBlocks = 2
     # sharedHead [] = policy and critic each get their own encoder; non-empty = one
     # encoder into shared layers feeding both. Changing sizes needs a fresh checkpoint folder
-    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 512]
+    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024]
     cfg.ppo.policy.layerSizes = [512, 512]
     cfg.ppo.critic.layerSizes = [512, 512]
 
@@ -163,10 +163,10 @@ def configurePPO(cfg):
     # half only (sweep 1, 2, 4; in short smoke runs against Adam, 1.0 lagged on
     # explained variance and 2.0 matched it). The muon* settings only matter with "muon"
     for modelCfg in (cfg.ppo.sharedHead, cfg.ppo.policy, cfg.ppo.critic):
-        modelCfg.optim = "adamw"
+        modelCfg.optim = "muon"
     cfg.ppo.muonLRScale = 1.0
     cfg.ppo.muonMomentum = 0.95
-    cfg.ppo.muonWeightDecay = 0
+    cfg.ppo.muonWeightDecay = 1e-4
 
     cfg.ppo.useTF32 = False
     cfg.ppo.useFP16 = True
@@ -206,9 +206,9 @@ def configureTransfer(cfg):
     # from it first, so the architectures may differ (resized layers, MLP <-> attention).
     # Another team size works too: the teacher sees itself + the opponent nearest the
     # ball. A flat envixityobspadded:1 teacher (maxPlayers=3) works in this attention env
-    #cfg.transferFrom = r"out/build/x64-RelWithDebInfo/other models/1s 18.5b"
-    cfg.transferDistillSteps = 20_000_000          # total env steps of distillation
-    cfg.transferDistillPhaseSteps = 500_000       # steps per phase (budget/this = phase count)
+    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/other models/1.2 35b"
+    cfg.transferDistillSteps = 50_000_000          # total env steps of distillation
+    cfg.transferDistillPhaseSteps = 1_000_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
     cfg.transferDistillLR = 2e-4
     cfg.transferDistillStudentActPortion = 0.25   # last portion: student acts, teacher labels
@@ -239,7 +239,7 @@ def configureLeague(cfg):
     # PFSP: versions are sampled by priority from the agent's win rate against them, so
     # competitive ones dominate the rotation and beaten ones fade out (see PFSPConfig)
     cfg.pfsp.enabled = True
-    cfg.pfsp.numOpponents = 4
+    cfg.pfsp.numOpponents = 2
 
     # External opponents: other trained models (other runs, architectures or team sizes)
     # added to the same pool. Paths point at a models.pt or its checkpoint folder
@@ -288,8 +288,8 @@ def configureRewardWeights(cfg):
     # as it does it more (so it can't farm it). Starts at the makeEnv weight. Watch
     # "Reward Weight/..." and "Reward Tune/... Rate" in wandb
     cfg.rewardAutoTune = {
-       #"ChainDashReward": (0.01, 0.001, 300),
-       #"WavedashReward": (0.004, 0, 300)
+       "ChainDashReward": (0.005, 10, 60),
+       "WavedashReward": (0.001, 0.01, 60)
     }
 
 

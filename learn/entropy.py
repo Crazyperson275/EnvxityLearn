@@ -18,7 +18,7 @@ class EntropyControllerConfig:
     # floorMode: treat the target as a minimum instead of a setpoint. Above it the scale
     # decays by exp(-relaxRate) per iteration (a slow constant drift, not proportional)
     floorMode: bool = False
-    relaxRate: float = 0.001
+    relaxRate: float = 1e-4
     minScale: float = 1e-4
     maxScale: float = 0.2
 

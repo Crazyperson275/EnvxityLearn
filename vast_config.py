@@ -9,12 +9,13 @@ RUN_NAME = "test"
 # Which machines "train" offers you (cheapest first)
 GPU_NAME = "RTX_5090"  # Vast's name with _ for spaces, e.g. "RTX_4090". "" = any GPU
 MIN_CPUS = 32         # vCPUs. Stepping the games is CPU bound, so this matters a lot
+MIN_CPU_GHZ = 4.5     # Top clock Vast lists; leaves out the slow-clocked server chips. 0 = any
 MIN_CPU_RAM_GB = 32
 MIN_GPU_RAM_GB = 10
 MIN_CUDA = 13.0        # Newest CUDA the host's driver supports, for requirements.txt's torch
-MIN_RELIABILITY = 0.98
-MAX_PRICE = 1.50       # $ per hour
-DISK_GB = 60           # Fixed once rented
+MIN_RELIABILITY = 0.9
+MAX_PRICE = 1.0       # $ per hour
+DISK_GB = 16           # Fixed once rented
 # One of Vast's own images: plain ubuntu:24.04 never got SSH ("ssh: command not found" in its log)
 IMAGE = "vastai/base-image:stock-ubuntu24.04-2026-11-20"
 
@@ -23,7 +24,9 @@ ENV_THREADS = 0        # Game stepping threads, 0 = the instance's vCPUs
 # Settings from main.py that should be different on Vast, by their name on cfg. Examples:
 #   {"numGames": 2048}
 # Backups are off: they'd stay on the rented disk
-OVERRIDES = {"tsPerBackup": 0}
+OVERRIDES = {"tsPerBackup": 0, "numGames": 1024,
+             "ppo.timestepsPerIteration": 400_000, "ppo.batchSize": 400_000,
+             "ppo.miniBatchSize": 200_000}
 
 # While "train" is watching, copy the newest checkpoint to this computer this often
 SYNC_MINUTES = 30
