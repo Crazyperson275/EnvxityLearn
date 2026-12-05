@@ -1,10 +1,17 @@
+#[cfg(target_arch = "x86_64")]
+use glam::Mat3A;
 use glam::{Affine3A, Vec3A};
 
 use super::{
-    GjkResult, closest_point_input::ClosestPointInput, penetration::calc_pen_depth,
+    GjkResult,
+    closest_point_input::ClosestPointInput,
+    penetration::{GjkEpa2Result, calc_pen_depth},
     solver::VoronoiSimplexSolver,
 };
-use crate::bullet::collision::shapes::collision_shape::CollisionShapes;
+use crate::bullet::collision::shapes::{
+    box_shape::BoxShape, collision_shape::CollisionShapes, compound_shape::CompoundShape,
+    sphere_shape::SphereShape, triangle_shape::TriangleShape,
+};
 
 const MAX_ITERATIONS: usize = 1000;
 const REL_ERROR2: f32 = 1.0e-6;
@@ -27,8 +34,106 @@ pub struct GjkPairDetector {
     margin: f32,
     margin_b: f32,
     separating_axis: Vec3A,
-    separating_distance: f32,
     simplex_solver: VoronoiSimplexSolver,
+}
+
+fn center_pair(mut a: Affine3A, mut b: Affine3A) -> (Affine3A, Affine3A, Vec3A) {
+    let offset = (a.translation + b.translation) * 0.5;
+    a.translation -= offset;
+    b.translation -= offset;
+    (a, b, offset)
+}
+
+/// Reuse box support points for triangles with the same pair of transforms.
+pub(crate) struct BoxTriangleGjk {
+    a: Affine3A,
+    b: Affine3A,
+    offset: Vec3A,
+    corners: [Vec3A; 8],
+    #[cfg(target_arch = "x86_64")]
+    box_to_local: Mat3A,
+    #[cfg(target_arch = "x86_64")]
+    mesh_to_local: Option<Mat3A>,
+}
+
+impl BoxTriangleGjk {
+    pub(crate) fn search_bound_squared(contact_distance: f32, margin: f32) -> f32 {
+        // The support-plane bound uses the box core. The contact filter uses
+        // the margin-adjusted distance. Leave 2 mm for rounding and keep the
+        // bound above the 10 mm penetration fallback band.
+        let bound = (contact_distance + margin + 0.002).clamp(0.02, 10.0);
+        bound * bound
+    }
+
+    pub(crate) fn new(box_shape: &BoxShape, a: Affine3A, b: Affine3A) -> Self {
+        let (a, b, offset) = center_pair(a, b);
+        let corners = core::array::from_fn(|i| {
+            let dir = Vec3A::new(
+                if i & 1 == 0 { 1.0 } else { -1.0 },
+                if i & 2 == 0 { 1.0 } else { -1.0 },
+                if i & 4 == 0 { 1.0 } else { -1.0 },
+            );
+            a.transform_point3a(box_shape.local_get_supporting_vertex_without_margin(dir))
+        });
+        Self {
+            a,
+            b,
+            offset,
+            corners,
+            #[cfg(target_arch = "x86_64")]
+            box_to_local: a.matrix3.transpose(),
+            #[cfg(target_arch = "x86_64")]
+            mesh_to_local: (b.matrix3 != Mat3A::IDENTITY).then(|| b.matrix3.transpose()),
+        }
+    }
+
+    pub(crate) fn closest_points<T: GjkResult>(
+        &self,
+        box_shape: &CompoundShape,
+        triangle: &TriangleShape,
+        maximum_distance_squared: f32,
+        output: &mut T,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        let support = {
+            let [a, b, c] = triangle.points;
+            let triangle_dots = Mat3A::from_cols(a, b, c).transpose();
+            let points = triangle.points.map(|p| self.b.transform_point3a(p));
+            move |axis: Vec3A| {
+                // On x86-64 the matrix product sums each dot as (x + y) + z,
+                // in the same order as Vec3A::dot. Other targets can differ.
+                let dir_a = self.box_to_local * -axis;
+                // The support index compares dot products, so the sign of zero
+                // in the direction does not affect it. Keep the point transform.
+                let dir_b = self.mesh_to_local.map_or(axis, |m| m * axis);
+                let corner = dir_a.cmplt(Vec3A::ZERO).bitmask() as usize;
+                let vertex = (triangle_dots * dir_b).max_position();
+                (self.corners[corner], points[vertex])
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let support = |axis: Vec3A| {
+            let dir_a = self.a.matrix3.transpose_mul_vec3a(-axis);
+            let dir_b = self.b.matrix3.transpose_mul_vec3a(axis);
+            let corner = dir_a.cmplt(Vec3A::ZERO).bitmask() as usize;
+            let q = triangle.local_get_supporting_vertex_without_margin(dir_b);
+            (self.corners[corner], self.b.transform_point3a(q))
+        };
+        GjkPairDetector::new(box_shape.get_margin(), 0.0).solve(
+            maximum_distance_squared,
+            self.offset,
+            support,
+            || {
+                calc_pen_depth(
+                    &CollisionShapes::Compound(*box_shape),
+                    &CollisionShapes::Triangle(*triangle),
+                    &self.a,
+                    &self.b,
+                )
+            },
+            output,
+        );
+    }
 }
 
 /// Resolve the penetration normal and depth from the EPA witness pair
@@ -56,35 +161,46 @@ impl GjkPairDetector {
             margin: margin_a + margin_b,
             margin_b,
             separating_axis: Vec3A::Y,
-            separating_distance: 0.0,
             simplex_solver: VoronoiSimplexSolver::new(),
         }
     }
 
     pub fn get_closest_points<T: GjkResult>(
-        mut self,
+        self,
         input: &ClosestPointInput,
         shape_a: &CollisionShapes,
         shape_b: &CollisionShapes,
         output: &mut T,
     ) {
-        let mut local_trans_a = *input.transform_a;
-        let mut local_trans_b = *input.transform_b;
-        let position_offset = (local_trans_a.translation + local_trans_b.translation) * 0.5;
-        local_trans_a.translation -= position_offset;
-        local_trans_b.translation -= position_offset;
+        let (a, b, offset) = center_pair(*input.transform_a, *input.transform_b);
+        self.solve(
+            input.maximum_distance_squared,
+            offset,
+            |axis| {
+                let dir_a = a.matrix3.transpose_mul_vec3a(-axis);
+                let dir_b = b.matrix3.transpose_mul_vec3a(axis);
+                let p = shape_a.local_get_support_vertex_without_margin(dir_a);
+                let q = shape_b.local_get_support_vertex_without_margin(dir_b);
+                (a.transform_point3a(p), b.transform_point3a(q))
+            },
+            || calc_pen_depth(shape_a, shape_b, &a, &b),
+            output,
+        );
+    }
 
+    fn solve<T: GjkResult>(
+        mut self,
+        maximum_distance_squared: f32,
+        position_offset: Vec3A,
+        support: impl Fn(Vec3A) -> (Vec3A, Vec3A),
+        penetration: impl FnOnce() -> Option<GjkEpa2Result>,
+        output: &mut T,
+    ) {
         let GjkIterationResult {
             check_simplex,
             mut degenerate_simplex,
             squared_distance,
-        } = self.update_separating_axis_and_simplex(
-            &local_trans_a,
-            &local_trans_b,
-            shape_a,
-            shape_b,
-            input.maximum_distance_squared,
-        );
+        } = self.update_separating_axis_and_simplex(maximum_distance_squared, support);
 
         let mut is_valid = false;
         let mut distance = 0.0;
@@ -105,7 +221,7 @@ impl GjkPairDetector {
             degenerate_simplex != 0 && (distance + self.margin) <= 0.01;
 
         if (!is_valid || catch_degenerate_penetration_case)
-            && let Some(result) = calc_pen_depth(shape_a, shape_b, &local_trans_a, &local_trans_b)
+            && let Some(result) = penetration()
         {
             let [tmp_point_on_a, tmp_point_on_b] = result.witnesses;
 
@@ -138,10 +254,7 @@ impl GjkPairDetector {
 
         // Bullet emits every penetrating contact and gates only separated
         // ones by the maximum distance.
-        if is_valid && (distance < 0.0 || distance * distance < input.maximum_distance_squared) {
-            self.separating_axis = normal_in_b;
-            self.separating_distance = distance;
-
+        if is_valid && (distance < 0.0 || distance * distance < maximum_distance_squared) {
             output.add_contact_point(normal_in_b, point_on_b + position_offset, distance);
         }
     }
@@ -183,29 +296,15 @@ impl GjkPairDetector {
 
     fn update_separating_axis_and_simplex(
         &mut self,
-        transform_a: &Affine3A,
-        transform_b: &Affine3A,
-        shape_a: &CollisionShapes,
-        shape_b: &CollisionShapes,
         maximum_distance_squared: f32,
+        support: impl Fn(Vec3A) -> (Vec3A, Vec3A),
     ) -> GjkIterationResult {
         let mut check_simplex = false;
         let mut degenerate_simplex = 0;
         let mut squared_distance = f32::MAX;
 
         for _ in 0..MAX_ITERATIONS {
-            let separating_axis_in_a = transform_a
-                .matrix3
-                .transpose_mul_vec3a(-self.separating_axis);
-            let separating_axis_in_b = transform_b
-                .matrix3
-                .transpose_mul_vec3a(self.separating_axis);
-
-            let p_in_a = shape_a.local_get_support_vertex_without_margin(separating_axis_in_a);
-            let p_world = transform_a.transform_point3a(p_in_a);
-
-            let q_in_b = shape_b.local_get_support_vertex_without_margin(separating_axis_in_b);
-            let q_world = transform_b.transform_point3a(q_in_b);
+            let (p_world, q_world) = support(self.separating_axis);
 
             let w = p_world - q_world;
             let delta = self.separating_axis.dot(w);
@@ -278,4 +377,130 @@ impl GjkPairDetector {
             squared_distance,
         }
     }
+}
+
+/// Sphere contact against a car hitbox. The normal points from the sphere
+/// toward the box.
+pub(crate) struct BallCarGjkContact {
+    pub normal: Vec3A,
+    pub point_on_ball: Vec3A,
+    pub distance: f32,
+}
+
+/// Find the GJK witness for a sphere against a box.
+/// Return `None` if the simplex does not produce a separated witness.
+pub(crate) fn ball_car_gjk_contact(
+    box_shape: &BoxShape,
+    box_trans: Affine3A,
+    sphere_shape: &SphereShape,
+    sphere_trans: Affine3A,
+    maximum_distance_squared: f32,
+) -> Option<BallCarGjkContact> {
+    const REL_ERROR2: f32 = 1.0e-6;
+    const MAX_ITERATIONS: usize = 1000;
+
+    let position_offset = (box_trans.translation + sphere_trans.translation) * 0.5;
+    let trans_a = Affine3A {
+        matrix3: box_trans.matrix3,
+        translation: box_trans.translation - position_offset,
+    };
+    let trans_b = Affine3A {
+        matrix3: sphere_trans.matrix3,
+        translation: sphere_trans.translation - position_offset,
+    };
+
+    let margin_a = box_shape.get_margin();
+    let margin_b = sphere_shape.get_margin();
+    let combined_margin = margin_a + margin_b;
+
+    let mut simplex = VoronoiSimplexSolver::new();
+    let mut axis = Vec3A::Y;
+    let mut squared_distance = 1.0e30f32;
+    let mut check_simplex = false;
+    let mut iterations = 0usize;
+
+    loop {
+        let axis_in_a = trans_a.matrix3.transpose_mul_vec3a(-axis);
+        let p_in_a = box_shape.local_get_supporting_vertex_without_margin(axis_in_a);
+        let p_world = trans_a.transform_point3a(p_in_a);
+        let q_world = trans_b.translation;
+        let w = p_world - q_world;
+        let delta = axis.dot(w);
+
+        if delta > 0.0 && delta * delta > squared_distance * maximum_distance_squared {
+            check_simplex = true;
+            break;
+        }
+        if simplex.in_simplex(w) {
+            check_simplex = true;
+            break;
+        }
+        let f0 = squared_distance - delta;
+        if f0 <= squared_distance * REL_ERROR2 {
+            check_simplex = true;
+            break;
+        }
+
+        simplex.add_vertex(w, p_world, q_world);
+        let mut new_axis = Vec3A::ZERO;
+        if !simplex.closest(&mut new_axis) {
+            check_simplex = true;
+            break;
+        }
+        if new_axis.length_squared() < REL_ERROR2 {
+            axis = new_axis;
+            check_simplex = true;
+            break;
+        }
+
+        let previous_squared_distance = squared_distance;
+        squared_distance = new_axis.length_squared();
+        if previous_squared_distance - squared_distance <= f32::EPSILON * previous_squared_distance
+        {
+            check_simplex = true;
+            break;
+        }
+
+        axis = new_axis;
+        iterations += 1;
+        if iterations > MAX_ITERATIONS {
+            return None;
+        }
+        if simplex.full_simplex() {
+            break;
+        }
+    }
+
+    if !check_simplex {
+        return None;
+    }
+
+    let len_sqr = axis.length_squared();
+    if len_sqr <= 0.0001 {
+        return None;
+    }
+    if len_sqr <= f32::EPSILON * f32::EPSILON {
+        return None;
+    }
+
+    let inv_len = 1.0 / len_sqr.sqrt();
+    let normal = axis * inv_len;
+    let s = squared_distance.sqrt();
+    if s <= 0.0 {
+        return None;
+    }
+
+    let point_on_ball = simplex.compute_points() + axis * (margin_b / s) + position_offset;
+    let distance = (1.0 / inv_len) - combined_margin;
+
+    let mut normal = normal;
+    if (box_trans.translation - sphere_trans.translation).dot(normal) < 0.0 {
+        normal = -normal;
+    }
+
+    Some(BallCarGjkContact {
+        normal,
+        point_on_ball,
+        distance,
+    })
 }

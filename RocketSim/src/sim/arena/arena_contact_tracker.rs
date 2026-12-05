@@ -1,5 +1,7 @@
 use std::mem;
 
+use glam::Vec3A;
+
 use crate::{
     bullet::{
         collision::{
@@ -8,6 +10,7 @@ use crate::{
                 manifold_point::ManifoldPoint,
                 persistent_manifold::{ContactAddedCallback, PersistentManifold},
             },
+            shapes::collision_shape::CollisionShapes,
         },
         dynamics::rigid_body::RigidBody,
     },
@@ -21,9 +24,9 @@ use crate::{
 /// internal-edge adjustment changes the manifold point.
 #[derive(Debug, Default, Copy, Clone)]
 pub(crate) struct ContactGeometry {
-    pub pos_world_on_a: glam::Vec3A,
-    pub pos_world_on_b: glam::Vec3A,
-    pub normal_world_on_b: glam::Vec3A,
+    pub pos_world_on_a: Vec3A,
+    pub pos_world_on_b: Vec3A,
+    pub normal_world_on_b: Vec3A,
 }
 
 impl ContactGeometry {
@@ -48,8 +51,8 @@ pub(crate) struct ContactRecord {
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct BallWorldContactRecord {
     pub rb_idx: usize,
-    pub contact_point: glam::Vec3A,
-    pub contact_normal: glam::Vec3A,
+    pub contact_point: Vec3A,
+    pub contact_normal: Vec3A,
 }
 
 /// Sum of one world object's contact normals for one car this tick.
@@ -61,7 +64,7 @@ pub(crate) struct BallWorldContactRecord {
 pub(crate) struct WorldContactNormalGroup {
     pub car_idx: usize,
     pub object_idx: usize,
-    pub sum: glam::Vec3A,
+    pub sum: Vec3A,
 }
 
 // Track contacts reported by Bullet callbacks.
@@ -136,12 +139,7 @@ impl ArenaContactTracker {
     /// The first contact for a pair allocates the group. Later contacts add to
     /// it. There is no object count limit: the arena has one group per pair
     /// that occurs in the tick.
-    pub fn add_world_contact_normal(
-        &mut self,
-        car_idx: usize,
-        object_idx: usize,
-        normal: glam::Vec3A,
-    ) {
+    pub fn add_world_contact_normal(&mut self, car_idx: usize, object_idx: usize, normal: Vec3A) {
         if let Some(group) = self
             .world_normal_groups
             .iter_mut()
@@ -197,7 +195,10 @@ impl ContactAddedCallback for ArenaContactTracker {
         } else if user_idx_a == UserInfoType::Ball
             && user_idx_b == UserInfoType::None
             && body_b.is_static_obj()
+            && matches!(body_a.get_collision_shape(), CollisionShapes::Sphere(_))
         {
+            // The special solver puts the contact lever on the normal axis.
+            // A puck needs its actual rim contact to generate torque.
             manifold_point.is_special = true;
         }
 

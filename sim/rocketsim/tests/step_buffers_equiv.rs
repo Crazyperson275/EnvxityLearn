@@ -1,4 +1,4 @@
-// Bit-exact equivalence checks for RocketSim 0.3.6's perf knobs, from the same starting
+// Bit-exact equivalence checks for RocketSim's perf knobs, from the same starting
 // state (arena clones + seeded kickoffs), so no cross-arena RNG ordering can interfere:
 // 1. step_tick_with_buffers vs step_tick must give identical states and events
 // 2. Light vs Balanced broadphase mem mode must give identical states and events

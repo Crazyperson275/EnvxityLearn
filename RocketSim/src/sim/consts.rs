@@ -47,9 +47,48 @@ pub const TICK_TIME: f32 = 1.0 / TICK_RATE;
 /// The z-velocity added by gravity each second
 pub const GRAVITY_Z: f32 = -650.0;
 
+/// Convert an imported linear value from Unreal units to Bullet units.
+///
+/// The direct product can round away low bits, so that multiplying the
+/// result by [`BT_TO_UU`] does not return the input. If the direct product
+/// does not round-trip, this function tries the two nearest floats and
+/// returns the first one that does. If none round-trips, it returns the
+/// direct product.
+#[inline]
+#[must_use]
+pub(crate) fn uu_to_bt_round_trip(value: f32) -> f32 {
+    let bt = value * UU_TO_BT;
+    if bt * BT_TO_UU == value {
+        return bt;
+    }
+
+    let up = bt.next_up();
+    if up * BT_TO_UU == value {
+        return up;
+    }
+
+    let down = bt.next_down();
+    if down * BT_TO_UU == value {
+        return down;
+    }
+
+    bt
+}
+
+/// Apply [`uu_to_bt_round_trip`] to each component.
+#[inline]
+#[must_use]
+pub(crate) fn uu_to_bt_round_trip_vec(value: Vec3A) -> Vec3A {
+    Vec3A::new(
+        uu_to_bt_round_trip(value.x),
+        uu_to_bt_round_trip(value.y),
+        uu_to_bt_round_trip(value.z),
+    )
+}
+
 /// Arena collision, bounds, and goal volumes per game mode.
 pub mod arena {
-    use glam::Vec3A;
+    use glam::{Vec2, Vec3A};
 
     use super::PhysicsCoefs;
     use crate::{GameMode, shared::Aabb};
@@ -80,13 +119,94 @@ pub mod arena {
             Vec3A::new(max_x, max_y, max_z),
         )
     }
+
+    /// Contact basis rows for the Soccar ceiling plane.
+    ///
+    /// Keep the small off-axis components for sphere contacts.
+    pub(crate) const SOCCAR_CEILING_BASIS_ROWS: [Vec3A; 3] = [
+        Vec3A::new(
+            -1.0,
+            f32::from_bits(0xb3bb_bd2e),
+            f32::from_bits(0xa809_adec),
+        ),
+        Vec3A::new(
+            f32::from_bits(0xb3bb_bd2e),
+            1.0,
+            f32::from_bits(0x33bb_bd2e),
+        ),
+        Vec3A::new(
+            f32::from_bits(0x9c00_0000),
+            f32::from_bits(0x33bb_bd2e),
+            -1.0,
+        ),
+    ];
+
+    /// Contact basis rows for the Soccar wall with an inward +X normal.
+    pub(crate) const SOCCAR_POS_X_NORMAL_BASIS_ROWS: [Vec3A; 3] =
+        [Vec3A::Z, Vec3A::Y, Vec3A::NEG_X];
+
+    /// Contact basis rows for the Soccar wall with an inward -X normal.
+    ///
+    /// Keep the small off-axis components for sphere contacts.
+    pub(crate) const SOCCAR_NEG_X_NORMAL_BASIS_ROWS: [Vec3A; 3] = [
+        Vec3A::new(
+            f32::from_bits(0x3440_0000),
+            f32::from_bits(0x9cc0_0000),
+            f32::from_bits(0xbf7f_ffff),
+        ),
+        Vec3A::new(f32::from_bits(0x2809_adec), 1.0, 0.0),
+        Vec3A::new(
+            f32::from_bits(0x3f7f_ffff),
+            f32::from_bits(0xa809_adeb),
+            f32::from_bits(0x3440_0000),
+        ),
+    ];
+
+    /// Inward ray normal of the Soccar +X side wall.
+    ///
+    /// The wall ray carries a small Z component. The contact normal stays
+    /// axis aligned. Use the matching basis rows for contacts.
+    pub(crate) const SOCCAR_POS_X_WALL_INWARD_NORMAL: Vec3A = Vec3A::new(
+        f32::from_bits(0xbf7f_ffff),
+        0.0,
+        f32::from_bits(0x3440_0000),
+    );
+
+    /// Identity contact basis rows for the Soccar floor.
+    pub(crate) const SOCCAR_AXIS_ALIGNED_BASIS_ROWS: [Vec3A; 3] = [Vec3A::X, Vec3A::Y, Vec3A::Z];
+
+    /// Origin height of the Soccar side wall planes, in uu.
+    pub(crate) const SOCCAR_SIDE_WALL_ORIGIN_Z_UU: f32 = 992.0;
+
+    /// Distance from midfield to each Soccar goal floor center, in uu.
+    pub(crate) const SOCCAR_GOAL_FLOOR_Y_UU: f32 = 5584.0;
+
+    /// Half extents of a Soccar goal floor in X and Y, in Bullet units.
+    pub(crate) const SOCCAR_GOAL_FLOOR_HALF_EXTENTS_BT: Vec2 = Vec2::new(17.694_72, 8.847_36);
 }
 
 /// Car mass, driving, jump/flip, boost, demo/bump, and spawn tuning.
 pub mod car {
+    use glam::Vec3A;
+
     use super::PhysicsCoefs;
 
     pub const MASS_BT: f32 = 180.0;
+
+    /// Increase in each full hitbox dimension, in uu.
+    pub(crate) const HITBOX_PADDING_UU: f32 = 2.5;
+
+    /// Full hitbox sizes before padding, in uu.
+    /// The order is Octane, Dominus, Plank, Breakout, Hybrid, Merc, Psyclops.
+    pub(crate) const HITBOX_UNPADDED_SIZES_UU: [Vec3A; 7] = [
+        Vec3A::new(118.007_38, 84.199_41, 36.159_073),
+        Vec3A::new(127.926_78, 83.279_95, 31.3),
+        Vec3A::new(128.819_78, 84.670_364, 29.394_402),
+        Vec3A::new(131.492_36, 80.521, 30.3),
+        Vec3A::new(127.019_19, 82.187_87, 34.159_073),
+        Vec3A::new(120.720_23, 76.710_31, 41.659_073),
+        Vec3A::new(118.007_38, 84.199_41, 36.159_073),
+    ];
 
     pub const BASE_COEFS: PhysicsCoefs = PhysicsCoefs {
         friction: 0.3,
@@ -120,7 +240,8 @@ pub mod car {
         pub const ACCEL_GROUND: f32 = 2975.0 / 3.0;
         /// uu/s for vel (airborne, paired with ground)
         pub const ACCEL_AIR: f32 = ACCEL_GROUND;
-        pub const SPAWN_AMOUNT: f32 = MAX / 3.0;
+        /// Spawn boost is a literal 33.3, not `MAX / 3`.
+        pub const SPAWN_AMOUNT: f32 = 33.3;
         /// Amount of boost recharged per second when recharging
         pub const RECHARGE_PER_SECOND: f32 = 10.0;
         /// Delay after the car stops boosting
@@ -142,8 +263,27 @@ pub mod car {
     }
 
     pub mod drive {
+        use crate::shared::LinearPieceCurve;
+
         pub const THROTTLE_TORQUE_AMOUNT: f32 = super::MASS_BT * 400.0;
         pub const BRAKE_TORQUE_AMOUNT: f32 = super::MASS_BT * (14.25 + (1.0 / 3.));
+
+        /// Total engine force before throttle and speed scaling.
+        pub(crate) const ENGINE_FORCE_UU: f32 = 288_000.0;
+        /// Total brake force at full brake input.
+        pub(crate) const BRAKE_FORCE_UU: f32 = 10_500.0;
+
+        /// Drive torque factor by signed forward speed in Unreal units per second.
+        ///
+        /// Keep the negative-speed segments. Using absolute speed can change
+        /// the last bit of the result.
+        pub(crate) const DRIVE_SPEED_TORQUE_FACTOR: LinearPieceCurve<5> = LinearPieceCurve::new([
+            (-1410.0, 0.0),
+            (-1400.0, 0.1),
+            (0.0, 1.0),
+            (1400.0, 0.1),
+            (1410.0, 0.0),
+        ]);
         /// If we are costing with less than this forward vel, we full-brake
         pub const STOPPING_FORWARD_VEL: f32 = 25.0;
         /// How much the brake is applied when coasting
@@ -165,12 +305,24 @@ pub mod car {
         pub const MIN_TICKS: u32 = 3;
         /// Maximum hold duration: 24 ticks (0.2 s @ 120 Hz)
         pub const MAX_TICKS: u32 = 24;
-        /// Grounded re-arm delay: 15 ticks (0.125 s @ 120 Hz)
+        /// Minimum jump hold time in seconds. A grounded jump re-arms after
+        /// this time plus the reset pad has elapsed.
+        pub const MIN_HOLD_TIME: f32 = 0.0249;
+        /// Extra ground time before a jump re-arms, in seconds.
+        pub const GROUND_RESET_PAD: f32 = 1.0 / 40.0;
+        /// Settled re-arm delay for steep contacts: 15 ticks (0.125 s).
         ///
-        /// A jump that ends without liftoff re-arms once `jump_time`
-        /// passes this delay. The end tick counts as 1, so the reset
-        /// fires at tick 16.
+        /// A jump that ends on a steep surface re-arms once `jump_time`
+        /// passes this delay. The end tick counts as 1.
         pub const SETTLED_REARM_TICKS: u32 = 15;
+        /// Ground re-arm delay in seconds. A jump that ends without a long
+        /// airborne phase re-arms once this time has elapsed.
+        pub const GROUND_REARM_TIME: f32 = MIN_HOLD_TIME + GROUND_RESET_PAD;
+        /// Up-normal Z above which a wheel contact counts as flat ground for
+        /// the short re-arm window. Steeper surfaces use the settled window.
+        pub const FLAT_GROUND_NORMAL_Z: f32 = 0.707;
+        /// Time after jump hold ends before the jump block can expire.
+        pub const JUMP_BLOCK_TIME: f32 = 0.125;
         /// Can be at most 1.25 seconds after the jump is finished
         pub const DOUBLEJUMP_MAX_DELAY: f32 = 1.25;
     }
@@ -179,6 +331,7 @@ pub mod car {
         use glam::Vec3A;
 
         pub const Z_DAMP_120: f32 = 0.35;
+        pub const Z_DAMP_MIN_SPEED: f32 = 1.0e-4;
         pub const Z_DAMP_START: f32 = 0.15;
         pub const Z_DAMP_END: f32 = 0.21;
         pub const TORQUE_TIME: f32 = 0.65;
@@ -203,13 +356,44 @@ pub mod car {
 
         pub const TORQUE: Vec3A = Vec3A::new(130., 95., 400.);
         pub const DAMPING: Vec3A = Vec3A::new(30., 20., 50.);
-        pub const TORQUE_APPLY_SCALE: f32 = 2.0 * PI / (1 << 16) as f32 * 1000.0;
+
+        const ROTATOR_TO_RAD: f32 = 2.0 * PI / (1 << 16) as f32;
+        pub(crate) const TORQUE_UNIT_SCALE: f32 = 1000.0;
+        pub const TORQUE_APPLY_SCALE: f32 = ROTATOR_TO_RAD * TORQUE_UNIT_SCALE;
+        pub(crate) const DAMPING_RAD: Vec3A = {
+            let [pitch, yaw, roll] = DAMPING.to_array();
+            Vec3A::new(
+                pitch * ROTATOR_TO_RAD,
+                yaw * ROTATOR_TO_RAD,
+                roll * ROTATOR_TO_RAD,
+            )
+        };
+    }
+
+    pub(crate) mod three_wheel {
+        /// Position seed scale. Each coordinate rounds to 0.01 uu.
+        pub(crate) const SEED_SCALE: f32 = 100.0;
+        pub(crate) const SEED_INV_SCALE: f32 = 1.0 / SEED_SCALE;
+
+        /// Minimum absolute torque component that changes angular velocity.
+        pub(crate) const MIN_TORQUE: f32 = 1.0e-4;
+
+        /// Jump torque frequency and amplitude pairs in pitch, yaw, roll order.
+        pub(crate) const JUMP_TORQUE: [(f32, f32); 3] = [(1.0, 1.0); 3];
+
+        /// Air boost torque frequency and amplitude pairs in pitch, yaw, roll order.
+        pub(crate) const BOOST_AIR_TORQUE: [(f32, f32); 3] =
+            [(1.0e-4, 1.0), (2.0e-4, 1.0), (3.0e-4, 2.0)];
     }
 
     pub mod autoflip {
         pub const IMPULSE: f32 = 200.0;
         pub const ANG_VEL_DELTA: f32 = 1000.0;
         pub const TIME: f32 = 0.4;
+
+        /// Auto-flip recovery duration for three-wheel cars, in seconds.
+        pub(crate) const THREE_WHEEL_TIME: f32 = 0.2;
+
         pub const NORM_Z_THRESH: f32 = 0.707;
         pub const ROLL_THRESH: f32 = 2.8;
         pub const UP_DOT_THRESH: f32 = -0.966;
@@ -276,6 +460,10 @@ pub mod car {
 
         pub const RESPAWN_TIME: f32 = 3.0;
 
+        /// Demo spawn heights in uu, in stock hitbox order.
+        pub(crate) const BODY_RESPAWN_HEIGHTS_UU: [f32; 7] =
+            [36.02, 36.01, 38.84, 36.0, 37.53, 35.05, 36.0];
+
         /// Demo-respawn spots per mode (Blue side; Orange is mirrored 180°).
         #[must_use]
         pub const fn get_respawn_locations(game_mode: GameMode) -> &'static [CarSpawnPos] {
@@ -315,7 +503,7 @@ pub mod ball {
     /// Ball radius in uu per mode (Snowday returns the puck radius).
     #[must_use]
     pub const fn get_radius(game_mode: GameMode) -> f32 {
-        pub const RADIUS_SOCCAR: f32 = 91.25;
+        pub const RADIUS_SOCCAR: f32 = 91.24999;
         pub const RADIUS_HOOPS: f32 = 96.3831;
         pub const RADIUS_DROPSHOT: f32 = 100.2565;
         match game_mode {
@@ -327,7 +515,7 @@ pub mod ball {
     }
 
     /// Ref: <https://www.reddit.com/r/RocketLeague/comments/bmje9l/comment/emxkwrl/?context=3>
-    pub const MASS_BT: f32 = 30.0; // Ball mass divided by 6
+    pub const MASS_BT: f32 = 30.000002; // Ball mass divided by 6
     /// Greater than ball radius because of arena mesh collision margin
     pub const REST_Z: f32 = 93.15;
     /// Ball can never exceed this angular velocity (radians/s)
@@ -401,7 +589,13 @@ pub mod bullet_vehicle {
     pub const WHEELS_DAMPING_COMPRESSION: f32 = 25.0;
     pub const WHEELS_DAMPING_RELAXATION: f32 = 40.0;
     pub const MAX_SUSPENSION_TRAVEL: f32 = 12.0;
+    /// Stock axle rest height uses a hundredth-of-a-uu grid.
+    pub(crate) const AXLE_REST_HEIGHT_SCALE: f32 = 100.0;
     pub const SUSPENSION_SUBTRACTION: f32 = 0.05;
+    /// Pushback step in seconds for a wheel on another car.
+    pub(crate) const WHEEL_CAR_PUSHBACK_STEP: f32 = 1.0 / 60.0;
+    /// Fraction of wheel penetration to correct in one pushback step.
+    pub(crate) const WHEEL_CAR_PUSHBACK_ERROR_REDUCTION: f32 = 0.2;
 }
 
 /// Piecewise driving/bump curves (sampled with `get_output`, clamped at ends).
@@ -445,6 +639,43 @@ pub mod curves {
     /// The knots match recorded wheel steering.
     pub const PLANK_POWERSLIDE_STEER_ANGLE_FROM_SPEED: LinearPieceCurve<2> =
         LinearPieceCurve::new([(0., 0.389_930), (2500., 0.125_785)]);
+
+    /// Exact degree curves for the stock steering physics.
+    ///
+    /// The public curves above keep the legacy radian values and serialized
+    /// format. The simulation samples these degree curves with the stock
+    /// bodies, then converts the scaled result to radians. Custom body curves
+    /// stay in radians and do not use this conversion.
+    pub(crate) const STEER_ANGLE_FROM_SPEED_DEG: LinearPieceCurve<6> = LinearPieceCurve::new([
+        (0.0, 30.570_51),
+        (500.0, 18.294_262),
+        (1000.0, 10.429_57),
+        (1500.0, 6.055_888),
+        (1750.0, 4.874_049),
+        (3000.0, 1.979_178_7),
+    ]);
+    pub(crate) const STEER_ANGLE_FROM_SPEED_THREEWHEEL_DEG: LinearPieceCurve<6> =
+        LinearPieceCurve::new([
+            (0.0, 19.622_27),
+            (2300.0, 1.995_935_4),
+            (2300.0, 1.995_935_4),
+            (2300.0, 1.995_935_4),
+            (2300.0, 1.995_935_4),
+            (2300.0, 1.995_935_4),
+        ]);
+    pub(crate) const PLANK_STEER_ANGLE_FROM_SPEED_DEG: LinearPieceCurve<6> =
+        LinearPieceCurve::new([
+            (0.0, 30.342_71),
+            (500.0, 18.198_126),
+            (1000.0, 10.394_84),
+            (1500.0, 6.043_498_5),
+            (1750.0, 4.865_903_4),
+            (3000.0, 1.977_787_5),
+        ]);
+    pub(crate) const POWERSLIDE_STEER_ANGLE_FROM_SPEED_DEG: LinearPieceCurve<2> =
+        LinearPieceCurve::new([(0.0, 22.478_458), (2500.0, 7.224_311_4)]);
+    pub(crate) const PLANK_POWERSLIDE_STEER_ANGLE_FROM_SPEED_DEG: LinearPieceCurve<2> =
+        LinearPieceCurve::new([(0.0, 22.341_326), (2500.0, 7.206_938_7)]);
     pub const DRIVE_SPEED_TORQUE_FACTOR: LinearPieceCurve<3> =
         LinearPieceCurve::new([(0., 1.0), (1400., 0.1), (1410., 0.0)]);
     pub const NON_STICKY_FRICTION_FACTOR: LinearPieceCurve<3> =
@@ -463,6 +694,14 @@ pub mod curves {
         (2300., 0.55),
         (4600., 0.30),
     ]);
+
+    // Interpolate the impulse before scaling by mass to retain its low bits.
+    pub(crate) const BUMP_IMPULSE_GROUND: LinearPieceCurve<3> =
+        LinearPieceCurve::new([(0.0, 150.0), (1400.0, 200_000.0), (2200.0, 275_000.0)]);
+    pub(crate) const BUMP_IMPULSE_AIR: LinearPieceCurve<3> =
+        LinearPieceCurve::new([(0.0, 150.0), (1400.0, 250_000.0), (2200.0, 350_000.0)]);
+    pub(crate) const BUMP_IMPULSE_UP: LinearPieceCurve<3> =
+        LinearPieceCurve::new([(0.0, 50.0), (1400.0, 50_000.0), (2200.0, 75_000.0)]);
 
     pub const BUMP_VEL_AMOUNT_GROUND: LinearPieceCurve<3> = LinearPieceCurve::new([
         (0., (150.0 / 180.0)),
@@ -576,7 +815,7 @@ pub mod dropshot {
 
 /// Boost-pad hitbox sizes, cooldowns/amounts, and per-mode layouts (uu).
 pub mod boost_pads {
-    use super::{GameMode, Vec3A};
+    use super::{GameMode, UU_TO_BT, Vec3A};
 
     // TODO: Do something about repetitive small/big pairs
     /// Pad trigger cylinder height (uu).
@@ -586,6 +825,22 @@ pub mod boost_pads {
     pub const BOX_HEIGHT: f32 = 64.0;
     pub const BOX_RAD_BIG: f32 = 160.0;
     pub const BOX_RAD_SMALL: f32 = 96.0;
+
+    /// Half-height of the pickup sweep cylinder (uu).
+    pub(crate) const SWEEP_HALF_HEIGHT: f32 = 96.0;
+    /// Half-height of the pickup sweep cylinder (Bullet units).
+    pub(crate) const SWEEP_HALF_HEIGHT_BT: f32 = SWEEP_HALF_HEIGHT * UU_TO_BT;
+    /// Distance from a big pad position down to the sweep center (uu).
+    pub(crate) const SWEEP_CENTER_OFFSET_BIG: f32 = 1.0;
+    /// Distance from a small pad position down to the sweep center (uu).
+    pub(crate) const SWEEP_CENTER_OFFSET_SMALL: f32 = 5.92;
+    /// Maximum travel between samples before the sweep discards history (uu).
+    pub(crate) const MAX_SWEEP_TRAVEL: f32 = 240.0;
+    /// Maximum travel between samples (Bullet units).
+    pub(crate) const MAX_SWEEP_TRAVEL_BT: f32 = MAX_SWEEP_TRAVEL * UU_TO_BT;
+    /// Squared maximum travel between samples (squared Bullet units).
+    pub(crate) const MAX_SWEEP_TRAVEL_SQ_BT: f32 = MAX_SWEEP_TRAVEL_BT * MAX_SWEEP_TRAVEL_BT;
+
     pub const COOLDOWN_BIG: f32 = 10.0;
     pub const COOLDOWN_SMALL: f32 = 4.0;
     pub const BOOST_AMOUNT_BIG: f32 = 100.0;

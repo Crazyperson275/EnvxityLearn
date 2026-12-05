@@ -1,10 +1,19 @@
-use std::{any::Any, f32::consts::PI, iter::repeat_n};
+use std::{
+    any::Any,
+    f32::consts::PI,
+    io::{Error as IoError, ErrorKind, Result as IoResult},
+    iter::repeat_n,
+    mem::swap,
+};
 
 use arrayvec::ArrayVec;
 use fastrand::Rng;
 use glam::{Affine3A, EulerRot, Mat3A, Vec3A};
 
-use super::{ArenaContactTracker, ArenaStepBuffers, ContactGeometry};
+use super::{
+    ArenaContactTracker, ArenaStepBuffers, ContactGeometry,
+    planes::{arena_plane, soccar_goal_floors},
+};
 use crate::{
     ARENA_COLLISION_SHAPES, ActivationState, ArenaConfig,
     ArenaEvent::{BallHitWorld, CarPickupBoost},
@@ -21,10 +30,7 @@ use crate::{
             narrowphase::{
                 manifold_point::ManifoldPoint, persistent_manifold::ContactAddedCallback,
             },
-            shapes::{
-                box_shape::BoxShape, collision_shape::CollisionShapes,
-                compound_shape::CompoundShape, static_plane_shape::StaticPlaneShape,
-            },
+            shapes::collision_shape::CollisionShapes,
         },
         dynamics::{
             discrete_dynamics_world::DiscreteDynamicsWorld,
@@ -33,14 +39,23 @@ use crate::{
             },
         },
     },
-    consts::{self, BT_TO_UU, TICK_TIME, UU_TO_BT},
+    consts::{
+        self, BT_TO_UU, TICK_TIME, UU_TO_BT, ball::COEFS as BALL_COEFS,
+        car::BASE_COEFS as CAR_BASE_COEFS, snowday::PUCK_COEFS,
+    },
     make_tile_shapes,
-    shared::Aabb,
+    shared::{Aabb, QuadRayInfo},
     sim::{
         ArenaEvent, Ball, BallState, BoostPad, CarHitBallEvent, CarHitWorldEvent, CarLandedEvent,
-        UserInfoType, arena::ArenaEventList, quantize,
+        UserInfoType, arena::ArenaEventList, car::CarTickConfig, quantize,
     },
 };
+
+/// Upper bound on the broadphase grid cell count at arena construction.
+///
+/// The default Soccar layouts use at most 6,138 cells. This limit rejects
+/// tiny cell sizes that would otherwise try to allocate billions of cells.
+const MAX_BROADPHASE_CELLS: usize = 1 << 20;
 
 // Synchronize in-place edits on both normal return and panic unwinding.
 struct StateEditGuard<'a, T, F: FnMut(&mut T)> {
@@ -65,7 +80,7 @@ struct ArenaBuffersGuard<'a> {
 impl<'a> ArenaBuffersGuard<'a> {
     fn swap_in(arena: &'a mut Arena, buffers: &'a mut ArenaStepBuffers) -> Self {
         arena.bullet_world.swap_solver(&mut buffers.solver);
-        std::mem::swap(&mut arena.contact_tracker, &mut buffers.contact_tracker);
+        swap(&mut arena.contact_tracker, &mut buffers.contact_tracker);
         Self { arena, buffers }
     }
 }
@@ -77,7 +92,7 @@ impl Drop for ArenaBuffersGuard<'_> {
         self.arena
             .bullet_world
             .swap_solver(&mut self.buffers.solver);
-        std::mem::swap(
+        swap(
             &mut self.arena.contact_tracker,
             &mut self.buffers.contact_tracker,
         );
@@ -93,6 +108,11 @@ pub trait Vis: Send + Sync + Any {
     /// Called after [`Arena::step_tick`] with the fresh state and `dt`
     /// ([`crate::consts::TICK_TIME`]).
     fn update(&mut self, arena_state: &ArenaState, dt: f32);
+
+    /// Return whether the hook needs snapshots. This check must not block.
+    fn is_active(&self) -> bool {
+        true
+    }
 }
 
 /// A full Rocket League game: ball, cars, boost pads/tiles, and physics.
@@ -128,19 +148,16 @@ pub struct Arena {
 }
 
 impl Clone for Arena {
-    /// Clones this arena with the same physics state.
+    /// Copy the arena for exact in-memory continuation.
     ///
-    /// This clones all physics state. The clone steps the same as the original.
-    /// Static collision meshes stay shared. Static meshes never change. Sharing them does not change physics.
-    /// Default boost-pad geometry stays shared. Pad timers and membership stay independent.
-    /// This clones the random generator state. Random kickoffs stay in sync if you make the same calls on both arenas.
-    /// This clones contact history and pending events. The clone reports the same last-step events.
+    /// Call this between ticks. The clone steps like the original when you
+    /// apply the same inputs and operations in the same order. It copies the
+    /// physics world, contact history, random generator, and last-step events.
+    /// Static collision meshes and default boost-pad geometry stay shared.
+    /// Mutable state, including pad timers and membership, stays independent.
     ///
-    /// # Limitations
-    ///
-    /// The clone sets `vis` to `None`. `Vis` has no clone operation. Attach your visualizer again after cloning if you need it. `vis` does not change physics.
-    ///
-    /// No other limitation exists. The clone does not diverge unless you change one arena.
+    /// The clone has no visualizer. Attach one again if needed. Save any
+    /// caller-owned observation history separately.
     fn clone(&self) -> Self {
         Self {
             bullet_world: self.bullet_world.clone(),
@@ -165,7 +182,8 @@ impl Arena {
     /// # Panics
     ///
     /// Panics if collision meshes were not loaded via `crate::init*` (except
-    /// [`GameMode::TheVoid`], which needs no meshes).
+    /// [`GameMode::TheVoid`], which needs no meshes). Use
+    /// [`Arena::try_new_with_config`] to report this case as an error.
     #[must_use]
     pub fn new(game_mode: GameMode) -> Self {
         Self::new_with_config(ArenaConfig::new(game_mode))
@@ -175,8 +193,194 @@ impl Arena {
     ///
     /// # Panics
     ///
-    /// Same as [`Arena::new`]: panics without loaded meshes (except `TheVoid`).
+    /// Same as [`Arena::new`]: panics without loaded meshes (except `TheVoid`)
+    /// and panics when the configuration is invalid. Use
+    /// [`Arena::try_new_with_config`] to handle these cases as errors.
     pub fn new_with_config(config: ArenaConfig) -> Self {
+        Self::try_new_with_config(config)
+            .unwrap_or_else(|error| panic!("could not create arena: {error}"))
+    }
+
+    /// Creates an arena from a full [`ArenaConfig`] and reports setup errors.
+    ///
+    /// Validate the broadphase bounds and cell layout, the construction-time
+    /// mutator values, and the custom boost pads before any physics state is
+    /// built. Then check that the game mode's collision meshes are loaded.
+    /// A failed call changes no global state, so the caller can retry it.
+    ///
+    /// A mesh-backed mode is not available until initialization completes and
+    /// [`crate::is_initialized`] returns `true`. A concurrent initializer that
+    /// has published meshes but not the readiness gate still reports
+    /// [`ErrorKind::NotFound`].
+    ///
+    /// # Errors
+    ///
+    /// Return [`ErrorKind::InvalidInput`] when a position, cell size, mass,
+    /// radius, gravity value, or custom pad value is invalid. Return
+    /// [`ErrorKind::NotFound`] when the game mode's collision meshes are not
+    /// loaded or initialization is still in progress. [`GameMode::TheVoid`]
+    /// needs no collision meshes.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use std::io::ErrorKind;
+    ///
+    /// use rocketsim::{Arena, ArenaConfig, GameMode};
+    ///
+    /// let config = ArenaConfig::new(GameMode::Soccar);
+    /// match Arena::try_new_with_config(config) {
+    ///     Ok(_arena) => {}
+    ///     Err(error) if error.kind() == ErrorKind::NotFound => {}
+    ///     Err(error) => panic!("{error}"),
+    /// }
+    /// ```
+    pub fn try_new_with_config(config: ArenaConfig) -> IoResult<Self> {
+        Self::validate_config(&config)?;
+        Self::ensure_collision_meshes_available(config.game_mode)?;
+        Ok(Self::build(config))
+    }
+
+    /// Fail early when the requested mesh set is absent or not ready.
+    ///
+    /// Missing or still-publishing mesh data is reported as
+    /// [`ErrorKind::NotFound`]. The shape store is published together with the
+    /// mesh-file store, so a successful check keeps
+    /// [`Self::setup_arena_collision_shapes`] on its infallible path.
+    fn ensure_collision_meshes_available(game_mode: GameMode) -> IoResult<()> {
+        if game_mode == GameMode::TheVoid {
+            return Ok(());
+        }
+
+        // Read the readiness gate first. Meshes can be visible in the shape map
+        // before a concurrent initializer sets the gate. Such meshes are not a
+        // ready result.
+        if !crate::is_initialized() {
+            return Err(IoError::new(
+                ErrorKind::NotFound,
+                format!(
+                    "RocketSim collision meshes are not initialized - call init(..) first (requested {game_mode:?})"
+                ),
+            ));
+        }
+
+        let mesh_mode = crate::base::canonical_mesh_mode(game_mode);
+        let collision_shapes = ARENA_COLLISION_SHAPES
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(loaded) = collision_shapes.as_ref() else {
+            return Err(IoError::new(
+                ErrorKind::NotFound,
+                format!(
+                    "RocketSim collision meshes are not initialized - call init(..) first (requested {game_mode:?})"
+                ),
+            ));
+        };
+        match loaded.get(&mesh_mode) {
+            Some(meshes) if !meshes.is_empty() => Ok(()),
+            _ => Err(IoError::new(
+                ErrorKind::NotFound,
+                format!("no arena collision meshes are loaded for {mesh_mode:?}"),
+            )),
+        }
+    }
+
+    /// Reject configuration values that can overflow the broadphase grid or
+    /// break rigid-body construction.
+    ///
+    /// The checks only cover values used during construction. Valid default
+    /// configurations for all game modes pass unchanged.
+    fn validate_config(config: &ArenaConfig) -> IoResult<()> {
+        let invalid = |message: String| Err(IoError::new(ErrorKind::InvalidInput, message));
+
+        let min_pos = config.min_pos;
+        let max_pos = config.max_pos;
+        if !min_pos.is_finite() || !max_pos.is_finite() {
+            return invalid(format!(
+                "arena bounds must be finite (min {min_pos:?}, max {max_pos:?})"
+            ));
+        }
+        if !min_pos.cmplt(max_pos).all() {
+            return invalid(format!(
+                "arena min_pos {min_pos:?} must be below max_pos {max_pos:?} on every axis"
+            ));
+        }
+
+        let range = max_pos - min_pos;
+        let cell_size_uu = match config.mem_weight_mode {
+            ArenaMemWeightMode::Light => range.max_element(),
+            ArenaMemWeightMode::Balanced => config.max_aabb_len * 3.0,
+            ArenaMemWeightMode::Heavy => config.max_aabb_len,
+        };
+        if !cell_size_uu.is_finite() || cell_size_uu <= 0.0 {
+            return invalid(format!(
+                "arena broadphase cell size must be finite and positive (got {cell_size_uu})"
+            ));
+        }
+
+        // Mirror the cell count calculation in `GridBroadphase::new`. The unit
+        // scale cancels out, so the count is the same in uu and in BT.
+        let cells = (range / cell_size_uu).ceil();
+        if !cells.is_finite() {
+            return invalid("arena broadphase cell count is not finite".to_string());
+        }
+        let total_cells =
+            f64::from(cells.x.max(1.0)) * f64::from(cells.y.max(1.0)) * f64::from(cells.z.max(1.0));
+        if !total_cells.is_finite() || total_cells > MAX_BROADPHASE_CELLS as f64 {
+            return invalid(format!(
+                "arena broadphase would allocate {total_cells} cells; the limit is {MAX_BROADPHASE_CELLS}"
+            ));
+        }
+
+        let mutators = &config.mutators;
+        if !mutators.gravity.is_finite() {
+            return invalid(format!(
+                "arena gravity must be finite (got {:?})",
+                mutators.gravity
+            ));
+        }
+        if !(mutators.car_mass.is_finite() && mutators.car_mass > 0.0) {
+            return invalid(format!(
+                "car mass must be finite and positive (got {})",
+                mutators.car_mass
+            ));
+        }
+        if !(mutators.ball_mass.is_finite() && mutators.ball_mass > 0.0) {
+            return invalid(format!(
+                "ball mass must be finite and positive (got {})",
+                mutators.ball_mass
+            ));
+        }
+        if !(mutators.ball_radius.is_finite() && mutators.ball_radius > 0.0) {
+            return invalid(format!(
+                "ball radius must be finite and positive (got {})",
+                mutators.ball_radius
+            ));
+        }
+
+        // Custom pads are ignored for these modes, so do not reject a value
+        // that cannot affect the arena.
+        let uses_boost_pads = !matches!(config.game_mode, GameMode::TheVoid | GameMode::Dropshot);
+        if uses_boost_pads && let Some(custom_boost_pads) = &config.custom_boost_pads {
+            if custom_boost_pads.is_empty() {
+                return invalid("a custom boost pad layout must not be empty".to_string());
+            }
+            if let Some((index, pad)) = custom_boost_pads
+                .iter()
+                .enumerate()
+                .find(|(_, pad)| !pad.pos.is_finite())
+            {
+                return invalid(format!(
+                    "custom boost pad {index} has a non-finite position: {:?}",
+                    pad.pos
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn build(config: ArenaConfig) -> Self {
         let (cell_size, initial_handle_size) = match config.mem_weight_mode {
             ArenaMemWeightMode::Light => ((config.max_pos - config.min_pos).max_element(), 1),
             ArenaMemWeightMode::Balanced => (config.max_aabb_len * 3.0, 1),
@@ -209,6 +413,7 @@ impl Arena {
             &mut bullet_world,
             &config.mutators,
             config.no_ball_rot,
+            config.ball_rotation,
         );
 
         let boost_pad_grid =
@@ -285,10 +490,7 @@ impl Arena {
     fn setup_arena_collision_shapes(bullet_world: &mut DiscreteDynamicsWorld, game_mode: GameMode) {
         debug_assert!(game_mode != GameMode::TheVoid);
 
-        let mesh_game_mode = match game_mode {
-            GameMode::Heatseeker | GameMode::Snowday => GameMode::Soccar,
-            _ => game_mode,
-        };
+        let mesh_game_mode = crate::base::canonical_mesh_mode(game_mode);
         let collision_shapes = ARENA_COLLISION_SHAPES.read().unwrap();
         let collision_meshes = &collision_shapes
             .as_ref()
@@ -325,15 +527,8 @@ impl Arena {
 
         let arena_aabb = consts::arena::get_aabb(game_mode);
 
-        let mut add_plane = |pos_uu: Vec3A, normal: Vec3A, mask: Option<u8>| {
-            debug_assert!(normal.is_normalized());
-            let pos_bt = pos_uu * UU_TO_BT;
-            let trans = Affine3A {
-                matrix3: Mat3A::IDENTITY,
-                translation: pos_bt,
-            };
-
-            let plane_shape = StaticPlaneShape::new(trans, normal);
+        let mut add_plane = |pos_uu, axis_normal, mask| {
+            let (plane_shape, pos_bt) = arena_plane(game_mode, pos_uu, axis_normal);
 
             Self::add_static_collision_shape(
                 bullet_world,
@@ -370,6 +565,16 @@ impl Arena {
         }
 
         match game_mode {
+            GameMode::Soccar => {
+                for (plane, origin) in soccar_goal_floors() {
+                    Self::add_static_collision_shape(
+                        bullet_world,
+                        CollisionShapes::StaticPlane(plane),
+                        origin,
+                        None,
+                    );
+                }
+            }
             GameMode::Hoops => {
                 // Y walls
                 add_plane(
@@ -770,45 +975,64 @@ impl Arena {
         // TODO: Make it not need to be called manually
         self.bullet_world.clear_accum_forces();
 
-        // Limit velocities, then quantize physics values
-        {
-            use consts::{ball, car};
+        // Limit velocities, then quantize physics values.
+        let ball_tick_start_vel = {
+            use consts::ball;
 
             if !self.ball_only {
-                for car_idx in 0..self.cars.len() {
-                    let car_rb =
-                        &mut self.bullet_world.bodies_mut()[self.cars[car_idx].rigid_body_idx];
-                    car_rb.limit_vels(car::MAX_SPEED * UU_TO_BT, car::MAX_ANG_SPEED);
-                    quantize::quantize(car_rb);
-                    // Component forces use the tick-start quantized orientation.
-                    self.cars[car_idx].state.phys.rot_mat = car_rb.get_world_trans().matrix3;
-                    self.cars[car_idx].state.phys.vel = car_rb.lin_vel * BT_TO_UU;
-                    self.cars[car_idx].state.phys.ang_vel = car_rb.ang_vel;
+                // Prepare every car before wheel impulses can reach other bodies.
+                let pad_grid = self.boost_pad_grid.as_ref();
+                for (car_idx, car) in self.cars.iter_mut().enumerate() {
+                    car.prepare_tick_start(&mut self.bullet_world, |pos| {
+                        pad_grid.and_then(|grid| grid.snapped_end_position(car_idx, pos))
+                    });
                 }
             }
+
             let ball_rb = &mut self.bullet_world.bodies_mut()[self.ball.rigid_body_idx];
             ball_rb.limit_vels(
                 self.config.mutators.ball_max_speed * UU_TO_BT,
                 ball::MAX_ANG_SPEED,
             );
-            quantize::quantize(ball_rb);
+            // Keep the inertia tensor in the basis before quantization.
+            ball_rb.update_inertia_tensor();
+            let tick_start_vel = quantize::quantize(ball_rb);
+
             self.ball.state.phys.vel = ball_rb.lin_vel * BT_TO_UU;
             self.ball.state.phys.ang_vel = ball_rb.ang_vel;
-        }
+
+            // Quantization can put a velocity above its limit again.
+            ball_rb.limit_vels(
+                self.config.mutators.ball_max_speed * UU_TO_BT,
+                ball::MAX_ANG_SPEED,
+            );
+
+            // Apply drag before a wheel ray can push the ball. Heatseeker
+            // steers the ball before applying drag in the world step.
+            let ball_drag_pre_applied = self.config.game_mode != GameMode::Heatseeker;
+            if ball_drag_pre_applied && ball_rb.activation_state() != ActivationState::Sleeping {
+                ball_rb.apply_damping(TICK_TIME);
+            }
+            self.bullet_world
+                .set_ball_drag_pre_applied(ball_drag_pre_applied);
+
+            tick_start_vel
+        };
 
         if !self.ball_only {
             // Apply flip damping before another car's wheels read its velocity.
             for car in &mut self.cars {
-                car.apply_flip_zdamp_prepass(&mut self.bullet_world);
+                car.apply_flip_zdamp_prepass(&mut self.bullet_world, self.config.mutators.car_mass);
             }
 
+            let car_config = CarTickConfig::new(&self.config.mutators);
             for car_idx in 0..self.cars.len() {
                 let was_on_ground = self.cars[car_idx].state.cache.is_on_ground;
                 self.cars[car_idx].pre_tick_update(
                     &mut self.bullet_world,
                     &mut self.rng,
                     self.config.game_mode,
-                    &self.config.mutators,
+                    &car_config,
                 );
                 if !was_on_ground && self.cars[car_idx].state.cache.is_on_ground {
                     self.events.push(ArenaEvent::CarLanded(CarLandedEvent {
@@ -861,6 +1085,7 @@ impl Arena {
                                 user_pointer_a,
                                 &contact.geometry,
                                 contact.is_swap,
+                                ball_tick_start_vel,
                             );
                         }
                         UserInfoType::Car => {
@@ -892,7 +1117,6 @@ impl Arena {
 
         if !self.ball_only {
             for car in &mut self.cars {
-                car.post_tick_update(&mut self.bullet_world);
                 let rb = &mut self.bullet_world.bodies_mut()[car.rigid_body_idx];
                 car.finish_physics_tick(rb);
             }
@@ -944,12 +1168,12 @@ impl Arena {
 
         self.tick_count += 1;
 
-        if self.vis.is_some() {
+        if self.is_vis_enabled() {
             let arena_state = self.get_arena_state();
             if let Some(vis) = self.vis.as_mut() {
                 vis.update(&arena_state, TICK_TIME);
             }
-        };
+        }
 
         self.get_last_step_events()
     }
@@ -1064,23 +1288,19 @@ impl Arena {
 
         if car_mass_changed {
             for car in &mut self.cars {
-                let config = car.info.config;
-                let child = BoxShape::new(config.hitbox_size * UU_TO_BT * 0.5);
-                let inertia = child.calculate_local_intertia(mutators.car_mass);
-                let offset = Affine3A {
-                    matrix3: Mat3A::IDENTITY,
-                    translation: config.hitbox_pos_offset * UU_TO_BT,
-                };
-
-                let shape = CollisionShapes::Compound(CompoundShape::new(child, offset));
+                let hitbox = car.info.config.collision_shape();
+                let inertia = hitbox
+                    .child_shape
+                    .calculate_local_intertia(mutators.car_mass);
+                let shape = CollisionShapes::Compound(hitbox);
                 self.bullet_world.update_body_properties(
                     car.rigid_body_idx,
                     RigidBodyUpdateInfo {
                         shape,
                         mass: mutators.car_mass,
                         local_inertia: inertia,
-                        friction: crate::sim::consts::car::BASE_COEFS.friction,
-                        restitution: crate::sim::consts::car::BASE_COEFS.restitution,
+                        friction: CAR_BASE_COEFS.friction,
+                        restitution: CAR_BASE_COEFS.restitution,
                         linear_damping: 0.0,
                         invalidate_contacts: geometry_changed,
                     },
@@ -1095,9 +1315,9 @@ impl Arena {
             let (ball_shape, ball_inertia) =
                 Ball::make_ball_collision_shape(self.config.game_mode, &mutators);
             let ball_coefs = if self.config.game_mode == GameMode::Snowday {
-                crate::sim::consts::snowday::PUCK_COEFS
+                PUCK_COEFS
             } else {
-                crate::sim::consts::ball::COEFS
+                BALL_COEFS
             };
 
             self.bullet_world.update_body_properties(
@@ -1127,8 +1347,10 @@ impl Arena {
     ///
     /// This method preserves the supplied activation state and deactivation
     /// timer without validation. Call [`BallState::wake`] on the snapshot to
-    /// resume motion. It computes the inertia tensor and interpolation transform from the
-    /// supplied pose. Sleeping speed thresholds stay unchanged.
+    /// resume motion. Position and linear velocity pass through the physics
+    /// units, so the reported values can differ by a rounding step. The pose
+    /// also sets the inertia tensor and interpolation transform. Sleeping
+    /// speed thresholds stay unchanged.
     /// For Heatseeker, also set `hs_info`. For Dropshot, also set `ds_info`.
     ///
     /// When the ball is active, stale collision contacts expire on the next
@@ -1236,12 +1458,30 @@ impl Arena {
 
     /// Re-syncs the sticky wheel-contact gate after externally teleporting a car.
     ///
-    /// Also updates the cached previous world-wheel count.
-    /// Call after [`Arena::set_car_state_full`] when you restore snapshots mid-drive,
-    /// otherwise the next tick may apply a one-tick sticking artifact.
+    /// Also updates the cached previous world-wheel count. The next step uses
+    /// this gate instead of initializing it from the new wheel hits.
+    /// Call after [`Arena::seed_car_state`] when the prior wheel gate is unknown.
     /// Normal `set_car_controls` + `step_tick` loops don't need this.
     pub fn refresh_car_sticky_gate(&mut self, car_idx: usize) {
         self.cars[car_idx].refresh_sticky_gate(&self.bullet_world);
+    }
+
+    /// Seed the prior world-wheel normals for the next step.
+    ///
+    /// Provide finite world-space normals in wheel order. Use `None` for a
+    /// wheel that did not touch the world. An all-`None` array supplies a
+    /// known empty set. The normals control sticky force and auto-roll only.
+    /// They do not change ground flags, reported ray hits, or suspension.
+    ///
+    /// Call after [`Arena::seed_car_state`]. A state replacement, a contact
+    /// reset, or a refresh of the sticky gate clears this seed. An in-place
+    /// edit or [`Arena::refresh_car_contact_state`] leaves it in place.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `car_idx` is out of bounds or a normal is not finite.
+    pub fn seed_car_world_wheel_normals(&mut self, car_idx: usize, normals: [Option<Vec3A>; 4]) {
+        self.cars[car_idx].seed_world_wheel_normals(normals);
     }
 
     /// Refresh wheel contacts at the current car pose without advancing time.
@@ -1258,7 +1498,7 @@ impl Arena {
     /// ```no_run
     /// # use rocketsim::{Arena, CarControls, CarCore, PhysState};
     /// # fn place_car(arena: &mut Arena, car_idx: usize, phys: PhysState) {
-    /// arena.set_car_state(car_idx, CarCore::grounded(phys, 50.0));
+    /// arena.place_car(car_idx, CarCore::grounded(phys, 50.0));
     /// arena.refresh_car_contacts(car_idx);
     /// arena.set_car_controls(
     ///     car_idx,
@@ -1288,7 +1528,7 @@ impl Arena {
     /// ```no_run
     /// # use rocketsim::{Arena, PhysState};
     /// # fn correct_car(arena: &mut Arena, car_idx: usize, phys: PhysState) {
-    /// arena.edit_car_state_full(car_idx, |state| state.phys = phys);
+    /// arena.edit_car_state(car_idx, |state| state.phys = phys);
     /// arena.refresh_car_contact_state(car_idx);
     /// # }
     /// ```
@@ -1304,30 +1544,65 @@ impl Arena {
         (&car.info, &car.state)
     }
 
-    /// Set primary car state. Derive tuning from velocity and clear contacts.
+    /// Place or reset a car from its primary state.
     ///
-    /// Clamps boost to `0..100` and sets jump/flip flags required by active phases.
-    /// Sets previous controls to the supplied controls. Contacts are unknown until
-    /// the next tick or [`Arena::refresh_car_contacts`]. Resets wheel contacts,
-    /// the previous world-wheel count, cached impulses, the sticky gate, and demo
-    /// attribution.
-    /// For far teleports, also call [`Arena::clear_persistent_manifolds`].
-    /// Use [`Arena::set_car_state_full`] to preserve tuning for replay or cloning.
-    pub fn set_car_state(&mut self, car_idx: usize, core: CarCore) {
-        self.set_car_state_full(car_idx, CarState::from(core));
+    /// Derives tuning from velocity, clamps boost to `0..=100`, and sets the
+    /// jump and flip flags required by the supplied phase. Sets previous
+    /// controls to the supplied controls.
+    ///
+    /// Clears transient wheel contacts, the previous world-wheel count,
+    /// cached impulses, the sticky gate, and demo attribution. For a far
+    /// teleport, also call [`Arena::clear_persistent_manifolds`]. Use
+    /// [`Arena::refresh_car_contacts`] if you need contact state before the
+    /// next tick. Use [`Arena::seed_car_state`] to keep supplied replay tuning.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `car_idx` is out of bounds.
+    pub fn place_car(&mut self, car_idx: usize, core: CarCore) {
+        self.seed_car_state(car_idx, CarState::from(core));
         self.reset_car_transient_contacts(car_idx);
     }
 
-    /// Restore an exact car snapshot. Use only for replay or cloning.
+    /// Seed a car's extra ball-hit history when an impulse occurred just
+    /// before the next simulated tick but its original tick is not known.
     ///
-    /// Copies core, tuning, and cache without validation or normalization.
-    /// The cache includes the previous world-wheel count and demo attribution,
-    /// so a full snapshot restores both gates exactly.
-    /// Clears cached body impulses. Hidden Bullet wheel contacts and the sticky gate
-    /// carry over. For replay corrections, call [`Arena::refresh_car_sticky_gate`].
-    /// For planning reuse, call [`Arena::reset_car_transient_contacts`] instead.
-    /// Also call [`Arena::clear_persistent_manifolds`] for far teleports.
-    pub fn set_car_state_full(&mut self, car_idx: usize, state: CarState) {
+    /// This records the current arena tick and blocks an extra impulse on
+    /// the next step only. It does not move the car or change its velocity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `car_idx` is out of bounds.
+    pub fn seed_car_previous_extra_hit(&mut self, car_idx: usize) {
+        let state = &mut self.cars[car_idx].state;
+        state.last_extra_hit_tick = Some(self.tick_count);
+        state.cache.previous_extra_hit = Some(self.tick_count);
+    }
+
+    /// Deprecated name for [`Arena::place_car`].
+    #[deprecated(since = "0.4.0", note = "use Arena::place_car instead")]
+    pub fn set_car_state(&mut self, car_idx: usize, core: CarCore) {
+        self.place_car(car_idx, core);
+    }
+
+    /// Seed the public car state from a replay or snapshot.
+    ///
+    /// Copies the supplied core, tuning, and cache. Position and linear
+    /// velocity go through the physics units before the arena reports them.
+    /// Resets the interpolation pose and clears cached impulses and
+    /// accumulated velocities. Keeps the internal wheel contacts, the prior
+    /// sticky-force gate, and retained collision manifolds.
+    ///
+    /// For replay corrections, use [`Arena::refresh_car_sticky_gate`] when
+    /// the prior wheel-contact gate is unknown. For a far teleport, also
+    /// call [`Arena::clear_persistent_manifolds`]. Use [`Arena::place_car`] to
+    /// reset contacts for normal placement, or [`Arena::clone`] for
+    /// exact continuation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `car_idx` is out of bounds.
+    pub fn seed_car_state(&mut self, car_idx: usize, state: CarState) {
         let car = &mut self.cars[car_idx];
 
         car.set_state(
@@ -1336,25 +1611,27 @@ impl Arena {
         );
     }
 
-    /// Edit full car state in place. Use only for replay or cloning.
+    /// Edit the public car state in place and synchronize the body.
     ///
-    /// Keeps unedited fields unchanged. Does not validate or normalize values.
-    /// Cache fields, including the previous world-wheel count and demo
-    /// attribution, stay unchanged.
-    /// Body and contact handling match [`Arena::set_car_state_full`].
-    /// If the callback panics, completed edits remain. The body is synchronized
-    /// during unwinding.
+    /// Synchronizes the body and clears cached impulses. Position and linear
+    /// velocity go through the same unit conversion as in [`Arena::seed_car_state`].
+    /// Keeps the prior sticky-force gate and leaves other unedited fields unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `car_idx` is out of bounds. If `edit` panics and unwinds,
+    /// completed edits remain and the body synchronizes during unwinding.
     ///
     /// ```no_run
     /// # use rocketsim::Arena;
     /// # fn restore_handbrake(arena: &mut Arena, car_idx: usize) {
-    /// arena.edit_car_state_full(car_idx, |state| {
+    /// arena.edit_car_state(car_idx, |state| {
     ///     state.handbrake_val = 0.5;
     ///     state.jump_hold_broken = true;
     /// });
     /// # }
     /// ```
-    pub fn edit_car_state_full(&mut self, car_idx: usize, edit: impl FnOnce(&mut CarState)) {
+    pub fn edit_car_state(&mut self, car_idx: usize, edit: impl FnOnce(&mut CarState)) {
         let car = &mut self.cars[car_idx];
         let rb = &mut self.bullet_world.bodies_mut()[car.rigid_body_idx];
         let guard = StateEditGuard {
@@ -1370,7 +1647,8 @@ impl Arena {
     /// grounding, and the world-contact normal. Keeps core state, tuning, and
     /// previous controls. Call [`Arena::refresh_car_contacts`] to query contacts
     /// at the new pose. Also clear persistent manifolds after far teleports.
-    /// Replay following must not call this; it would break contact continuity.
+    /// Do not call this between steps of a continuous replay. Use
+    /// [`Arena::seed_car_world_wheel_normals`] to import a recorded wheel set.
     pub fn reset_car_transient_contacts(&mut self, car_idx: usize) {
         self.cars[car_idx].reset_transient_contacts();
     }
@@ -1385,7 +1663,8 @@ impl Arena {
 
     /// Sets the inputs applied on the next [`Arena::step_tick`].
     ///
-    /// [`Arena::step_tick`] clamps analog inputs to `-1..1` (see [`CarControls::clamp`]).
+    /// Stored controls stay raw. Force consumers clamp analog inputs to
+    /// `-1..1` (see [`CarControls::clamp`]).
     /// `jump` is edge-triggered (only the rising edge jumps/flips).
     pub fn set_car_controls(&mut self, car_idx: usize, controls: CarControls) {
         self.cars[car_idx].state.controls = controls;
@@ -1397,7 +1676,8 @@ impl Arena {
     /// values above `3.0` never flip. Takes effect on the next [`Arena::step_tick`].
     /// Panics if `car_idx` is OOB.
     pub fn set_car_dodge_deadzone(&mut self, car_idx: usize, dodge_deadzone: f32) {
-        self.cars[car_idx].info.config.dodge_deadzone = dodge_deadzone;
+        let config = &mut self.cars[car_idx].info.config;
+        *config = config.with_dodge_deadzone(dodge_deadzone);
     }
 
     /// Respawns a car at a random team respawn pad with spawn boost.
@@ -1421,6 +1701,9 @@ impl Arena {
     /// car-car collisions. The car auto-respawns via [`Arena::respawn_car`]
     /// logic once the timer expires; use [`Arena::respawn_car`] to force an
     /// immediate respawn instead of waiting.
+    ///
+    /// The exported pose and motion stay at the demolition tick result until
+    /// the respawn. A collision demolition still finishes its tick.
     pub fn demolish_car(&mut self, car_idx: usize) {
         self.cars[car_idx].demolish(self.config.mutators.respawn_delay);
     }
@@ -1562,11 +1845,11 @@ impl Arena {
             .map_or(0, |ts| ts.states[0].len() * ts.states.len())
     }
 
-    /// Full snapshot (cars, ball, pads, tiles) for replays/debugging.
+    /// Copy the public arena state for replay or inspection.
     ///
-    /// Cheap clones of state only (no physics-world copy). Pair with
-    /// `set_*` methods to restore. [`crate::ArenaState::new_empty`] builds
-    /// an empty placeholder when you only need the type.
+    /// The snapshot includes cars, the ball, boost pads, and tiles. It does
+    /// not copy the physics world. Use [`Arena::clone`] to continue a
+    /// simulation exactly from a captured tick.
     #[must_use]
     pub fn get_arena_state(&self) -> ArenaState {
         let cars = self
@@ -1660,6 +1943,7 @@ impl Arena {
                 callback.base.collision_filter_mask = CollisionFilterGroups::Static as u8;
             }
 
+            let rays = QuadRayInfo::new(&froms, &tos);
             let is_long =
                 (0..query_batch.len()).any(|i| froms[i].distance_squared(tos[i]) >= cell_size_sq);
             if is_long {
@@ -1668,16 +1952,10 @@ impl Arena {
                     if static_only && !body.is_static_obj() {
                         continue;
                     }
-                    CollisionWorld::quad_ray_test(
-                        &froms,
-                        &tos,
-                        body,
-                        body.world_array_idx,
-                        &mut callback,
-                    );
+                    CollisionWorld::quad_ray_test(&rays, body, body.world_array_idx, &mut callback);
                 }
             } else {
-                self.bullet_world.ray_test(&froms, &tos, &mut callback);
+                self.bullet_world.ray_test(&rays, &mut callback);
             }
 
             for i in 0..query_batch.len() {
@@ -1709,9 +1987,10 @@ impl Arena {
     ///
     /// Pass `Some(body_config)` to test a car hitbox, `None` to test the ball
     /// (built from the arena's game mode and mutators, so Snowday pucks
-    /// work). Set `include_dynamics` to also test against cars and the ball;
-    /// otherwise this method checks only static arena geometry (walls, floor,
-    /// ceiling).
+    /// work). Set `include_dynamics` to also test against cars and the ball.
+    /// A ball query ignores the current ball because placement replaces it.
+    /// Otherwise, when `include_dynamics` is `false`, only static arena
+    /// geometry (walls, floor, ceiling) is checked.
     /// Useful for spawn-point checks and teleport validation without stepping
     /// the sim.
     ///
@@ -1745,15 +2024,11 @@ impl Arena {
             translation: pos_bt,
         };
 
+        let query_is_ball = car_config.is_none();
         let (query_shape, query_aabb) = if let Some(config) = car_config {
-            let box_shape = BoxShape::new(config.hitbox_size * UU_TO_BT * 0.5);
-            let hitbox_offset = Affine3A {
-                matrix3: Mat3A::IDENTITY,
-                translation: config.hitbox_pos_offset * UU_TO_BT,
-            };
-            let compound_shape = CompoundShape::new(box_shape, hitbox_offset);
-            let aabb = compound_shape.get_aabb(&world_trans);
-            (CollisionShapes::Compound(compound_shape), aabb)
+            let hitbox = config.collision_shape();
+            let aabb = hitbox.get_aabb(&world_trans);
+            (CollisionShapes::Compound(hitbox), aabb)
         } else {
             let (shape, _) = Ball::make_ball_collision_shape(game_mode, &self.config.mutators);
             let aabb = shape.get_aabb(&world_trans);
@@ -1780,7 +2055,9 @@ impl Arena {
         let mut callback = NopContactAddedCallback;
 
         for body in self.bullet_world.bodies() {
-            if !include_dynamics && !body.is_static_obj() {
+            if (!include_dynamics && !body.is_static_obj())
+                || (query_is_ball && body.user_idx == UserInfoType::Ball)
+            {
                 continue;
             }
 
@@ -1799,9 +2076,9 @@ impl Arena {
         false
     }
 
-    /// Returns `true` when a [`Vis`] hook is registered.
+    /// Return whether a registered [`Vis`] hook needs snapshots.
     pub fn is_vis_enabled(&self) -> bool {
-        self.vis.is_some()
+        self.vis.as_ref().is_some_and(|vis| vis.is_active())
     }
 }
 
@@ -1859,6 +2136,7 @@ impl Arena {
         car_idx: usize,
         geometry: &ContactGeometry,
         ball_is_body_a: bool,
+        ball_tick_start_vel: Vec3A,
     ) {
         let ball_rb = &mut self.bullet_world.bodies_mut()[self.ball.rigid_body_idx];
         let ball_lin_vel_before = ball_rb.lin_vel;
@@ -1868,6 +2146,7 @@ impl Arena {
             &self.config.mutators,
             self.tick_count,
             ball_rb,
+            ball_tick_start_vel,
         );
 
         let contact_point = if ball_is_body_a {

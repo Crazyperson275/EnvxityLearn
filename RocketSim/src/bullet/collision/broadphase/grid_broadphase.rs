@@ -16,7 +16,7 @@ use crate::{
         },
         dynamics::rigid_body::RigidBody,
     },
-    shared::Aabb,
+    shared::{Aabb, QuadRayInfo},
 };
 
 #[derive(Clone)]
@@ -35,6 +35,14 @@ impl GridCell {
 }
 
 impl GridCell {
+    fn ray_dynamics(&self, include_dynamics: bool) -> &[usize] {
+        if include_dynamics {
+            &self.dyn_handles
+        } else {
+            &[]
+        }
+    }
+
     fn remove_dyn(&mut self, proxy_idx: usize) {
         if let Some(pos) = self
             .dyn_handles
@@ -182,6 +190,9 @@ pub struct GridBroadphase {
     cell_grid: CellGrid,
     axis_sweep: AxisSweep3,
     island_dynamic_pairs: Vec<(usize, usize)>,
+    /// A dynamic shape has needed the grid path for wheel rays. Keep the
+    /// flag set after removal so it cannot hide another unsupported shape.
+    wheel_rays_need_dynamics: bool,
     /// Frozen packed static bounds for the single-cell `Light` layout.
     packed_static: Option<Arc<PackedStatic>>,
 }
@@ -216,6 +227,7 @@ impl GridBroadphase {
             },
             axis_sweep: AxisSweep3::new(),
             island_dynamic_pairs: Vec::with_capacity(16),
+            wheel_rays_need_dynamics: false,
             packed_static: None,
         }
     }
@@ -269,13 +281,12 @@ impl GridBroadphase {
             let proxy = *axis_sweep.proxy(proxy_idx);
             cell_grid.update_cells_static(&proxy, col_obj, proxy_idx);
         } else {
-            let old_idx = axis_sweep.proxy(proxy_idx).cell_idx as usize;
             let new_indices = cell_grid.get_cell_indices(aabb.min);
             let new_idx = cell_grid.cell_indices_to_idx(new_indices);
+            let proxy = axis_sweep.proxy_mut(proxy_idx);
 
-            axis_sweep.proxy_mut(proxy_idx).cell_idx = u32::try_from(new_idx).unwrap();
-            if new_idx != old_idx {
-                let indices = axis_sweep.proxy(proxy_idx).indices;
+            if new_idx != proxy.cell_idx as usize {
+                let indices = proxy.indices;
                 cell_grid.update_cells_dynamic::<false>(
                     proxy_idx,
                     USizeVec3::new(
@@ -284,7 +295,8 @@ impl GridBroadphase {
                         indices[2] as usize,
                     ),
                 );
-                axis_sweep.proxy_mut(proxy_idx).indices = new_indices.as_uvec3().to_array();
+                proxy.cell_idx = u32::try_from(new_idx).unwrap();
+                proxy.indices = new_indices.as_uvec3().to_array();
                 cell_grid.update_cells_dynamic::<true>(proxy_idx, new_indices);
             }
         }
@@ -317,12 +329,19 @@ impl GridBroadphase {
         let new_handle_idx = self.axis_sweep.add_handle(proxy, dispatcher);
 
         if is_static {
+            if let CollisionShapes::StaticPlane(plane) = co.get_collision_shape() {
+                self.axis_sweep
+                    .cache_exact_plane_bounds(new_handle_idx, plane.exact_aabb_cache);
+            }
+
             // A new static proxy makes the packed table stale.
             self.packed_static = None;
             let proxy = *self.axis_sweep.proxy(new_handle_idx);
             self.cell_grid
                 .update_cells_static(&proxy, co, new_handle_idx);
         } else {
+            self.note_dynamic_wheel_shape(co);
+
             debug_assert!(
                 aabb.min.distance_squared(aabb.max) <= self.cell_grid.cell_size_sq,
                 "Dynamic objects must fit within a single cell - ({} > {})",
@@ -335,6 +354,13 @@ impl GridBroadphase {
         }
 
         new_handle_idx
+    }
+
+    pub(crate) fn note_dynamic_wheel_shape(&mut self, body: &RigidBody) {
+        self.wheel_rays_need_dynamics |= !matches!(
+            body.get_collision_shape(),
+            CollisionShapes::Compound(_) | CollisionShapes::Sphere(_)
+        );
     }
 
     pub(crate) fn remove_proxy(&mut self, proxy_idx: usize) {
@@ -399,40 +425,64 @@ impl GridBroadphase {
         &mut self,
         collision_objs: &[RigidBody],
         dispatcher: &mut CollisionDispatcher,
+        ball_only_ball_idx: Option<usize>,
         contact_added_callback: &mut T,
     ) {
         self.axis_sweep.process_all_overlapping_pairs(
             collision_objs,
             dispatcher,
+            ball_only_ball_idx,
             contact_added_callback,
         );
     }
 
+    /// Refresh dynamic-plane pairs using exact plane bounds.
+    pub(crate) fn reconcile_plane_pairs(
+        &mut self,
+        dynamics: impl Iterator<Item = usize>,
+        dispatcher: &mut CollisionDispatcher,
+    ) {
+        self.axis_sweep.reconcile_plane_pairs(dynamics, dispatcher);
+    }
+
     pub fn ray_test<T: BroadphaseAabbCallback>(
         &self,
-        ray_from: &[Vec3A; 4],
-        ray_to: &[Vec3A; 4],
+        rays: &QuadRayInfo<'_>,
         ray_callback: &mut T,
+        skip_wheel_shapes: bool,
     ) {
-        debug_assert!(ray_from[0].distance_squared(ray_to[0]) < self.cell_grid.cell_size_sq);
-        debug_assert!(ray_from[1].distance_squared(ray_to[1]) < self.cell_grid.cell_size_sq);
-        debug_assert!(ray_from[2].distance_squared(ray_to[2]) < self.cell_grid.cell_size_sq);
-        debug_assert!(ray_from[3].distance_squared(ray_to[3]) < self.cell_grid.cell_size_sq);
-        let ray_aabb = ray_from.iter().zip(ray_to).skip(1).fold(
-            Aabb::new(ray_from[0].min(ray_to[0]), ray_from[0].max(ray_to[0])),
-            |bounds, (from, to)| bounds.combine(&Aabb::new(from.min(*to), from.max(*to))),
+        debug_assert!(
+            rays.ray_sources
+                .iter()
+                .zip(rays.ray_targets)
+                .all(|(from, to)| { from.distance_squared(*to) < self.cell_grid.cell_size_sq })
         );
 
+        let ray_aabb = &rays.aabb;
         let handles = self.axis_sweep.handles();
+        let include_dynamics = !skip_wheel_shapes || self.wheel_rays_need_dynamics;
+
+        // Equal cells for the union corners prove that all four sources share
+        // one cell. Clamp to the grid before converting the corners because a
+        // target can lie outside it.
+        let min = self.cell_grid.min_pos;
+        let max = self.cell_grid.max_pos;
+        let min_cell = self.cell_grid.get_cell_idx(ray_aabb.min.clamp(min, max));
+        let max_cell = self.cell_grid.get_cell_idx(ray_aabb.max.clamp(min, max));
 
         // Collect one source cell per ray.
         let mut cell_idxs = [usize::MAX; 4];
         let mut num_cells = 0;
-        for from in ray_from {
-            let idx = self.cell_grid.get_cell_idx(*from);
-            if !cell_idxs[..num_cells].contains(&idx) {
-                cell_idxs[num_cells] = idx;
-                num_cells += 1;
+        if min_cell == max_cell {
+            cell_idxs[0] = min_cell;
+            num_cells = 1;
+        } else {
+            for from in rays.ray_sources {
+                let idx = self.cell_grid.get_cell_idx(*from);
+                if !cell_idxs[..num_cells].contains(&idx) {
+                    cell_idxs[num_cells] = idx;
+                    num_cells += 1;
+                }
             }
         }
 
@@ -446,11 +496,11 @@ impl GridBroadphase {
             // Dynamic candidates keep their mutable AABBs and the original
             // order after the static candidates.
             if let Some(packed) = self.packed_static.as_deref() {
-                packed.for_each_hit(&ray_aabb, |other_proxy_idx| {
+                packed.for_each_hit(ray_aabb, |other_proxy_idx| {
                     ray_callback.process(&handles[other_proxy_idx as usize]);
                 });
 
-                for &other_proxy_idx in &cell.dyn_handles {
+                for &other_proxy_idx in cell.ray_dynamics(include_dynamics) {
                     let other_proxy = &handles[other_proxy_idx];
                     if ray_aabb.intersects(&other_proxy.aabb) {
                         ray_callback.process(other_proxy);
@@ -460,7 +510,11 @@ impl GridBroadphase {
                 return;
             }
 
-            for &other_proxy_idx in cell.static_handles.iter().chain(&cell.dyn_handles) {
+            for &other_proxy_idx in cell
+                .static_handles
+                .iter()
+                .chain(cell.ray_dynamics(include_dynamics))
+            {
                 let other_proxy = &handles[other_proxy_idx];
                 if ray_aabb.intersects(&other_proxy.aabb) {
                     ray_callback.process(other_proxy);
@@ -477,7 +531,11 @@ impl GridBroadphase {
         let use_seen_bitset = handles.len() <= SEEN_WORDS * u64::BITS as usize;
         for (i, &cell_idx) in cell_idxs[..num_cells].iter().enumerate() {
             let cell = &self.cell_grid.cells[cell_idx];
-            'cells: for &other_proxy_idx in cell.static_handles.iter().chain(&cell.dyn_handles) {
+            'cells: for &other_proxy_idx in cell
+                .static_handles
+                .iter()
+                .chain(cell.ray_dynamics(include_dynamics))
+            {
                 if use_seen_bitset {
                     let word = other_proxy_idx / u64::BITS as usize;
                     let bit = 1u64 << (other_proxy_idx % u64::BITS as usize);
@@ -489,7 +547,9 @@ impl GridBroadphase {
                     for &prev_idx in &cell_idxs[..i] {
                         let prev = &self.cell_grid.cells[prev_idx];
                         if prev.static_handles.contains(&other_proxy_idx)
-                            || prev.dyn_handles.contains(&other_proxy_idx)
+                            || prev
+                                .ray_dynamics(include_dynamics)
+                                .contains(&other_proxy_idx)
                         {
                             continue 'cells;
                         }

@@ -39,7 +39,7 @@ class PPOConfig:
     batchSize: int = 50_000  # samples per optimizer step (the effective gradient batch)
     miniBatchSize: int = 0  # 0 = batchSize. Per-forward/backward micro-batch, grads accumulate to batchSize; lower it for VRAM
 
-    maxEpisodeDuration: float = 120  # Seconds
+    maxEpisodeDuration: float = 300  # Seconds
 
     # Always pick the most likely action, good for watching, horrible for learning
     deterministic: bool = False
@@ -48,7 +48,10 @@ class PPOConfig:
     critic: ModelConfig = field(default_factory=ModelConfig)
     sharedHead: ModelConfig = field(default_factory=lambda: ModelConfig([256]))  # Empty layerSizes = no shared head
 
-    attention: bool = False  # Needs sim.AttentionObs() and sharedHead.layerSizes = []
+    # Needs an attention obs builder (sim.AttentionObs() or EnvixityOBSPadded(attention=True)).
+    # sharedHead.layerSizes = []: policy and critic each have their own encoder.
+    # Non-empty: one encoder feeds the shared layers, which feed both
+    attention: bool = False
     attentionBlocks: int = 2
     attentionHeads: int = 4
     attentionSize: int = 128
@@ -173,7 +176,7 @@ class AttentionBlock(nn.Module):
     def __init__(self, size, numHeads, activation):
         super().__init__()
         self.numHeads = numHeads
-        self.queryNorm, self.tokenNorm, self.ffNorm = nn.LayerNorm(size), nn.LayerNorm(size), nn.LayerNorm(size)
+        self.queryNorm, self.tokenNorm, self.ffNorm = HalfLayerNorm(size), HalfLayerNorm(size), HalfLayerNorm(size)
         self.query = nn.Linear(size, size)
         self.keyValue = nn.Linear(size, size * 2)
         self.out = nn.Linear(size, size)
@@ -185,7 +188,7 @@ class AttentionBlock(nn.Module):
             nn.init.zeros_(layer.bias)
 
     def forward(self, x, tokens, empty):
-        # PyTorch kernels were 4x slower, so here's it written out
+        # PyTorch kernels are slower here (SDPA: 1.5x on fwd+bwd), so it's written out
         q = self.query(self.queryNorm(x)).unflatten(-1, (self.numHeads, -1))
         k, v = self.keyValue(self.tokenNorm(tokens)).unflatten(-1, (2, self.numHeads, -1)).unbind(2)
         scores = torch.einsum("bhd,bnhd->bhn", q, k) / math.sqrt(q.shape[-1])
@@ -203,7 +206,7 @@ class AttentionEncoder(nn.Module):
         self.queryEmbed = nn.Sequential(nn.Linear(querySize, size), activations[activation](), nn.Linear(size, size))
         self.tokenEmbed = nn.Sequential(nn.Linear(tokenSize, size), activations[activation](), nn.Linear(size, size))
         self.blocks = nn.ModuleList(AttentionBlock(size, numHeads, activation) for _ in range(numBlocks))
-        self.norm = nn.LayerNorm(size)
+        self.norm = HalfLayerNorm(size)
 
     def forward(self, obs):
         tokens = obs[:, self.querySize:].unflatten(1, (-1, self.tokenSize))
@@ -336,22 +339,22 @@ class PPO:
         assert cfg.batchSize % cfg.miniBatchSize == 0, "batchSize must be a multiple of miniBatchSize"
 
         self.models = {}
-        headSize = obsSize
-        if cfg.sharedHead.layerSizes:
-            self.models["sharedHead"] = makeModel(obsSize, cfg.sharedHead)
-            headSize = cfg.sharedHead.layerSizes[-1]
+        assert cfg.attention == bool(querySize), "attention = True needs an attention obs builder (AttentionObs or EnvixityOBSPadded(attention=True)) and vice versa"
+        # Layers on the raw obs, behind their own encoder in attention models
+        def makeTrunk(modelCfg, numOutputs=None):
+            if not cfg.attention:
+                return makeModel(obsSize, modelCfg, numOutputs)
+            encoder = AttentionEncoder(
+                querySize, tokenSize, cfg.attentionSize, cfg.attentionHeads, cfg.attentionBlocks, modelCfg.activation)
+            return nn.Sequential(encoder, *makeModel(cfg.attentionSize, modelCfg, numOutputs))
 
-        assert cfg.attention == bool(querySize), "sim.AttentionObs() and attention = True only work together"
-        if cfg.attention:
-            assert not cfg.sharedHead.layerSizes, "Attention has no shared head, set sharedHead.layerSizes = []"
-            for name, numOutputs in (("policy", numActions), ("critic", 1)):
-                modelCfg = getattr(cfg, name)
-                encoder = AttentionEncoder(
-                    querySize, tokenSize, cfg.attentionSize, cfg.attentionHeads, cfg.attentionBlocks, modelCfg.activation)
-                self.models[name] = nn.Sequential(encoder, *makeModel(cfg.attentionSize, modelCfg, numOutputs))
-        else:
-            self.models["policy"] = makeModel(headSize, cfg.policy, numActions)
-            self.models["critic"] = makeModel(headSize, cfg.critic, 1)
+        shared = cfg.sharedHead.layerSizes
+        if shared:
+            self.models["sharedHead"] = makeTrunk(cfg.sharedHead)
+        for name, numOutputs in (("policy", numActions), ("critic", 1)):
+            modelCfg = getattr(cfg, name)
+            self.models[name] = (makeModel(shared[-1], modelCfg, numOutputs) if shared
+                                 else makeTrunk(modelCfg, numOutputs))
 
         for model in self.models.values():
             model.to(device)
@@ -403,8 +406,8 @@ class PPO:
     def muonLayerRoles(self, name, model):
         linears = [m for m in model.modules() if isinstance(m, nn.Linear)]
         outputLayer = linears[-1] if name in ("policy", "critic") else None
-        if self.cfg.attention:
-            encoder = model[0]
+        encoder = model[0]
+        if isinstance(encoder, AttentionEncoder):
             for block in encoder.blocks:
                 block.keyValue.weight._muonSplit = 2
             return [encoder.queryEmbed[0], encoder.tokenEmbed[0]], outputLayer
@@ -726,9 +729,15 @@ def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersion
             f"({state['numActions']} actions vs {numActions})")
 
     att = state.get("attention")
+    savedEnv = state.get("envVersions")
+    # A flat EnvixityObsPadded model can play/teach in an EnvixityObsPadded(attention=True)
+    # env: distill's makeEnvixityAttnGather rebuilds its obs from the env's
+    flatInAttnEnv = (att is None and obsQuerySize > 0 and envVersions is not None and savedEnv is not None
+                     and str(savedEnv.get("obs")) == "envixityobspadded:1"
+                     and str(envVersions.get("obs")).startswith("envixityattn:"))
     # Attention presence is checked against the env; the PPO further down is built
     # with the save's own query/token sizes, which the check below just proved equal
-    if (att is not None) != (obsQuerySize > 0):
+    if (att is not None) != (obsQuerySize > 0) and not flatInAttnEnv:
         kind = "an attention" if att is not None else "a flat"
         raise RuntimeError(
             f"{label} \"{path}\" uses {kind} obs layout, but the env "
@@ -741,14 +750,13 @@ def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersion
     # envVersions: the obs builder version + action table hash of the env the model
     # trained in. Older saves predate it, so a missing entry downgrades to a warning
     # (the size checks above are all that's left to catch a mismatch for those)
-    savedEnv = state.get("envVersions")
     # AdvancedObs and EnvixityObsPadded saves can play/teach in each other's envs:
     # distill's obs adapters convert the env obs (the obs version differs, the action table must not)
     def obsKind(v):
         v = str(v)
         return "adv" if v.startswith("advancedobs:") else "env" if v.startswith("envixityobspadded:") else None
     if (envVersions is not None and savedEnv is not None and savedEnv != envVersions
-            and {obsKind(savedEnv.get("obs")), obsKind(envVersions.get("obs"))} == {"adv", "env"}):
+            and (flatInAttnEnv or {obsKind(savedEnv.get("obs")), obsKind(envVersions.get("obs"))} == {"adv", "env"})):
         savedEnv = dict(savedEnv, obs=envVersions["obs"])
     if envVersions is not None and savedEnv is not None and savedEnv != envVersions:
         raise RuntimeError(
@@ -763,7 +771,7 @@ def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersion
     cfg = PPOConfig()
     cfg.policy = ModelConfig(**state["configs"]["policy"])
     cfg.critic = ModelConfig(**state["configs"]["critic"])
-    # No shared head entry in the save = attention model (or none configured)
+    # No shared head entry in the save = none configured
     cfg.sharedHead = ModelConfig(**state["configs"].get("sharedHead", {"layerSizes": []}))
     querySize = tokenSize = 0
     if att is not None:

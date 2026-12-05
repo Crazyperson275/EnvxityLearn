@@ -5,8 +5,7 @@ use crate::bullet::{
     collision::narrowphase::{
         manifold_point::ManifoldPoint, persistent_manifold::PersistentManifold,
     },
-    dynamics::rigid_body::{ActivationState, CollisionFlags, RigidBody},
-    linear_math::{integrate_trans, integrate_trans_no_rot},
+    dynamics::rigid_body::{ActivationState, RigidBody},
 };
 
 /// Hold one flagged sample for the per-body accumulator.
@@ -163,6 +162,15 @@ impl SeqImpulseConstraintSolver {
         active_manifold_idcs: &mut Vec<usize>,
         time_step: f32,
     ) {
+        if active_manifold_idcs.is_empty() {
+            for &idx in non_static_bodies {
+                let body = &mut collision_objs[idx];
+                body.companion_id = None;
+                Self::finish_unconstrained_body(body);
+            }
+            return;
+        }
+
         self.solve_group_setup(
             collision_objs,
             non_static_bodies,
@@ -172,6 +180,22 @@ impl SeqImpulseConstraintSolver {
         );
         self.solve_group_iterations();
         self.solve_group_finish(collision_objs, time_step);
+
+        for &idx in non_static_bodies {
+            let body = &mut collision_objs[idx];
+            if body.companion_id.is_none() {
+                Self::finish_unconstrained_body(body);
+            }
+        }
+    }
+
+    /// Apply the same write-back as a solver body with zero constraint delta.
+    fn finish_unconstrained_body(body: &mut RigidBody) {
+        if body.is_active() {
+            debug_assert_ne!(body.inv_mass, 0.0);
+            body.set_lin_vel((body.lin_vel + Vec3A::ZERO) + body.accum_lin_vel);
+            body.set_ang_vel((body.ang_vel + Vec3A::ZERO) + body.accum_ang_vel);
+        }
     }
 
     fn solve_group_setup(
@@ -182,8 +206,14 @@ impl SeqImpulseConstraintSolver {
         active_manifold_idcs: &mut Vec<usize>,
         time_step: f32,
     ) {
-        self.setup_solver_bodies(collision_objs, non_static_bodies);
+        self.fixed_body_id = None;
         self.tmp_special_accumulators.clear();
+
+        // Build solver bodies only for active manifolds. Constraint order
+        // still comes from the manifold list, not the body-pool indices.
+        for &idx in non_static_bodies {
+            collision_objs[idx].companion_id = None;
+        }
 
         for &manifold_idx in active_manifold_idcs.iter() {
             let manifold = &mut manifolds[manifold_idx];
@@ -194,7 +224,6 @@ impl SeqImpulseConstraintSolver {
             let [body0, body1] = unsafe {
                 collision_objs.get_disjoint_unchecked_mut([manifold.body0_idx, manifold.body1_idx])
             };
-
             let solver_body_id_a = self.get_or_init_solver_body(body0);
             let solver_body_id_b = self.get_or_init_solver_body(body1);
 
@@ -309,39 +338,10 @@ impl SeqImpulseConstraintSolver {
         }
     }
 
-    fn setup_solver_bodies(
-        &mut self,
-        collision_objs: &mut [RigidBody],
-        non_static_bodies: &[usize],
-    ) {
-        self.fixed_body_id = None;
-
-        self.tmp_solver_body_pool
-            .reserve(non_static_bodies.len() + 1);
-        self.tmp_solver_contact_constraint_pool
-            .reserve(non_static_bodies.len() * 2);
-        self.tmp_solver_contact_friction_constraint_pool
-            .reserve(non_static_bodies.len() * 2);
-
-        for &rb_idx in non_static_bodies {
-            let rb = &mut collision_objs[rb_idx];
-            rb.companion_id = None;
-            debug_assert_ne!(rb.inv_mass, 0.0);
-
-            if !rb.is_active() {
-                continue;
-            }
-
-            let solver_body_id = self.tmp_solver_body_pool.len();
-            rb.companion_id = Some(solver_body_id);
-
-            self.tmp_solver_body_pool.push(SolverBody::new(rb));
-        }
-    }
-
     /// Emit one synthetic row plus its friction row per dynamic body.
-    /// Use plain means. Normalize the mean normal. Use a radial lever.
-    /// Use distance `0.0` from the evidence-backed template. Keep first-seen order.
+    /// A single sample keeps the summed normal and lever length. More samples
+    /// use the normalized sum and the mean lever length. Use a radial lever and
+    /// distance `0.0`. Keep first-seen order.
     fn emit_special_synthetics(&mut self, collision_objs: &[RigidBody], time_step: f32) {
         let num_bodies = self.tmp_special_accumulators.len();
         for i in 0..num_bodies {
@@ -358,10 +358,24 @@ impl SeqImpulseConstraintSolver {
     ) {
         debug_assert!(acc.count > 0);
         let num_samples = acc.count as f32;
-        let mean_normal = (acc.total_normal / num_samples).normalize_or_zero();
-        let mean_lever_len = acc.total_lever_len / num_samples;
-        let mean_friction = acc.total_friction / num_samples;
-        let mean_restitution = acc.total_restitution / num_samples;
+        let inv_count = 1.0 / num_samples;
+        // A single contact keeps the raw summed normal and lever length. Two or
+        // more contacts use the normalized sum and the mean lever length.
+        let mut normal = acc.total_normal;
+        let mut synthetic_distance = acc.total_lever_len;
+        if acc.count > 1 {
+            let l2 = normal.length_squared();
+            normal = if l2 >= f32::EPSILON * f32::EPSILON {
+                normal * (1.0 / l2.sqrt())
+            } else {
+                Vec3A::X
+            };
+            synthetic_distance *= inv_count;
+        }
+        let mean_normal = normal;
+        let mean_lever_len = synthetic_distance;
+        let mean_friction = inv_count * acc.total_friction;
+        let mean_restitution = inv_count * acc.total_restitution;
 
         let body = &collision_objs[acc.obj_idx];
         let solver_body_id_a = body.companion_id.unwrap();
@@ -461,24 +475,12 @@ impl SeqImpulseConstraintSolver {
             return;
         }
 
-        let row_count = self.tmp_solver_contact_constraint_pool.len();
-        self.tmp_split_should_run.clear();
-        self.tmp_split_should_run.resize(row_count, true);
-        let mut remaining = row_count;
-
+        // Keep every split row active for each iteration. Retiring a row early
+        // can miss a later change from another row on a shared body. Stop only
+        // when an iteration applies no impulse.
         for _ in 0..contact_solver_info::NUM_ITERATIONS {
-            if remaining == 0 {
-                break;
-            }
-            for (i, contact) in self
-                .tmp_solver_contact_constraint_pool
-                .iter_mut()
-                .enumerate()
-            {
-                if !self.tmp_split_should_run[i] {
-                    continue;
-                }
-
+            let mut changed = false;
+            for contact in &mut self.tmp_solver_contact_constraint_pool {
                 debug_assert_ne!(contact.solver_body_id_a, contact.solver_body_id_b);
                 let [body_a, body_b] = unsafe {
                     self.tmp_solver_body_pool.get_disjoint_unchecked_mut([
@@ -488,10 +490,10 @@ impl SeqImpulseConstraintSolver {
                 };
 
                 let residual = contact.resolve_split_penetration_impulse(body_a, body_b);
-                if residual * residual == 0.0 {
-                    self.tmp_split_should_run[i] = false;
-                    remaining -= 1;
-                }
+                changed |= residual != 0.0;
+            }
+            if !changed {
+                break;
             }
         }
     }
@@ -596,24 +598,12 @@ impl SeqImpulseConstraintSolver {
             solver.ang_vel += solver.delta_ang_vel;
 
             if solver.push_vel.length_squared() != 0.0 || solver.turn_vel.length_squared() != 0.0 {
-                let mut world_trans = *body.get_world_trans();
-                let mut world_rot = body.get_world_rot();
-                if body.collision_flags & CollisionFlags::NoAngularMotion != 0 {
-                    integrate_trans_no_rot(
-                        &mut world_trans.translation,
-                        solver.push_vel,
-                        time_step,
-                    );
-                } else {
-                    integrate_trans(
-                        &mut world_trans,
-                        &mut world_rot,
-                        solver.push_vel,
-                        solver.turn_vel * contact_solver_info::SPLIT_IMPULSE_TURN_ERP,
-                        time_step,
-                    );
-                }
-
+                let (world_trans, world_rot) = body.integrate_motion(
+                    solver.push_vel,
+                    solver.turn_vel * contact_solver_info::SPLIT_IMPULSE_TURN_ERP,
+                    time_step,
+                    body.applies_split_turn(),
+                );
                 body.set_world_trans_and_rot(world_trans, world_rot);
             }
 
@@ -622,7 +612,7 @@ impl SeqImpulseConstraintSolver {
             let was_sleeping = body.activation_state() == ActivationState::Sleeping;
             body.set_lin_vel(lin_vel);
             body.set_ang_vel(ang_vel);
-            if was_sleeping && (lin_vel != glam::Vec3A::ZERO || ang_vel != glam::Vec3A::ZERO) {
+            if was_sleeping && (lin_vel != Vec3A::ZERO || ang_vel != Vec3A::ZERO) {
                 body.set_activation_state(ActivationState::WantsDeactivation);
                 body.deactivation_time = 0.0;
             }

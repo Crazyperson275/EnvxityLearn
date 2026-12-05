@@ -125,9 +125,10 @@ impl BodyInfo {
 /// activation state, the deactivation timer, or the interpolation translation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyState {
-    /// World-space inverse inertia tensor.
+    /// World-space inverse inertia tensor in native physics units.
     ///
-    /// [`Mat3A`] stores columns. Use [`Mat3A::from_rows`] for row-major input.
+    /// Each row maps world torque to one component of angular acceleration.
+    /// Use [`Mat3A::from_rows`] for row-major input.
     pub inv_inertia_tensor_world: Mat3A,
     /// Rotation basis of the interpolation transform. This value has no unit.
     ///
@@ -169,7 +170,7 @@ pub struct ContactPoint {
     pub applied_impulse: f32,
     /// True when the arena marked this contact for special solver treatment.
     ///
-    /// The arena sets this flag for a ball contact with static world geometry.
+    /// The arena sets this flag for a spherical ball contact with static world geometry.
     pub is_special: bool,
 }
 
@@ -401,7 +402,7 @@ impl Arena {
             .ok_or(StateError::UnknownBody { body: index })?;
 
         Ok(BodyState {
-            inv_inertia_tensor_world: rigid_body.inv_inertia_tensor_world,
+            inv_inertia_tensor_world: rigid_body.inv_inertia_tensor_world.transpose(),
             interp_world_basis: rigid_body.interp_world_trans.matrix3,
             linear_sleeping_threshold: rigid_body.linear_sleeping_threshold,
             angular_sleeping_threshold: rigid_body.angular_sleeping_threshold,
@@ -436,7 +437,8 @@ impl Arena {
             .get_mut(index)
             .ok_or(StateError::UnknownBody { body: index })?;
 
-        rigid_body.inv_inertia_tensor_world = state.inv_inertia_tensor_world;
+        // Store the response rows as columns for the solver's ordered dot products.
+        rigid_body.inv_inertia_tensor_world = state.inv_inertia_tensor_world.transpose();
         rigid_body.interp_world_trans.matrix3 = state.interp_world_basis;
         rigid_body.linear_sleeping_threshold = state.linear_sleeping_threshold;
         rigid_body.angular_sleeping_threshold = state.angular_sleeping_threshold;

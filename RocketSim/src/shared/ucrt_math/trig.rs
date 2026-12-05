@@ -3,9 +3,10 @@
 //! The core functions use a fixed argument reduction and `f64` polynomials.
 //! The wrapper functions fall back to the platform sine or cosine outside the
 //! core range.
-//
-// Ported from the scalar helpers in `include/rocketgpu/detail/math.hpp` (MIT
-// License). Keep every operation in the same order.
+//!
+//! Keep the operation order to preserve the rounding of the scalar functions.
+//! The helpers are always inlined so a caller with FMA enabled lowers the
+//! `mul_add` calls to hardware instructions.
 
 use super::{bits::abs_bits, common::ONE_SIXTH};
 
@@ -33,9 +34,13 @@ const PIO2_HI: f64 = f64::from_bits(0x3ff921fb54400000); // 0x1.921fb54400000p+0
 const PIO2_LO: f64 = f64::from_bits(0x3dd0b4611a626331); // 0x1.0b4611a626331p-34
 
 /// Evaluates the sine polynomial at `r`. Uses one fused multiply-add per step.
-#[inline]
+#[inline(always)]
 fn sin_poly(r: f64) -> f64 {
-    let r2 = r * r;
+    sin_poly_squared(r, r * r)
+}
+
+#[inline(always)]
+fn sin_poly_squared(r: f64, r2: f64) -> f64 {
     let p = r2.mul_add(SIN_C1, SIN_C2);
     let p = p.mul_add(r2, SIN_C3);
     let p = p.mul_add(r2, SIN_C4);
@@ -43,9 +48,13 @@ fn sin_poly(r: f64) -> f64 {
 }
 
 /// Evaluates the cosine polynomial at `r`. Uses one fused multiply-add per step.
-#[inline]
+#[inline(always)]
 fn cos_poly(r: f64) -> f64 {
-    let r2 = r * r;
+    cos_poly_squared(r * r)
+}
+
+#[inline(always)]
+fn cos_poly_squared(r2: f64) -> f64 {
     let base = 1.0 - r2 * 0.5;
     let p = r2.mul_add(COS_C1, COS_C2);
     let p = p.mul_add(r2, COS_C3);
@@ -53,12 +62,36 @@ fn cos_poly(r: f64) -> f64 {
     p.mul_add(r2 * r2, base)
 }
 
+/// Return sine and cosine together for an input in `[-pi/4, pi/4]`.
+#[inline(always)]
+pub(crate) fn reduced_sin_cosf(x: f32) -> (f32, f32) {
+    let ax = abs_bits(x);
+    if ax < 0x3900_0000 {
+        return (x, 1.0);
+    }
+
+    let d = f64::from(x);
+    let squared = d * d;
+    if ax < 0x3c00_0000 {
+        // The square of an f32 is exact in f64. The cosine needs only one
+        // rounding step, as in the fused scalar form.
+        let sin = (-(squared * d)).mul_add(ONE_SIXTH, d);
+        let cos = 1.0 - squared * 0.5;
+        (sin as f32, cos as f32)
+    } else {
+        (
+            sin_poly_squared(d, squared) as f32,
+            cos_poly_squared(squared) as f32,
+        )
+    }
+}
+
 /// Reduces `a` by multiples of pi/2.
 ///
 /// Writes the quadrant of `a` to `quadrant` and returns the remainder in
 /// `[-pi/4, pi/4]`. The supported input range keeps the quotient inside
 /// `i32`.
-#[inline]
+#[inline(always)]
 fn reduce(a: f64, quadrant: &mut i32) -> f64 {
     let n = a.mul_add(INV_PIO2, 0.5) as i32;
     let nd = f64::from(n);
@@ -75,7 +108,7 @@ fn reduce(a: f64, quadrant: &mut i32) -> f64 {
 ///
 /// Inputs at or above the limit are outside the supported range. Use
 /// [`sinf`] for those inputs.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn ucrt_sinf(x: f32) -> f32 {
     let ax = abs_bits(x);
@@ -108,7 +141,7 @@ pub(crate) fn ucrt_sinf(x: f32) -> f32 {
 ///
 /// Inputs at or above the limit are outside the supported range. Use
 /// [`cosf`] for those inputs.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn ucrt_cosf(x: f32) -> f32 {
     let ax = abs_bits(x);
@@ -137,7 +170,7 @@ pub(crate) fn ucrt_cosf(x: f32) -> f32 {
 /// Magnitudes below `UCRT_SINF_LIMIT` use [`ucrt_sinf`]. Larger magnitudes call
 /// [`f32::sin`]. The fallback can differ from a platform C `sinf` in the last
 /// bits. Exact output bits outside the core range depend on the platform.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn sinf(x: f32) -> f32 {
     if abs_bits(x) < UCRT_SINF_LIMIT {
@@ -152,7 +185,7 @@ pub(crate) fn sinf(x: f32) -> f32 {
 /// Magnitudes below `UCRT_COSF_LIMIT` use [`ucrt_cosf`]. Larger magnitudes call
 /// [`f32::cos`]. The fallback can differ from a platform C `cosf` in the last
 /// bits. Exact output bits outside the core range depend on the platform.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn cosf(x: f32) -> f32 {
     if abs_bits(x) < UCRT_COSF_LIMIT {

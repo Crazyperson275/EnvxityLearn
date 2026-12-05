@@ -1,9 +1,9 @@
 use std::f32::consts::TAU;
 
-use glam::{Affine3A, Vec2, Vec3A};
+use glam::{Affine3A, Mat3A, Vec2, Vec3A};
 
 use crate::{
-    BallState, Car, GameMode, MutatorConfig, Team, TileDamageState, TileStates,
+    BallRotationMode, BallState, Car, GameMode, MutatorConfig, Team, TileDamageState, TileStates,
     bullet::{
         collision::{
             broadphase::CollisionFilterGroups,
@@ -19,10 +19,16 @@ use crate::{
             },
         },
     },
-    consts::{BT_TO_UU, TICK_TIME, UU_TO_BT, dropshot, heatseeker, snowday},
+    consts::{
+        BT_TO_UU, TICK_TIME, UU_TO_BT, dropshot, heatseeker, snowday, uu_to_bt_round_trip_vec,
+    },
     get_neighbor_indices_1, get_neighbor_indices_2, get_tile_pos,
-    shared::Angle,
-    sim::{UserInfoType, consts, ue3},
+    shared::{Angle, math::powf},
+    sim::{
+        UserInfoType, consts,
+        quantize::{position_uu, velocity_uu},
+        ue3,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -30,6 +36,22 @@ pub(crate) struct Ball {
     pub state: BallState,
     pub rigid_body_idx: usize,
     pub ground_stick_applied: bool,
+    rotation_mode: BallRotationMode,
+    locked_rot_mat: Mat3A,
+}
+
+/// Engine safe-normal: keep a unit vector, reject near-zero, scale otherwise.
+#[inline]
+#[must_use]
+fn ue3_safe_normal(v: Vec3A) -> Vec3A {
+    let len_sq = v.length_squared();
+    if len_sq == 1.0 {
+        return v;
+    }
+    if len_sq < 1e-8 {
+        return Vec3A::ZERO;
+    }
+    v * (1.0 / len_sq.sqrt())
 }
 
 impl Ball {
@@ -73,6 +95,7 @@ impl Ball {
         bullet_world: &mut DiscreteDynamicsWorld,
         mutator_config: &MutatorConfig,
         no_rot: bool,
+        ball_rotation: BallRotationMode,
     ) -> Self {
         let (collision_shape, local_inertia) =
             Self::make_ball_collision_shape(game_mode, mutator_config);
@@ -95,9 +118,19 @@ impl Ball {
         body.user_idx = UserInfoType::Ball;
         body.collision_flags |= CollisionFlags::CanSleep;
         body.collision_flags |= CollisionFlags::CustomMaterialCallback;
-        if no_rot && matches!(body.get_collision_shape(), CollisionShapes::Sphere(_)) {
-            body.collision_flags |= CollisionFlags::NoAngularMotion;
+        let sphere = matches!(body.get_collision_shape(), CollisionShapes::Sphere(_));
+        if sphere {
+            if no_rot {
+                body.collision_flags |= CollisionFlags::NoAngularMotion;
+            } else if ball_rotation == BallRotationMode::Locked {
+                body.collision_flags |= CollisionFlags::LockRotation;
+            }
         }
+        let rotation_mode = if sphere && !no_rot {
+            ball_rotation
+        } else {
+            BallRotationMode::Simulated
+        };
 
         let rigid_body_idx = bullet_world.add_rigid_body(
             body,
@@ -111,6 +144,8 @@ impl Ball {
             state: BallState::DEFAULT,
             rigid_body_idx,
             ground_stick_applied: false,
+            rotation_mode,
+            locked_rot_mat: Mat3A::IDENTITY,
         }
     }
 
@@ -123,14 +158,21 @@ impl Ball {
         debug_assert_eq!(rb.world_array_idx, self.rigid_body_idx);
         debug_assert_eq!(rb.user_idx, UserInfoType::Ball);
 
+        // Report the uu value that maps back to the stored BT value, as the
+        // per-tick update does. This keeps an imported state stable.
+        let pos_bt = uu_to_bt_round_trip_vec(self.state.phys.pos);
+        let vel_bt = uu_to_bt_round_trip_vec(self.state.phys.vel);
+        self.state.phys.pos = pos_bt * BT_TO_UU;
+        self.state.phys.vel = vel_bt * BT_TO_UU;
+
         rb.set_world_trans(Affine3A {
             matrix3: self.state.phys.rot_mat,
-            translation: self.state.phys.pos * UU_TO_BT,
+            translation: pos_bt,
         });
         self.state.phys.rot_mat = rb.get_world_trans().matrix3;
         rb.interp_world_trans = *rb.get_world_trans();
 
-        rb.set_lin_vel(self.state.phys.vel * UU_TO_BT);
+        rb.set_lin_vel(vel_bt);
         rb.set_ang_vel(self.state.phys.ang_vel);
         rb.clear_accum_vels();
         rb.update_inertia_tensor();
@@ -140,13 +182,26 @@ impl Ball {
     }
 
     pub(crate) fn pre_tick_update(&mut self, rb: &mut RigidBody, game_mode: GameMode) {
+        if self.rotation_mode == BallRotationMode::Locked {
+            self.locked_rot_mat = rb.get_world_trans().matrix3;
+        }
+
         match game_mode {
             GameMode::Heatseeker => {
                 if self.state.hs_info.y_target_dir == 0 {
                     return;
                 }
 
-                let vel_angle = Angle::from(self.state.vel);
+                // A wheel can push the ball after the tick-start snap.
+                // Use the pushed velocity without snapping it again.
+                let body_vel = rb.lin_vel * BT_TO_UU;
+                let ball_vel = if body_vel == self.state.phys.vel {
+                    velocity_uu(body_vel)
+                } else {
+                    body_vel
+                };
+                let ball_pos = position_uu(self.state.phys.pos);
+                let vel_angle = Angle::from(ball_vel);
 
                 // Determine angle to goal
                 let goal_target_pos = Vec3A::new(
@@ -154,13 +209,14 @@ impl Ball {
                     heatseeker::TARGET_Y * f32::from(self.state.hs_info.y_target_dir),
                     heatseeker::TARGET_Z,
                 );
-                let angle_to_goal = Angle::from(goal_target_pos - self.state.phys.pos);
+                let angle_to_goal = Angle::from(goal_target_pos - ball_pos);
 
                 // Find difference between target angle and current angle
-                let delta_angle = angle_to_goal - vel_angle;
+                let mut delta_angle = angle_to_goal - vel_angle;
+                delta_angle.normalize_fix();
 
                 // Determine speed ratio
-                let cur_speed = self.state.phys.vel.length();
+                let cur_speed = ball_vel.length();
                 let speed_ratio = cur_speed / heatseeker::MAX_SPEED;
 
                 let mut new_angle = vel_angle;
@@ -169,10 +225,6 @@ impl Ball {
                     delta_angle.yaw * base_interp_factor * heatseeker::HORIZONTAL_BLEND;
                 new_angle.pitch +=
                     delta_angle.pitch * base_interp_factor * heatseeker::VERTICAL_BLEND;
-                new_angle.yaw = new_angle.yaw.rem_euclid(TAU);
-                new_angle.pitch = new_angle
-                    .pitch
-                    .clamp(-heatseeker::MAX_TURN_PITCH, heatseeker::MAX_TURN_PITCH);
                 new_angle.normalize_fix();
 
                 // Limit pitch
@@ -192,6 +244,9 @@ impl Ball {
                 let new_dir = new_angle.get_forward_vec();
                 let new_vel = new_dir * new_speed;
                 rb.set_lin_vel(new_vel * UU_TO_BT);
+                // Keep the steered velocity for the same-tick world bounce. The
+                // next finish overwrites it with the solved velocity.
+                self.state.phys.vel = new_vel;
 
                 self.state.hs_info.time_since_hit += consts::TICK_TIME;
             }
@@ -241,9 +296,15 @@ impl Ball {
         self.state.phys.vel = rb.lin_vel * BT_TO_UU;
         self.state.phys.ang_vel = rb.ang_vel;
 
-        let trans = *rb.get_world_trans();
+        let mut trans = *rb.get_world_trans();
         self.state.phys.pos = trans.translation * BT_TO_UU;
-        self.state.phys.rot_mat = trans.matrix3;
+        if self.rotation_mode == BallRotationMode::Locked {
+            trans.matrix3 = self.locked_rot_mat;
+            rb.set_world_trans(trans);
+            self.state.phys.rot_mat = self.locked_rot_mat;
+        } else {
+            self.state.phys.rot_mat = trans.matrix3;
+        }
         self.state.activation_state = rb.activation_state();
         self.state.deactivation_time = rb.deactivation_time;
 
@@ -257,46 +318,59 @@ impl Ball {
         mutator_config: &MutatorConfig,
         tick_count: u64,
         rb: &mut RigidBody,
+        ball_tick_start_vel: Vec3A,
     ) {
-        let car_forward = ue3::rotator_forward(car.state.phys.rot_mat.x_axis);
-        let rel_pos = self.state.phys.pos - car.state.phys.pos;
-        let rel_vel = self.state.phys.vel - car.state.phys.vel;
-
-        let rel_speed = rel_vel
-            .length()
-            .min(consts::ball::car_hit_impulse::MAX_DELTA_VEL_UU);
-
-        // Prevent repeated extra impulses
-        let can_accel = car
-            .state
-            .last_extra_hit_tick
-            .is_none_or(|last_hit_tick| last_hit_tick + 1 < tick_count);
-
-        if rel_speed > 0.0 && can_accel {
-            let extra_z_scale = game_mode == GameMode::Hoops
-                && car.state.cache.is_on_ground
-                && car.state.phys.rot_mat.z_axis.z
-                    > consts::ball::car_hit_impulse::Z_SCALE_HOOPS_NORMAL_Z_THRESH;
-            let z_scale = if extra_z_scale {
-                consts::ball::car_hit_impulse::Z_SCALE_HOOPS_GROUND
+        // An inferred prior hit blocks only the first step after the seed.
+        let can_accel = car.state.last_extra_hit_tick.is_none_or(|last_hit_tick| {
+            if car.state.cache.previous_extra_hit == Some(last_hit_tick) {
+                last_hit_tick != tick_count
             } else {
-                consts::ball::car_hit_impulse::Z_SCALE_NORMAL
-            };
+                last_hit_tick > tick_count || tick_count - last_hit_tick > 1
+            }
+        });
 
-            let mut hit_dir = (rel_pos * Vec3A::new(1.0, 1.0, z_scale)).normalize_or_zero();
-            let forward_dir_adjustment = car_forward
-                * hit_dir.dot(car_forward)
-                * const { 1.0 - consts::ball::car_hit_impulse::FORWARD_SCALE };
-            hit_dir = (hit_dir - forward_dir_adjustment).normalize_or_zero();
+        if can_accel {
+            let car_forward = ue3::rotator_forward(car.state.phys.rot_mat.x_axis);
+            let rel_pos = position_uu(self.state.phys.pos) - position_uu(car.state.phys.pos);
+            let rel_vel = ball_tick_start_vel - car.state.cache.tick_start_vel;
 
-            let added_hit_impulse = hit_dir
-                * rel_speed
-                * consts::curves::BALL_CAR_EXTRA_IMPULSE_FACTOR.get_output(rel_speed)
-                * mutator_config.ball_hit_extra_force_scale;
-            // Apply the extra impulse after contact solving.
-            rb.add_impulse(Impulse::Linear(added_hit_impulse * UU_TO_BT), false, false);
+            let rel_speed = rel_vel
+                .length()
+                .min(consts::ball::car_hit_impulse::MAX_DELTA_VEL_UU);
 
-            car.state.last_extra_hit_tick = Some(tick_count);
+            if rel_speed > 0.0 {
+                let extra_z_scale = game_mode == GameMode::Hoops
+                    && car.state.cache.is_on_ground
+                    && car.state.phys.rot_mat.z_axis.z
+                        > consts::ball::car_hit_impulse::Z_SCALE_HOOPS_NORMAL_Z_THRESH;
+                let z_scale = if extra_z_scale {
+                    consts::ball::car_hit_impulse::Z_SCALE_HOOPS_GROUND
+                } else {
+                    consts::ball::car_hit_impulse::Z_SCALE_NORMAL
+                };
+
+                // Match the engine safe-normal steps: normalize the relative
+                // position, scale Z, normalize again, then normalize the forward
+                // adjustment result.
+                let mut hit_dir = ue3_safe_normal(rel_pos);
+                hit_dir.z *= z_scale;
+                let mut hit_dir = ue3_safe_normal(hit_dir);
+                let forward_dir_adjustment = car_forward
+                    * hit_dir.dot(car_forward)
+                    * const { 1.0 - consts::ball::car_hit_impulse::FORWARD_SCALE };
+                hit_dir = ue3_safe_normal(hit_dir - forward_dir_adjustment);
+
+                let added_hit_impulse = hit_dir
+                    * rel_speed
+                    * consts::curves::BALL_CAR_EXTRA_IMPULSE_FACTOR.get_output(rel_speed)
+                    * mutator_config.ball_hit_extra_force_scale;
+                // Convert the velocity change to a massed impulse before applying it.
+                let impulse = (added_hit_impulse * UU_TO_BT) * rb.get_mass();
+                rb.add_impulse(Impulse::Linear(impulse), true, false);
+
+                car.state.last_extra_hit_tick = Some(tick_count);
+                car.state.cache.previous_extra_hit = None;
+            }
         }
 
         match game_mode {
@@ -351,7 +425,9 @@ impl Ball {
 
                 let y_target_dir = f32::from(self.state.hs_info.y_target_dir);
                 let rel_normal_y = normal.y * y_target_dir;
-                let rel_y = self.state.phys.pos.y * y_target_dir;
+                // The per-tick solver sees the tick-start quantized center.
+                let ball_pos = position_uu(self.state.phys.pos);
+                let rel_y = ball_pos.y * y_target_dir;
                 if rel_normal_y <= -heatseeker::WALL_BOUNCE_CHANGE_Y_NORMAL
                     && rel_y >= ARENA_EXTENT.y - heatseeker::WALL_BOUNCE_CHANGE_Y_THRESH
                 {
@@ -360,19 +436,23 @@ impl Ball {
 
                     let goal_target_pos = Vec3A::new(
                         0.0,
-                        heatseeker::TARGET_Y * y_target_dir,
+                        heatseeker::TARGET_Y * f32::from(self.state.hs_info.y_target_dir),
                         heatseeker::TARGET_Z,
                     );
 
+                    // Use the damped steered velocity and the tick-start center,
+                    // as the per-tick solver does at the wall contact.
+                    let damping_scale = powf((1.0 - rb.linear_damping).max(0.0), consts::TICK_TIME);
+                    let ball_vel = self.state.phys.vel * UU_TO_BT * damping_scale * BT_TO_UU;
+
                     // Add wall bounce impulse
-                    let dir_to_goal = (goal_target_pos - self.state.phys.pos).normalize_or_zero();
+                    let dir_to_goal = (goal_target_pos - ball_pos).normalize_or_zero();
 
                     let bounce_dir = dir_to_goal * (1.0 - heatseeker::WALL_BOUNCE_UP_FRAC)
                         + Vec3A::Z * heatseeker::WALL_BOUNCE_UP_FRAC;
-                    let bounce_impulse = bounce_dir
-                        * self.state.phys.vel.length()
-                        * heatseeker::WALL_BOUNCE_FORCE_SCALE;
-                    rb.add_impulse(Impulse::Linear(bounce_impulse * UU_TO_BT), false, true);
+                    let bounce_impulse =
+                        bounce_dir * ball_vel.length() * heatseeker::WALL_BOUNCE_FORCE_SCALE;
+                    rb.add_impulse(Impulse::Linear(bounce_impulse * UU_TO_BT), false, false);
                 }
             }
             GameMode::Snowday if !self.ground_stick_applied => {
@@ -393,10 +473,6 @@ impl Ball {
         let team_idx = tile_total_index / dropshot::NUM_TILES_PER_TEAM;
         let tile_idx = tile_total_index % dropshot::NUM_TILES_PER_TEAM;
         let tile_state = tile_states.states[team_idx][tile_idx];
-        let tile_pos = get_tile_pos(
-            Team::try_from(u8::try_from(team_idx).unwrap()).unwrap(),
-            tile_idx,
-        );
 
         // No one has touched the ball yet
         if self.state.ds_info.y_target_dir == 0 {
@@ -418,6 +494,11 @@ impl Ball {
         if self.state.phys.vel.z > -dropshot::MIN_DOWNWARD_SPEED_TO_DAMAGE {
             return; // Not going fast enough downward
         }
+
+        let tile_pos = get_tile_pos(
+            Team::try_from(u8::try_from(team_idx).unwrap()).unwrap(),
+            tile_idx,
+        );
 
         if tile_pos.y.signum() != f32::from(self.state.ds_info.y_target_dir) {
             return; // Wrong side of the arena

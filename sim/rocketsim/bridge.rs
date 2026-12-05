@@ -191,7 +191,7 @@ fn car_to_rs(s: &CarState) -> RsCar {
     }
 }
 
-// Fields RocketSim 2 doesn't have keep their v3 defaults, the world contact normal has no setter
+// Fields RocketSim 2 doesn't have keep their v3 defaults
 fn car_from_rs(c: &RsCar) -> CarState {
     let mut s = CarState::DEFAULT;
     s.phys = phys_from_rs(&c.phys);
@@ -235,7 +235,7 @@ unsafe fn arena_ref<'a>(arena: *mut Arena) -> &'a mut Arena {
     unsafe { &mut *arena }
 }
 
-// Runtime switches for RocketSim 0.3.6 perf knobs, set from Python before arenas are made.
+// Runtime switches for RocketSim perf knobs, set from Python before arenas are made.
 // Mem weight: 0 = Balanced (RocketSim default), 1 = Light, 2 = Heavy. Only affects new arenas.
 static MEM_WEIGHT_MODE: AtomicU8 = AtomicU8::new(0);
 // Step scratch shared per worker thread instead of grown per arena (RocketSim's ArenaStepBuffers)
@@ -478,7 +478,7 @@ pub unsafe extern "C" fn rs_arena_get(arena: *mut Arena, cars: *mut RsCar, ball:
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_arena_set_car(arena: *mut Arena, idx: u32, car: *const RsCar) {
-    unsafe { arena_ref(arena) }.set_car_state_full(idx as usize, car_from_rs(unsafe { &*car }));
+    unsafe { arena_ref(arena) }.seed_car_state(idx as usize, car_from_rs(unsafe { &*car }));
 }
 
 #[unsafe(no_mangle)]

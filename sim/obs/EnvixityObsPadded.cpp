@@ -1,5 +1,6 @@
 #include "EnvixityObsPadded.h"
 #include "../state/StateUtil.h"
+#include "../rocketsim/BallPredTracker.h"
 
 namespace {
 	// Unit direction (3) + distance (1, scaled) of a local-frame vector
@@ -7,6 +8,29 @@ namespace {
 		float len = v.Length();
 		obs += (len > 1e-3f) ? v / len : Vec(0, 0, 0);
 		obs += len * distCoef;
+	}
+
+	// Ball speed, height, and where each goal is relative to the ball (global frame)
+	void AddBallExtras(RLGC::FList& obs, const PhysState& ball) {
+		using RLGC::AdvancedObs;
+		obs += ball.vel.Length() * AdvancedObs::VEL_COEF;
+		obs += ball.pos.z * AdvancedObs::POS_COEF;
+		AddDirDist(obs, RLGC::CommonValues::ORANGE_GOAL_CENTER - ball.pos, AdvancedObs::POS_COEF); // Attack goal
+		AddDirDist(obs, RLGC::CommonValues::BLUE_GOAL_CENTER - ball.pos, AdvancedObs::POS_COEF);   // Own goal
+	}
+
+	void AddOneHot(RLGC::FList& obs, int type) {
+		for (int i = 0; i < RLGC::EnvixityObsPadded::TOKEN_TYPE_AMOUNT; i++)
+			obs += (float)(i == type);
+	}
+
+	// Pads the token payload up to PLAYER_BLOCK, then adds its position/velocity in the self car's frame
+	void EndToken(RLGC::FList& obs, size_t tokenStart, const PhysState& phys, const PhysState& self) {
+		using RLGC::AdvancedObs;
+		size_t payloadEnd = tokenStart + RLGC::EnvixityObsPadded::TOKEN_TYPE_AMOUNT + RLGC::EnvixityObsPadded::PLAYER_BLOCK;
+		obs.insert(obs.end(), payloadEnd - obs.size(), 0.f);
+		obs += self.rotMat.Dot(phys.pos - self.pos) * AdvancedObs::POS_COEF;
+		obs += self.rotMat.Dot(phys.vel - self.vel) * AdvancedObs::VEL_COEF;
 	}
 }
 
@@ -34,6 +58,15 @@ void RLGC::EnvixityObsPadded::AddPlayerToObs(FList& obs, const Player& player, b
 	obs += phys.rotMat.Dot((CommonValues::BLUE_GOAL_CENTER - phys.pos).Normalized());
 }
 
+BallPredTracker* RLGC::EnvixityObsPadded::GetPred(const GameState& state) {
+	// Update is a no-op if another consumer (e.g. PossessionReward) already did it this step
+	BallPredTracker* pred = state.ballPred;
+	if (!pred || !state.lastArena)
+		RG_ERR_CLOSE("EnvixityObsPadded: ballPred needs the GameState's ball prediction tracker");
+	pred->UpdatePredFromArena(state.lastArena);
+	return pred;
+}
+
 RLGC::FList RLGC::EnvixityObsPadded::BuildObs(const Player& player, const GameState& state) {
 	FList obs;
 	BuildObsInto(player, state, obs);
@@ -41,6 +74,9 @@ RLGC::FList RLGC::EnvixityObsPadded::BuildObs(const Player& player, const GameSt
 }
 
 void RLGC::EnvixityObsPadded::BuildObsInto(const Player& player, const GameState& state, FList& obs) {
+	if (attention)
+		return BuildAttentionObs(player, state, obs);
+
 	obs.clear();
 
 	bool inv = player.team == Team::ORANGE;
@@ -60,11 +96,7 @@ void RLGC::EnvixityObsPadded::BuildObsInto(const Player& player, const GameState
 	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
 		obs += pads[i] ? 1.f : 1.f / (1.f + padTimers[i]);
 
-	// Ball extras (global frame): speed, height, and where each goal is relative to the ball
-	obs += ball.vel.Length() * VEL_COEF;
-	obs += ball.pos.z * POS_COEF;
-	AddDirDist(obs, CommonValues::ORANGE_GOAL_CENTER - ball.pos, POS_COEF); // Attack goal
-	AddDirDist(obs, CommonValues::BLUE_GOAL_CENTER - ball.pos, POS_COEF);   // Own goal
+	AddBallExtras(obs, ball);
 
 	size_t headerSize = obs.size();
 	AddPlayerToObs(obs, player, inv, ball);
@@ -109,4 +141,79 @@ void RLGC::EnvixityObsPadded::BuildObsInto(const Player& player, const GameState
 
 	for (auto& s : teammateSlots) obs += s;
 	for (auto& s : opponentSlots) obs += s;
+
+	if (ballPred) {
+		BallPredTracker* pred = GetPred(state);
+		auto self = InvertPhys(player, inv);
+		for (int tick : PRED_SAMPLE_TICKS) {
+			PhysState p = InvertPhys(pred->GetBallStateForTick(tick), inv);
+			obs += p.pos * POS_COEF;
+			obs += p.vel * VEL_COEF;
+			obs += self.rotMat.Dot(p.pos - self.pos) * POS_COEF;
+		}
+	}
+}
+
+void RLGC::EnvixityObsPadded::BuildAttentionObs(const Player& player, const GameState& state, FList& obs) {
+	obs.clear();
+
+	bool inv = player.team == Team::ORANGE;
+
+	auto ball = InvertPhys(state.ball, inv);
+	auto self = InvertPhys(player, inv);
+	auto& pads = state.GetBoostPads(inv);
+	auto& padTimers = state.GetBoostPadTimers(inv);
+
+	// Query
+	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
+		obs += player.prevAction[i];
+	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
+		obs += pads[i] ? 1.f : 1.f / (1.f + padTimers[i]);
+	AddPlayerToObs(obs, player, inv, ball);
+	RG_ASSERT(obs.size() == GetQuerySize());
+
+	// Ball token
+	size_t start = obs.size();
+	AddOneHot(obs, BALL);
+	obs += ball.pos * POS_COEF;
+	obs += ball.vel * VEL_COEF;
+	obs += ball.angVel * ANG_VEL_COEF;
+	AddBallExtras(obs, ball);
+	EndToken(obs, start, ball, self);
+
+	if (ballPred) {
+		BallPredTracker* pred = GetPred(state);
+		for (int tick : PRED_SAMPLE_TICKS) {
+			PhysState p = InvertPhys(pred->GetBallStateForTick(tick), inv);
+			start = obs.size();
+			AddOneHot(obs, BALLPRED);
+			obs += p.pos * POS_COEF;
+			obs += p.vel * VEL_COEF;
+			obs += (float)tick / PRED_SAMPLE_TICKS[PRED_SAMPLES - 1]; // Tokens are unordered, the time says which sample
+			EndToken(obs, start, p, self);
+		}
+	}
+
+	// Player tokens, teammates then opponents, padded with all-zero tokens
+	const int tokenSize = GetTokenSize();
+	for (int pass = 0; pass < 2; pass++) {
+		bool teammates = pass == 0;
+		int count = 0;
+		for (auto& other : state.players) {
+			if (other.carId == player.carId || (other.team == player.team) != teammates)
+				continue;
+			start = obs.size();
+			AddOneHot(obs, teammates ? TEAMMATE : OPPONENT);
+			AddPlayerToObs(obs, other, inv, ball);
+			EndToken(obs, start, InvertPhys(other, inv), self);
+			count++;
+		}
+
+		int maxCount = teammates ? maxPlayers - 1 : maxPlayers;
+		if (count > maxCount)
+			RG_ERR_CLOSE("EnvixityObsPadded: Too many " << (teammates ? "teammates" : "opponents") << " for obs, maximum is " << maxCount);
+		obs.insert(obs.end(), (size_t)(maxCount - count) * tokenSize, 0.f);
+	}
+
+	RG_ASSERT(obs.size() == GetQuerySize() + (1 + (ballPred ? PRED_SAMPLES : 0) + 2 * maxPlayers - 1) * tokenSize);
 }

@@ -1,8 +1,12 @@
 use arrayvec::ArrayVec;
+use glam::{Mat3A, Vec3A};
 
 use crate::bullet::{
-    collision::narrowphase::persistent_manifold::PersistentManifold,
-    dynamics::rigid_body::{ActivationState, RigidBody},
+    collision::{
+        narrowphase::persistent_manifold::PersistentManifold,
+        shapes::collision_shape::CollisionShapes,
+    },
+    dynamics::rigid_body::{ActivationState, CollisionFlags, RigidBody},
 };
 
 /// This limit applies only to the sort cache. Physics inputs remain unbounded.
@@ -93,6 +97,14 @@ impl SimulationIslandManager {
                 manifold_island_key(tag0, tag1)
             },
         );
+
+        // Keep dispatch order across adjacent world-space mesh contacts for
+        // the same car. Static components that share one transform are one
+        // group. Unrelated manifolds keep their island order.
+        sort_mesh_contact_runs(active_manifold_indices, |index| {
+            let manifold = &manifolds[index];
+            same_car_mesh_contact(bodies, manifold.body0_idx, manifold.body1_idx, index)
+        });
     }
 
     fn update_body_mapping(&mut self, body_count: usize, dynamic_body_indices: &[usize]) {
@@ -128,6 +140,91 @@ impl SimulationIslandManager {
             current = parent;
         }
         root
+    }
+}
+
+/// One compound-mesh contact that can join a dispatch group.
+#[derive(Clone, Copy)]
+struct MeshContact {
+    car: usize,
+    /// World translation of the static mesh body.
+    translation: Vec3A,
+    /// Ascending sort key inside one group.
+    order: usize,
+}
+
+impl MeshContact {
+    fn same_group(self, other: Self) -> bool {
+        self.car == other.car && self.translation == other.translation
+    }
+}
+
+/// Build the group data for a compound-mesh contact.
+///
+/// Returns `None` for other shape pairs. Returns `None` for a mesh body that
+/// is not static and translation-only.
+fn same_car_mesh_contact(
+    bodies: &[RigidBody],
+    body0: usize,
+    body1: usize,
+    manifold_index: usize,
+) -> Option<MeshContact> {
+    let (car, mesh) = match (
+        bodies[body0].get_collision_shape(),
+        bodies[body1].get_collision_shape(),
+    ) {
+        (CollisionShapes::Compound(_), CollisionShapes::TriangleMesh(_)) => (body0, body1),
+        (CollisionShapes::TriangleMesh(_), CollisionShapes::Compound(_)) => (body1, body0),
+        _ => return None,
+    };
+    let translation = translation_only_mesh(&bodies[mesh])?;
+    let order = if translation == Vec3A::ZERO {
+        // Keep the existing zero-translation order.
+        manifold_index
+    } else {
+        // A translated group keeps the mesh component order reversed.
+        // Use the highest mesh body index first.
+        usize::MAX - mesh
+    };
+    Some(MeshContact {
+        car,
+        translation,
+        order,
+    })
+}
+
+/// World translation of a mesh body that keeps an identity basis.
+///
+/// An `IdentityTransform` mesh also qualifies. This preserves the existing
+/// zero-translation rule and adds static components that carry a translation.
+fn translation_only_mesh(body: &RigidBody) -> Option<Vec3A> {
+    let world_trans = body.get_world_trans();
+    let identity = body.collision_flags & CollisionFlags::IdentityTransform != 0;
+    let static_translation = body.is_static_obj() && world_trans.matrix3 == Mat3A::IDENTITY;
+    (identity || static_translation).then_some(world_trans.translation)
+}
+
+fn sort_mesh_contact_runs(
+    indices: &mut [usize],
+    mut contact_for: impl FnMut(usize) -> Option<MeshContact>,
+) {
+    let mut rest = indices;
+    while let Some(&index) = rest.first() {
+        let Some(contact) = contact_for(index) else {
+            rest = &mut rest[1..];
+            continue;
+        };
+        let len = 1 + rest[1..]
+            .iter()
+            .take_while(|&&next| contact_for(next).is_some_and(|other| other.same_group(contact)))
+            .count();
+        let (run, tail) = rest.split_at_mut(len);
+        if len > 1 {
+            run.sort_unstable_by_key(|&index| {
+                contact_for(index).map_or(usize::MAX, |contact| contact.order)
+            });
+        }
+        rest = tail;
     }
 }
 

@@ -1,7 +1,7 @@
-# RocketSim v3 (ZealanL/RocketSim branch v3-rust, version 0.3.6), workspace fields filled in
+# RocketSim v3 (ZealanL/RocketSim tag v0.4.0, crate rocketsim/), workspace fields filled in
 [package]
 name = "rocketsim"
-version = "0.3.6"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Simulate Rocket League games at maximum efficiency"
@@ -24,10 +24,12 @@ rustc-hash = "2.1.2"
 serde = { version = "1", features = ["derive"], optional = true }
 
 [features]
-# Use GJK for arena triangle contacts and car/car impact-pose queries.
-box-triangle-gjk = []
-# Use engine-style scalar math and UE3 rotator conversions.
-native-math = []
+default = ["rlbot"]
+# Bot-facing observations in `rocketsim::rlbot::v5`. This feature adds no
+# dependencies and does not change the physics path. Use
+# `default-features = false` to omit the module.
+rlbot = []
+
 # Step many arenas in parallel with Rayon. This feature is off by default.
 parallel = ["dep:rayon"]
 serde = ["dep:serde", "glam/serde"]

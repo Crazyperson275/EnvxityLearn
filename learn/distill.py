@@ -110,6 +110,62 @@ ENVIXITY_PLAYER_BLOCK = ADV_PLAYER_BLOCK + ENVIXITY_PLAYER_EXTRAS
 ENVIXITY_SLOT = 1 + ENVIXITY_PLAYER_BLOCK
 ENVIXITY_HEADER_SIZE = ADV_HEADER_SIZE + ENVIXITY_BALL_EXTRAS
 
+# EnvixityObsPadded(attention=True) layout: query = prev action (8) + boost pads (34)
+# + self block (45), then tokens of [type one-hot (4)][payload (45)][self-relative (6)]:
+# ball, 5 ball pred (":2" only), (maxPlayers-1) teammates, maxPlayers opponents, unshuffled.
+# Keep in sync with EnvixityObsPadded::GetQuerySize/GetTokenSize/TokenType
+ENVIXITY_ATTN_PREFIX = "envixityattn:"
+ATTN_QUERY = 8 + 34 + ENVIXITY_PLAYER_BLOCK
+ATTN_TYPES = 4  # BALL, BALLPRED, TEAMMATE, OPPONENT
+ATTN_TOKEN = ATTN_TYPES + ENVIXITY_PLAYER_BLOCK + 6
+ATTN_PRED_TOKENS = 5
+
+
+# Gathers an envixityobspadded:1 model's flat obs out of an attention env's obs: every
+# flat field is in it (the ball token holds the header and ball extras, a player
+# token's type one-hot doubles as the present flag). Same maxPlayers only
+def makeEnvixityAttnGather(studentObsSize, teacherObsSize, studentObsVersion, context="Distillation"):
+	numPred = ATTN_PRED_TOKENS if not studentObsVersion.endswith(":1") else 0
+	numTokens, rem = divmod(studentObsSize - ATTN_QUERY, ATTN_TOKEN)
+	numPlayerTokens = numTokens - 1 - numPred
+	if rem or numPlayerTokens <= 0 or numPlayerTokens % 2 == 0:
+		raise RuntimeError(f"{context}: obs size {studentObsSize} doesn't match the {studentObsVersion} layout")
+	maxPlayers = (numPlayerTokens + 1) // 2
+	flatSize = ENVIXITY_HEADER_SIZE + ENVIXITY_PLAYER_BLOCK + (2 * maxPlayers - 1) * ENVIXITY_SLOT
+	if teacherObsSize != flatSize:
+		raise RuntimeError(
+			f"{context}: can't feed a {teacherObsSize}-dim flat model from the {studentObsVersion} env: "
+			f"only an EnvixityObsPadded model with the same maxPlayers ({maxPlayers}, {flatSize} dims) is supported")
+
+	def tok(t, a, b):
+		base = ATTN_QUERY + t * ATTN_TOKEN
+		return list(range(base + a, base + b))
+
+	payload = (ATTN_TYPES, ATTN_TYPES + ENVIXITY_PLAYER_BLOCK)
+	idx = tok(0, ATTN_TYPES, ATTN_TYPES + 9) + list(range(0, 42))  # Ball pos/vel/angVel, prev action + pads
+	idx += tok(0, ATTN_TYPES + 9, ATTN_TYPES + 9 + ENVIXITY_BALL_EXTRAS) + list(range(42, ATTN_QUERY))  # Ball extras, self
+	t = 1 + numPred
+	for count, flagType in ((maxPlayers - 1, 2), (maxPlayers, 3)):  # TEAMMATE, OPPONENT
+		for _ in range(count):
+			idx += tok(t, flagType, flagType + 1) + tok(t, *payload)
+			t += 1
+	assert len(idx) == flatSize
+	idxNumpy = np.array(idx)
+	idxTorch = {}
+
+	class AttnGather:
+		def projectTorch(self, obs):
+			if obs.device not in idxTorch:
+				idxTorch[obs.device] = torch.from_numpy(idxNumpy).to(obs.device)
+			return obs[:, idxTorch[obs.device]]
+
+		def projectNumpy(self, obs):
+			return obs[:, idxNumpy]
+
+	print(f"{context}: gathering the model's {teacherObsSize}-dim flat EnvixityObsPadded obs "
+		  f"from the {studentObsSize}-dim {studentObsVersion} obs")
+	return AttnGather()
+
 
 # Projects an EnvixityObsPadded student onto an AdvancedObs teacher's obs (any team
 # size up to what the game has: the teacher gets the header, the self block, and the
@@ -187,7 +243,13 @@ def makeObsAdapter(studentObsSize, playersPerGame, teacherObsSize, context="Dist
 	if studentObsSize == teacherObsSize:
 		return None
 
+	if studentObsVersion is not None and studentObsVersion.startswith(ENVIXITY_ATTN_PREFIX):
+		return makeEnvixityAttnGather(studentObsSize, teacherObsSize, studentObsVersion, context)
+
 	if studentObsVersion is not None and studentObsVersion.startswith(ENVIXITY_OBS_PREFIX):
+		# shortcut: flat :2 (ballPred tail) has no adapters, add the 45-float tail handling if flat ballPred is ever trained
+		if not studentObsVersion.endswith(":1"):
+			raise RuntimeError(f"{context}: no obs projection for a flat {studentObsVersion} env (ballPred is attention-only for adapters)")
 		return makeEnvixityAdapter(studentObsSize, playersPerGame, teacherObsSize, context)
 
 	# AdvancedObs env, EnvixityObsPadded model (bigger obs): rebuild its obs from ours

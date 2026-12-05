@@ -1,10 +1,13 @@
-use glam::{Affine3A, Mat3A};
+use glam::{Affine3A, Mat3A, Vec3A};
 
 use super::collision_obj_wrapper::RigidBodyWrapper;
 use crate::bullet::{
     collision::{
         narrowphase::persistent_manifold::{ContactAddedCallback, PersistentManifold},
-        shapes::static_plane_shape::StaticPlaneShape,
+        shapes::{
+            collision_shape::CollisionShapes,
+            static_plane_shape::{PlaneContactFrame, StaticPlaneShape},
+        },
     },
     dynamics::rigid_body::RigidBody,
 };
@@ -17,6 +20,7 @@ pub fn process_collision<T: ContactAddedCallback>(
     out: &mut Option<PersistentManifold>,
 ) {
     debug_assert!(out.is_none());
+
     let convex_aabb = convex_obj.get_aabb();
     if !convex_aabb.intersects(&plane_shape.aabb_cache) {
         return;
@@ -29,6 +33,44 @@ pub fn process_collision<T: ContactAddedCallback>(
         contact_added_callback,
         out,
     );
+}
+
+/// Transform the sphere or child box support point into the contact frame.
+fn support_in_plane_frame(
+    convex_obj: &RigidBodyWrapper,
+    frame: PlaneContactFrame,
+) -> Option<Vec3A> {
+    let basis = convex_obj.world_trans.matrix3;
+    let plane_basis = frame.basis;
+    let dir_local = basis.transpose_mul_vec3a(-plane_basis.z_axis);
+
+    let support = if let Some(box_shape) = convex_obj.child_shape_override {
+        box_shape.local_get_supporting_vertex(dir_local)
+    } else if let CollisionShapes::Sphere(sphere) = convex_obj.obj.get_collision_shape() {
+        let dir_len_sq =
+            (dir_local.x * dir_local.x + dir_local.y * dir_local.y) + dir_local.z * dir_local.z;
+        let dir_unit = if dir_len_sq >= f32::EPSILON * f32::EPSILON {
+            dir_local * (1.0 / dir_len_sq.sqrt())
+        } else {
+            Vec3A::splat(-1.0 / 3.0f32.sqrt())
+        };
+
+        dir_unit * sphere.get_radius()
+    } else {
+        return None;
+    };
+
+    let into_plane = Mat3A::from_cols(
+        plane_basis.transpose_mul_vec3a(basis.x_axis),
+        plane_basis.transpose_mul_vec3a(basis.y_axis),
+        plane_basis.transpose_mul_vec3a(basis.z_axis),
+    );
+
+    // Transform the translations separately to preserve their rounding.
+    let offset = plane_basis.transpose_mul_vec3a(convex_obj.world_trans.translation)
+        + plane_basis.transpose_mul_vec3a(-frame.origin);
+
+    Some(into_plane * support + offset)
 }
 
 /// Process a convex-plane pair after the caller applied the AABB gate.
@@ -47,35 +89,50 @@ pub(crate) fn process_collision_after_gate<T: ContactAddedCallback>(
 ) {
     debug_assert!(out.is_none());
 
-    let plane_normal = plane_shape.get_plane_normal();
-
     let plane_trans = plane_obj.get_world_trans();
     debug_assert_eq!(plane_trans.matrix3, Mat3A::IDENTITY);
 
-    let plane_in_convex = convex_obj.world_trans.matrix3.transpose();
-    let convex_in_plane_trans = Affine3A {
-        matrix3: convex_obj.world_trans.matrix3,
-        translation: convex_obj.world_trans.translation - plane_trans.translation,
+    let threshold = convex_obj
+        .obj
+        .get_contact_breaking_threshold()
+        .min(plane_obj.get_contact_breaking_threshold());
+
+    let (normal, world, distance) = if let Some(frame) = plane_shape.contact_frame()
+        && let Some(in_plane) = support_in_plane_frame(convex_obj, frame)
+        && in_plane.z < threshold
+    {
+        if !plane_shape.contains_contact(in_plane, threshold) {
+            return;
+        }
+
+        let world = frame.basis * in_plane.with_z(0.0) + frame.origin;
+        (frame.basis.z_axis, world, in_plane.z)
+    } else {
+        let plane_normal = plane_shape.get_plane_normal();
+        let plane_in_convex = convex_obj.world_trans.matrix3.transpose();
+        let convex_in_plane_trans = Affine3A {
+            matrix3: convex_obj.world_trans.matrix3,
+            translation: convex_obj.world_trans.translation - plane_trans.translation,
+        };
+
+        let vtx = convex_obj.local_get_supporting_vertex(plane_in_convex * -plane_normal);
+        let in_plane = convex_in_plane_trans.transform_point3a(vtx);
+        let distance = plane_normal.dot(in_plane);
+
+        if distance >= threshold || !plane_shape.contains_contact(in_plane, threshold) {
+            return;
+        }
+
+        let world = (in_plane - distance * plane_normal) + plane_trans.translation;
+        (plane_normal, world, distance)
     };
 
-    let vtx = convex_obj.local_get_supporting_vertex(plane_in_convex * -plane_normal);
-    let vtx_in_plane = convex_in_plane_trans.transform_point3a(vtx);
-    let distance = plane_normal.dot(vtx_in_plane);
-
     let mut manifold = PersistentManifold::new(convex_obj.obj, plane_obj);
-    if distance >= manifold.contact_breaking_threshold {
-        return;
-    }
-
-    let vtx_in_plane_projected = vtx_in_plane - distance * plane_normal;
-    let vtx_in_plane_world = vtx_in_plane_projected + plane_trans.translation;
-    let normal_on_surface_b = plane_normal;
-
     manifold.add_contact_point(
         convex_obj.obj,
         plane_obj,
-        normal_on_surface_b,
-        vtx_in_plane_world,
+        normal,
+        world,
         distance,
         None,
         contact_added_callback,

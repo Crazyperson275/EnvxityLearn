@@ -569,7 +569,8 @@ NB_MODULE(_sim, m) {
 	nb::class_<DefaultObs, ObsBuilder>(m, "DefaultObs").def(nb::init<>());
 	nb::class_<DefaultObsPadded, DefaultObs>(m, "DefaultObsPadded").def(nb::init<int>(), "maxPlayers"_a);
 	nb::class_<AdvancedObs, ObsBuilder>(m, "AdvancedObs").def(nb::init<>());
-	nb::class_<EnvixityObsPadded, AdvancedObs>(m, "EnvixityOBSPadded").def(nb::init<int, bool>(), "maxPlayers"_a, "shuffleSlots"_a = true);
+	nb::class_<EnvixityObsPadded, AdvancedObs>(m, "EnvixityOBSPadded").def(nb::init<int, bool, bool, bool>(),
+		"maxPlayers"_a, "shuffleSlots"_a = true, "ballPred"_a = false, "attention"_a = false);
 	nb::class_<AttentionObs, AdvancedObs>(m, "AttentionObs").def(nb::init<int>(), "maxPlayers"_a = 3);
 	nb::class_<GalactusObs, AdvancedObs>(m, "GalactusObs")
 		.def(nb::init<int, bool>(), "maxPlayers"_a = 3, "shuffleSlots"_a = true);
@@ -625,8 +626,8 @@ NB_MODULE(_sim, m) {
 	nb::class_<StrongTouchReward, Reward>(m, "StrongTouchReward")
 		.def(nb::init<float, float>(), "minSpeedKPH"_a = 20, "maxSpeedKPH"_a = 130);
 	nb::class_<ChainDashReward, Reward>(m, "ChainDashReward")
-		.def(nb::init<float, int, float, float>(), "window"_a = 1.4f, "maxChain"_a = 3, "maxSpeedLoss"_a = 50.f,
-			"minGain"_a = 100.f);
+		.def(nb::init<float, int, float, float>(), "window"_a = 1.4f, "maxChain"_a = 3, "maxSpeedLoss"_a = 2300.f,
+			"minGain"_a = 0.f);
 	nb::class_<AerialDistanceReward, Reward>(m, "AerialDistanceReward")
 		.def(nb::init<float, float, float, float>(),
 			"heightScale"_a, "distanceScale"_a, "minTouchGap"_a = 0.3f, "minSeparation"_a = 250.f);

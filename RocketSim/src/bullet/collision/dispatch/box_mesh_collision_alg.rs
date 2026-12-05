@@ -2,23 +2,22 @@
 //!
 //! The parent module owns the compound child AABB gate and the dispatch entry
 //! points. This module owns the mesh transforms, the per-triangle callback, and
-//! the separating-axis and GJK contact tests for one compound child box.
+//! the GJK/EPA contact query for one compound child box.
 
 use glam::{Affine3A, Vec3A};
 
-#[cfg(not(feature = "box-triangle-gjk"))]
-use crate::bullet::collision::narrowphase::box_triangle_sat::box_triangle_sat;
-#[cfg(feature = "box-triangle-gjk")]
-use crate::bullet::collision::narrowphase::gjk::{ClosestPointInput, GjkPairDetector, GjkResult};
-#[cfg(feature = "box-triangle-gjk")]
-use crate::bullet::collision::shapes::collision_shape::CollisionShapes;
 use crate::{
     bullet::{
         collision::{
-            narrowphase::persistent_manifold::{ContactAddedCallback, PersistentManifold},
+            narrowphase::{
+                gjk::{BoxTriangleGjk, GjkResult},
+                persistent_manifold::{ContactAddedCallback, PersistentManifold},
+            },
             shapes::{
-                bvh_triangle_mesh_shape::BvhTriangleMeshShape, compound_shape::CompoundShape,
-                triangle_callback::ProcessTriangle, triangle_shape::TriangleShape,
+                bvh_triangle_mesh_shape::{BvhTriangleMeshShape, WorldTrianglePlane},
+                compound_shape::CompoundShape,
+                triangle_callback::ProcessTriangle,
+                triangle_shape::TriangleShape,
             },
         },
         dynamics::rigid_body::{CollisionFlags, RigidBody},
@@ -44,12 +43,6 @@ impl MeshTransformFlags {
             no_angular_motion: flags & CollisionFlags::NoAngularMotion != 0,
             identity: flags & CollisionFlags::IdentityTransform != 0,
         }
-    }
-
-    /// The mesh matrix is identity. `IdentityTransform` also implies this condition.
-    #[cfg(not(feature = "box-triangle-gjk"))]
-    const fn is_flat(self) -> bool {
-        self.no_angular_motion || self.identity
     }
 }
 
@@ -80,35 +73,62 @@ fn mesh_pair_transform(
     }
 }
 
-/// Build the triangle-mesh-to-box transform.
-///
-/// The flat path uses the box matrix only. The general path multiplies the box
-/// matrix by the mesh matrix. The translation uses the `Affine3A` product order
-/// that the contact geometry expects.
-#[inline]
-#[cfg(not(feature = "box-triangle-gjk"))]
-fn mesh_to_box_transform(
-    box_trans: &Affine3A,
-    mesh_trans: &Affine3A,
-    flags: MeshTransformFlags,
-) -> Affine3A {
-    let box_to_local = box_trans.transpose();
-    let matrix3 = if flags.is_flat() {
-        box_to_local.matrix3
-    } else {
-        box_to_local.matrix3 * mesh_trans.matrix3
-    };
+fn triangle_gate_distance_squared(contact_distance: f32, margin: f32) -> f32 {
+    // The box core excludes the margin. Keep the rounding allowance and stay
+    // outside the penetration fallback band, as in the GJK search bound.
+    let distance = (contact_distance + margin + 0.002).max(0.02);
+    distance * distance
+}
 
-    Affine3A {
-        matrix3,
-        translation: box_to_local.transform_point3a(mesh_trans.translation),
-    }
+#[inline]
+fn triangle_axis_separates(
+    triangle: &TriangleShape,
+    box_in_mesh: &Affine3A,
+    half: Vec3A,
+    core_distance_squared: f32,
+) -> bool {
+    let axis = triangle.normal;
+    let radius = box_in_mesh
+        .matrix3
+        .transpose_mul_vec3a(axis)
+        .abs()
+        .dot(half);
+    // Use all three vertices. A rounded normal need not give the same
+    // projection for all points of a thin triangle.
+    let [a, b, c] = triangle
+        .points
+        .map(|p| (p - box_in_mesh.translation).dot(axis));
+    let gap = a.min(b).min(c).max(-a.max(b).max(c)) - radius;
+    gap > 0.0
+        && gap * gap > core_distance_squared * axis.length_squared()
+        && (a + b + c).is_finite()
+}
+
+/// Test the stored triangle plane against the full box in world space.
+///
+/// The box half extents include the margin. The threshold is the compound
+/// body contact-breaking threshold. A positive gap on either side rejects the
+/// triangle.
+#[inline]
+fn world_triangle_normal_separates(
+    plane: WorldTrianglePlane,
+    box_trans: Affine3A,
+    half_with_margin: Vec3A,
+    threshold: f32,
+) -> bool {
+    let normal = plane.normal;
+    let matrix = box_trans.matrix3;
+    let radius = normal.dot(matrix.x_axis).abs() * half_with_margin.x
+        + normal.dot(matrix.y_axis).abs() * half_with_margin.y
+        + normal.dot(matrix.z_axis).abs() * half_with_margin.z;
+    let center = normal.dot(box_trans.translation);
+    plane.offset - (center + radius) > threshold || (center - radius) - plane.offset > threshold
 }
 
 /// Contact witness for one compound box and one mesh triangle.
 ///
 /// `point_on_b_world` is on the triangle body and in world space.
-/// `distance` is the signed separation from the selected narrowphase test.
+/// `distance` is the signed separation from GJK/EPA.
 /// A negative value is a penetration. Manifold insertion uses the mesh
 /// triangle normal instead of the narrowphase normal.
 #[derive(Clone, Copy, Debug)]
@@ -117,62 +137,8 @@ struct BoxTriangleContact {
     distance: f32,
 }
 
-/// Maximum GJK search distance, in Bullet physics meters.
-///
-/// The GJK loop uses this value directly because Bullet physics positions use
-/// meters. The contact threshold is a separate input.
-#[cfg(feature = "box-triangle-gjk")]
-const GJK_LOOP_MAX_DISTANCE_BT: f32 = 10.0;
-
-/// Separating-axis test for the compound box and one mesh triangle.
-///
-/// `q` holds the triangle points in box-local space. The result is `None` when
-/// the separating distance is at or above `maximum_distance`.
-#[cfg(not(feature = "box-triangle-gjk"))]
-#[inline]
-fn box_triangle_contact(
-    box_trans: &Affine3A,
-    half: Vec3A,
-    margin: f32,
-    q: &[Vec3A; 3],
-    maximum_distance: f32,
-) -> Option<BoxTriangleContact> {
-    box_triangle_sat(box_trans, half, margin, q, maximum_distance).map(|contact| {
-        BoxTriangleContact {
-            point_on_b_world: contact.point_on_b_world,
-            distance: contact.distance,
-        }
-    })
-}
-
-/// GJK pair test for the compound box and one mesh triangle.
-///
-/// Shape A is the compound shape at the box world transform. Shape B is the
-/// mesh triangle at the mesh world transform. The compound shape has one child
-/// box, so its support vertex and margin are the box values. The GJK loop uses
-/// [`GJK_LOOP_MAX_DISTANCE_BT`] as its search bound. Contacts at or above
-/// `maximum_distance` are removed after the solve.
-#[cfg(feature = "box-triangle-gjk")]
-fn box_triangle_contact(
-    box_shape: &CollisionShapes,
-    box_trans: &Affine3A,
-    triangle: &TriangleShape,
-    tri_trans: &Affine3A,
-    maximum_distance: f32,
-) -> Option<BoxTriangleContact> {
-    let triangle_shape = CollisionShapes::Triangle(*triangle);
-    let margin_a = box_shape.get_margin();
-    let input = ClosestPointInput::new(box_trans, tri_trans, GJK_LOOP_MAX_DISTANCE_BT);
-    let detector = GjkPairDetector::new(margin_a, triangle_shape.get_margin());
-    let mut sink = GjkContactSink(None);
-    detector.get_closest_points(&input, box_shape, &triangle_shape, &mut sink);
-    sink.0.filter(|contact| contact.distance < maximum_distance)
-}
-
-#[cfg(feature = "box-triangle-gjk")]
 struct GjkContactSink(Option<BoxTriangleContact>);
 
-#[cfg(feature = "box-triangle-gjk")]
 impl GjkResult for GjkContactSink {
     fn add_contact_point(&mut self, _normal_on_b: Vec3A, point_on_b_world: Vec3A, depth: f32) {
         self.0 = Some(BoxTriangleContact {
@@ -180,6 +146,12 @@ impl GjkResult for GjkContactSink {
             distance: depth,
         });
     }
+}
+
+struct WorldTriangleGate<'a> {
+    planes: &'a [WorldTrianglePlane],
+    half_with_margin: Vec3A,
+    threshold: f32,
 }
 
 /// Per-triangle sink for one compound box and one triangle mesh.
@@ -190,23 +162,16 @@ struct ConvexTriangleCallback<'a, T: ContactAddedCallback> {
     convex_obj: &'a RigidBody,
     tri_obj: &'a RigidBody,
     local_convex_aabb: Aabb,
-    #[cfg(not(feature = "box-triangle-gjk"))]
     half: Vec3A,
-    #[cfg(not(feature = "box-triangle-gjk"))]
-    margin: f32,
     maximum_distance: f32,
     box_trans: Affine3A,
     tri_trans: &'a Affine3A,
-    /// Composed on the first triangle that passes the local AABB test. A BVH
-    /// walk with no candidate does not compute the transform.
-    #[cfg(not(feature = "box-triangle-gjk"))]
-    mesh_to_box: Option<Affine3A>,
-    #[cfg(not(feature = "box-triangle-gjk"))]
-    tri_flags: MeshTransformFlags,
-    /// Box support for the shared GJK path. The compound shape has one child
-    /// box, so its support vertex and margin are the child box values.
-    #[cfg(feature = "box-triangle-gjk")]
-    box_shape: CollisionShapes,
+    compound_shape: &'a CompoundShape,
+    gjk: Option<BoxTriangleGjk>,
+    gjk_bound_squared: f32,
+    box_in_mesh: Affine3A,
+    gate_distance_squared: f32,
+    world_triangle_gate: Option<WorldTriangleGate<'a>>,
     contact_added_callback: &'a mut T,
 }
 
@@ -224,39 +189,44 @@ impl<T: ContactAddedCallback> ProcessTriangle for ConvexTriangleCallback<'_, T> 
             return;
         }
 
-        #[cfg(not(feature = "box-triangle-gjk"))]
-        let contact = {
-            let mesh_to_box = match self.mesh_to_box {
-                Some(mesh_to_box) => mesh_to_box,
-                None => {
-                    let mesh_to_box =
-                        mesh_to_box_transform(&self.box_trans, self.tri_trans, self.tri_flags);
-                    self.mesh_to_box = Some(mesh_to_box);
-                    mesh_to_box
-                }
-            };
-            let q = [
-                mesh_to_box.transform_point3a(triangle.points[0]),
-                mesh_to_box.transform_point3a(triangle.points[1]),
-                mesh_to_box.transform_point3a(triangle.points[2]),
-            ];
-            box_triangle_contact(
-                &self.box_trans,
-                self.half,
-                self.margin,
-                &q,
-                self.maximum_distance,
-            )
-        };
-        #[cfg(feature = "box-triangle-gjk")]
-        let contact = box_triangle_contact(
-            &self.box_shape,
-            &self.box_trans,
+        if triangle_axis_separates(
             triangle,
-            self.tri_trans,
-            self.maximum_distance,
+            &self.box_in_mesh,
+            self.half,
+            self.gate_distance_squared,
+        ) {
+            return;
+        }
+
+        if let Some(gate) = &self.world_triangle_gate
+            && world_triangle_normal_separates(
+                gate.planes[triangle_idx],
+                self.box_trans,
+                gate.half_with_margin,
+                gate.threshold,
+            )
+        {
+            return;
+        }
+
+        let gjk = self.gjk.get_or_insert_with(|| {
+            BoxTriangleGjk::new(
+                &self.compound_shape.child_shape,
+                self.box_trans,
+                *self.tri_trans,
+            )
+        });
+        let mut sink = GjkContactSink(None);
+        gjk.closest_points(
+            self.compound_shape,
+            triangle,
+            self.gjk_bound_squared,
+            &mut sink,
         );
-        let Some(contact) = contact else {
+        let Some(contact) = sink
+            .0
+            .filter(|contact| contact.distance < self.maximum_distance)
+        else {
             return;
         };
 
@@ -302,32 +272,35 @@ pub(super) fn process_box_mesh_collision<T: ContactAddedCallback>(
 
     // Constant for the whole BVH walk; cache here. Direct threshold fields
     // avoid constructing a manifold for empty calls.
-    #[cfg(not(feature = "box-triangle-gjk"))]
     let half = box_shape.get_half_extents();
     let margin = box_shape.get_margin();
-    let breaking = compound_obj
-        .get_contact_breaking_threshold()
-        .min(mesh_obj.get_contact_breaking_threshold());
+    let threshold = compound_obj.get_contact_breaking_threshold();
+    let breaking = threshold.min(mesh_obj.get_contact_breaking_threshold());
     let maximum_distance = margin + breaking;
+
+    let world_triangle_gate = tri_mesh
+        .world_triangle_planes()
+        .map(|planes| WorldTriangleGate {
+            planes,
+            half_with_margin: half + margin,
+            threshold,
+        });
 
     let mut callback = ConvexTriangleCallback {
         manifold: None,
         convex_obj: compound_obj,
         tri_obj: mesh_obj,
         local_convex_aabb: aabb_in_mesh,
-        #[cfg(not(feature = "box-triangle-gjk"))]
         half,
-        #[cfg(not(feature = "box-triangle-gjk"))]
-        margin,
         maximum_distance,
         box_trans: box_world_trans,
         tri_trans: mesh_trans,
-        #[cfg(not(feature = "box-triangle-gjk"))]
-        tri_flags,
-        #[cfg(not(feature = "box-triangle-gjk"))]
-        mesh_to_box: None,
-        #[cfg(feature = "box-triangle-gjk")]
-        box_shape: CollisionShapes::Compound(*compound_shape),
+        compound_shape,
+        gjk: None,
+        gjk_bound_squared: BoxTriangleGjk::search_bound_squared(maximum_distance, margin),
+        box_in_mesh: box_in_mesh_space,
+        gate_distance_squared: triangle_gate_distance_squared(maximum_distance, margin),
+        world_triangle_gate,
         contact_added_callback,
     };
 

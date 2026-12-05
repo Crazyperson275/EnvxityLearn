@@ -261,7 +261,7 @@ namespace RLGC {
 		std::vector<float> rewards;
 
 	public:
-		ChainDashReward(float window = 1.4f, int maxChain = 3, float maxSpeedLoss = 50.f, float minGain = 100.f)
+		ChainDashReward(float window = 1.4f, int maxChain = 3, float maxSpeedLoss = 2300.f, float minGain = 0.f)
 			: window(window), maxChain(RS_MAX(maxChain, 1)), maxSpeedLoss(maxSpeedLoss), minGain(minGain) {}
 
 		virtual void Reset(const GameState& state) override {
@@ -302,12 +302,16 @@ namespace RLGC {
 
 				// Half a step of slack so float accumulation can't drop a dash landing exactly on the window
 				bool linked = c.count > 0 && c.timeSinceDash <= window + state.deltaTime * 0.5f;
+				float dashTimeFrac = RS_CLAMP(1 - RS_CLAMP(c.timeSinceDash-0.25f, 0.f, 1.f), 0.f, 1.f);
+				/*if (linked)
+					std::cout << "Frac: " << dashTimeFrac << " time: " << c.timeSinceDash << "\n";*/
 				//std::cout << c.timeSinceDash << "\n";
 				c.count = linked ? c.count + 1 : 1;
 				c.timeSinceDash = 0;
 
 				float chainFrac = RS_MIN(c.count - 1, maxChain) / (float)maxChain;
-				rewards[i] = chainFrac * RS_CLAMP(dash.speed / CommonValues::CAR_MAX_SPEED, 0, 1);
+				float speedFrac = RS_MAX(RS_CLAMP(dash.speed / CommonValues::CAR_MAX_SPEED, 0, 1), RS_CLAMP(dash.gain/500.f, 0.f, 1.f));
+				rewards[i] = chainFrac * speedFrac * dashTimeFrac;
 			}
 		}
 
@@ -494,6 +498,9 @@ namespace RLGC {
 		int stepCount = 0;
 		bool hasComputed = false;
 		uint32_t computeCount = 0; // Picks which team sweeps first, runs on across resets
+		float timeWithPos = 0.f;
+		int lastTeam = -1;
+		float timeFrac = 0.f;
 
 		// Sample horizons (ticks): fine early where possession gets decided, coarse far.
 		// Each sample costs a full timeToPos3D, so fewer samples = most of the reward's cost.
@@ -558,6 +565,8 @@ namespace RLGC {
 				// Compute fresh on the first step after any (re)spawn
 				stepCount = 0;
 				hasComputed = false;
+				timeWithPos = 0.f;
+				lastTeam = -1;
 				if (state.ballPred) {
 					bpt = state.ballPred;
 				} else {
@@ -590,6 +599,7 @@ namespace RLGC {
 			// matches: nobody can possess a ball that never moves
 			if (state.ball.vel.IsZero()) {
 				minBlue = minOrange = 9999.f;
+				lastTeam = -1;
 				return;
 			}
 
@@ -623,6 +633,14 @@ namespace RLGC {
 
 			minOrange = (firstTeam == Team::ORANGE) ? firstMin : secondMin;
 			minBlue = (firstTeam == Team::ORANGE) ? secondMin : firstMin;
+
+			const int nowTeam = minOrange < minBlue ? (int)Team::ORANGE
+				: minBlue < minOrange ? (int)Team::BLUE : -1;
+
+			// Computes are stepInterval steps apart
+			timeWithPos = (nowTeam == lastTeam) ? timeWithPos + state.deltaTime * stepInterval : state.deltaTime;
+			lastTeam = nowTeam;
+			timeFrac = RS_CLAMP(powf(timeWithPos / 3.f, 2), 0.f, 1.f);
 		}
 
 		virtual float GetReward(const Player& player, const GameState& state, bool isFinal) override {

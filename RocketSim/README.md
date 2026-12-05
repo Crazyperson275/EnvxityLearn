@@ -6,11 +6,15 @@ prediction. Your application controls the simulation and reads its state.
 The library does not open a window.
 
 
-Enable the optional `serde` feature if you need to serialize simulation types.
-The core library does not need a C++ compiler or graphics libraries.
+Enable `serde` to serialize simulation types. The default `rlbot` feature
+exposes a caller-owned observation adapter in `rocketsim::rlbot::v5`. It adds
+no dependencies and does not do work during a physics step. To omit the
+adapter, use `default-features = false`. Cargo combines features across all
+dependencies. The core library does not need a C++ compiler or graphics
+libraries.
 
 For an existing application, see the
-[0.2-to-0.3 migration guide](https://github.com/ZealanL/RocketSim/blob/v0.3.0/MIGRATING.md).
+[0.3-to-0.4 migration guide](https://github.com/ZealanL/RocketSim/blob/v3-rust/MIGRATING.md#from-03-to-04).
 
 ## Prepare the collision meshes
 
@@ -30,6 +34,10 @@ Heatseeker share the Soccar set. `TheVoid` does not need meshes.
 `init_from_default` reads `./collision_meshes/` relative to the process's
 working directory. Use `rocketsim::init` for another directory. Use
 `init_from_mem` to supply `.cmf` byte buffers.
+
+RocketSim restores the local collision coordinates for the four matching
+Soccar goal files. This does not change the stored world vertices or require
+a separate mesh export.
 
 Load all required modes on the first successful initialization. Later calls
 do not replace the loaded meshes. You can retry a failed initialization.
@@ -107,7 +115,9 @@ The following values are approximate Linux RSS measurements on a Ryzen 9
 7940HS. After mesh initialization and worker startup, create 100 Soccar arenas
 with Octane cars and default mutators. Run 100 episodes of 120 ticks per
 arena with fixed generated controls on 16 workers, one per logical CPU.
-Use platform math (the default), SAT, and the `parallel` feature. Subtract
+The measurements used platform math, SAT, and the `parallel` feature.
+Platform math was the default at measurement time. Engine-style scalar math
+is now unconditional, so these numbers describe the earlier build. Subtract
 initial RSS from live RSS and divide by 100 while the arenas are still alive.
 The 1v1 workload uses two cars per arena. The 3v3 workload uses six.
 Use the median of three separate processes for each entry.
@@ -124,9 +134,11 @@ values directly with the earlier 1,000,000-tick measurement. The input sequence
 also differs. This memory probe does not measure simulation speed.
 
 The separate speed screen uses 512 arenas on 16 workers. It replays 32
-120-tick windows from each of the Nexto 1v1 and Wisp 3v3 recordings. Builds
-use `native-math`, SAT, and the `parallel` feature. Each entry is the median
-of three samples. Controls and the full per-tick batch join are timed.
+120-tick windows from each of the Nexto 1v1 and Wisp 3v3 recordings. The
+builds used the former `native-math` feature, SAT, and the `parallel` feature.
+The `native-math` feature is removed, so these numbers describe the earlier
+build. Each entry is the median of three samples. Controls and the full
+per-tick batch join are timed.
 Construction, restore, and result reads are not timed.
 
 | Mode | 1v1 thousand arena-ticks/s | 3v3 thousand arena-ticks/s |
@@ -149,7 +161,7 @@ Enable the optional `parallel` feature to use `Arena::step_batch` and
 
 ```toml
 [dependencies]
-rocketsim = { version = "0.3", features = ["parallel"] }
+rocketsim = { version = "0.4", features = ["parallel"] }
 ```
 
 An empty batch or a batch with one arena runs on the calling thread. It does

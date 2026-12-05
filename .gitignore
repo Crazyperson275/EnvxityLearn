@@ -19,3 +19,4 @@ wandb/
 CMakeUserPresets.json
 *.ilk
 *.pdb
+checkpoints_attn/

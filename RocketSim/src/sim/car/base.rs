@@ -6,28 +6,26 @@ use std::{
 use fastrand::Rng;
 use glam::{Affine3A, EulerRot, Mat3A, Vec3A};
 
-use super::car_controls::{quantize_axis_input, quantize_axis_inputs};
+use super::{
+    air_control,
+    car_controls::{quantize_axis_input, quantize_axis_inputs},
+    inertia::torque_delta_transposed,
+    three_wheel::{air_torque as three_wheel_air_torque, apply_jump_torque},
+    tick::{CarTickConfig, FlipPhase, TickRotation},
+};
 use crate::{
     CarBodyConfig, CarControls, CarCore, CarState, GameMode, MutatorConfig, PhysState, Team,
     bullet::{
-        collision::{
-            broadphase::CollisionFilterGroups,
-            shapes::{
-                box_shape::BoxShape, collision_shape::CollisionShapes,
-                compound_shape::CompoundShape,
-            },
-        },
+        collision::{broadphase::CollisionFilterGroups, shapes::collision_shape::CollisionShapes},
         dynamics::{
             discrete_dynamics_world::DiscreteDynamicsWorld,
-            rigid_body::{
-                ActivationState, CollisionFlags, Impulse, RigidBody, RigidBodyConstructionInfo,
-            },
+            rigid_body::{CollisionFlags, Impulse, RigidBody, RigidBodyConstructionInfo},
             vehicle::{NUM_WHEELS, VehicleRL, WheelInfo},
         },
     },
-    consts::{BT_TO_UU, TICK_TIME, UU_TO_BT, bullet_vehicle as vehicle_consts, car as car_consts},
+    consts::{BT_TO_UU, TICK_TIME, UU_TO_BT, car as car_consts, uu_to_bt_round_trip_vec},
     shared::{round_ties_even, round_ties_even_vec3a},
-    sim::{RaycastHitInfo, UserInfoType, car::car_info::CarInfo, ue3},
+    sim::{UserInfoType, car::car_info::CarInfo, ue3},
 };
 
 /// A car in the arena (physics body + cached state).
@@ -45,6 +43,26 @@ pub struct Car {
     pub(crate) vel_impulse_cache: Vec3A,
     pub(crate) state: CarState,
     pub(crate) sticky_gate_prev: bool,
+    pub(super) refresh_sticky_on_step: bool,
+    /// Sum and count of measured world wheel normals for the next step.
+    pub(super) seeded_world_wheels: Option<(Vec3A, u8)>,
+    /// A flip starts the clock. Landing can reset its time without stopping it.
+    flip_clock_started: bool,
+    quantized_controls: QuantizedControls,
+}
+
+/// Quantized driver axes and the raw axes that produced them.
+///
+/// A NaN key forces a new calculation. Both signs of zero quantize to
+/// positive zero, so they can share a stored result.
+#[derive(Clone, Copy, Default)]
+struct QuantizedControls {
+    throttle_key: f32,
+    steer_key: f32,
+    pyr_key: Vec3A,
+    throttle: f32,
+    steer: f32,
+    pyr: Vec3A,
 }
 
 impl Deref for Car {
@@ -68,17 +86,12 @@ impl Car {
         mutator_config: &MutatorConfig,
         config: CarBodyConfig,
     ) -> Self {
-        let child_hitbox_shape = BoxShape::new(config.hitbox_size * UU_TO_BT * 0.5);
-        let local_inertia = child_hitbox_shape.calculate_local_intertia(mutator_config.car_mass);
+        let hitbox = config.collision_shape();
+        let local_inertia = hitbox
+            .child_shape
+            .calculate_local_intertia(mutator_config.car_mass);
         let min_hit_dist_sq = config.wheel_ray_min_hit_dist_sq();
-
-        let hitbox_offset = Affine3A {
-            matrix3: Mat3A::IDENTITY,
-            translation: config.hitbox_pos_offset * UU_TO_BT,
-        };
-        let compound_shape = CompoundShape::new(child_hitbox_shape, hitbox_offset);
-
-        let collision_shape = CollisionShapes::Compound(compound_shape);
+        let collision_shape = CollisionShapes::Compound(hitbox);
         let mut rb_info = RigidBodyConstructionInfo::new(mutator_config.car_mass, collision_shape);
         rb_info.friction = car_consts::BASE_COEFS.friction;
         rb_info.restitution = car_consts::BASE_COEFS.restitution;
@@ -97,33 +110,23 @@ impl Car {
 
         let strengths = Self::suspension_strengths(
             bullet_world.bodies()[rigid_body_idx].inv_mass,
-            config.front_wheels.connection_point_offset.x * UU_TO_BT,
-            config.back_wheels.connection_point_offset.x * UU_TO_BT,
+            config.front_wheels().connection_point_offset.x * UU_TO_BT,
+            config.back_wheels().connection_point_offset.x * UU_TO_BT,
         );
 
+        let wheel_pairs = config.wheel_setup();
         let mut wheels = [WheelInfo::DEFAULT; NUM_WHEELS];
         for (i, wheel) in wheels.iter_mut().enumerate() {
-            let front = i < 2;
-            let left = i % 2 == 0;
-
-            let wheel_config = if front {
-                &config.front_wheels
-            } else {
-                &config.back_wheels
-            };
-
-            let mut wheel_ray_start_offset = wheel_config.connection_point_offset;
-            if left {
-                wheel_ray_start_offset.y *= -1.0;
+            let pair = wheel_pairs[i / 2];
+            let mut connection = pair.connection_point_offset;
+            if i.is_multiple_of(2) {
+                connection.y = -connection.y;
             }
 
-            let suspension_rest_length =
-                wheel_config.suspension_rest_length - vehicle_consts::MAX_SUSPENSION_TRAVEL;
-
             wheel.set_params(
-                wheel_ray_start_offset * UU_TO_BT,
-                suspension_rest_length * UU_TO_BT,
-                wheel_config.wheel_radius * UU_TO_BT,
+                connection * UU_TO_BT,
+                pair.suspension_rest_length * UU_TO_BT,
+                pair.wheel_radius * UU_TO_BT,
                 strengths[i],
             );
         }
@@ -134,6 +137,10 @@ impl Car {
             bullet_vehicle: VehicleRL::new(rigid_body_idx, wheels, min_hit_dist_sq),
             vel_impulse_cache: Vec3A::ZERO,
             sticky_gate_prev: false,
+            refresh_sticky_on_step: false,
+            seeded_world_wheels: None,
+            flip_clock_started: false,
+            quantized_controls: QuantizedControls::default(),
             state: {
                 let mut state = CarState::from(CarCore::grounded(
                     CarCore::DEFAULT.phys,
@@ -146,14 +153,26 @@ impl Car {
     }
 
     /// - `respawn_delay` by default is `rocketsim::consts::DEMO_RESPAWN_TIME`
+    ///
+    /// The timer includes the demolition tick. The car is simulated again on
+    /// the tick the timer reaches zero.
+    ///
+    /// A collision demolition during a tick still finishes that tick. The car
+    /// reports the solved position, linear velocity, and angular velocity of
+    /// the demolition tick. The rotation stays at the tick-start basis. Later
+    /// demo ticks keep that state.
     pub(crate) const fn demolish(&mut self, respawn_delay: f32) {
         self.state.is_demoed = true;
-        self.state.demo_respawn_timer = respawn_delay;
+        self.state.demo_respawn_timer = respawn_delay + TICK_TIME;
+        self.seeded_world_wheels = None;
     }
 
     /// - `boost_amount` by default is `rocketsim::consts::BOOST_RESPAWN_AMOUNT`
     ///
-    /// Respawn the car, called after we have been demolished and waited for the respawn timer
+    /// Respawn the car, called after we have been demolished and waited for the respawn timer.
+    ///
+    /// A demolished car uses its `respawn_height_uu` override when one is set.
+    /// The first placement of a new car keeps the mode spawn height.
     pub(crate) fn respawn(
         &mut self,
         rb: &mut RigidBody,
@@ -165,25 +184,38 @@ impl Car {
         let spawn_pos_idx = rng.usize(0..respawn_locations.len());
         let spawn_pos = respawn_locations[spawn_pos_idx];
 
+        // The demo respawn height override applies only to a demolished car.
+        // The first placement of a new car keeps the mode spawn height.
+        let respawn_z = if self.state.is_demoed {
+            self.info.config.demo_respawn_height_uu()
+        } else {
+            car_consts::spawn::RESPAWN_Z
+        };
+
         let phys = PhysState {
-            pos: Vec3A::new(
-                spawn_pos.x,
-                spawn_pos.y * -self.team.get_y_dir(),
-                car_consts::spawn::RESPAWN_Z,
-            ),
-            rot_mat: Mat3A::from_euler(
-                EulerRot::ZYX,
-                spawn_pos.yaw_ang + if self.team == Team::Blue { 0.0 } else { PI },
-                0.0,
-                0.0,
-            ),
+            pos: Vec3A::new(spawn_pos.x, spawn_pos.y * -self.team.get_y_dir(), respawn_z),
+            rot_mat: if self.state.is_demoed {
+                // Demo respawns use the engine spawn rotator basis.
+                ue3::spawn_basis(spawn_pos.yaw_ang, self.team == Team::Orange)
+            } else {
+                // The first placement keeps the geometric yaw basis.
+                Mat3A::from_euler(
+                    EulerRot::ZYX,
+                    spawn_pos.yaw_ang + if self.team == Team::Orange { PI } else { 0.0 },
+                    0.0,
+                    0.0,
+                )
+            },
             vel: Vec3A::ZERO,
             ang_vel: Vec3A::ZERO,
         };
         let mut new_state = CarState::from(CarCore::grounded(phys, boost_amount));
-        new_state.cache.is_on_ground = true;
+        // The engine clears the ground state on a demo respawn. The first
+        // placement keeps the grounded spawn state.
+        new_state.cache.is_on_ground = !self.state.is_demoed;
 
         self.set_state(rb, &new_state);
+        self.refresh_sticky_on_step = true;
 
         // Fresh spawn must not inherit pre-demo/drive wheel contacts
         self.bullet_vehicle.reset_transient_contacts();
@@ -199,52 +231,6 @@ impl Car {
         &self.state
     }
 
-    /// Refresh the prior-tick world wheel-contact gate from the current body.
-    pub(crate) fn refresh_sticky_gate(&mut self, bullet_world: &DiscreteDynamicsWorld) {
-        self.sticky_gate_prev = self.bullet_vehicle.refresh_wheel_contacts(
-            bullet_world,
-            &bullet_world.bodies()[self.rigid_body_idx],
-            TICK_TIME,
-        );
-        self.state.cache.world_wheels_prev = self.bullet_vehicle.num_world_contacts() as u8;
-    }
-
-    pub(crate) fn refresh_contacts(&mut self, world: &DiscreteDynamicsWorld) {
-        if self.state.is_demoed {
-            self.reset_transient_contacts();
-            return;
-        }
-
-        // The fused contact refresh sets the sticky gate and the previous
-        // world-wheel count from these records.
-        let _ = self.bullet_vehicle.refresh_wheel_contacts(
-            world,
-            &world.bodies()[self.rigid_body_idx],
-            TICK_TIME,
-        );
-        self.update_contact_state(world);
-        self.state.cache.world_contact_normal = None;
-    }
-
-    pub(crate) fn refresh_contact_state(&mut self, world: &DiscreteDynamicsWorld) {
-        self.state.cache.wheels_with_contact = if self.state.is_demoed {
-            [None; 4]
-        } else {
-            self.bullet_vehicle
-                .query_wheel_contacts(world, &world.bodies()[self.rigid_body_idx])
-        };
-        self.state.cache.is_on_ground = self.state.num_wheels_in_contact() >= 3;
-    }
-
-    pub(crate) fn reset_transient_contacts(&mut self) {
-        self.bullet_vehicle.reset_transient_contacts();
-        self.sticky_gate_prev = false;
-        self.state.cache.world_wheels_prev = 0;
-        self.state.cache.is_on_ground = false;
-        self.state.cache.wheels_with_contact = [None; 4];
-        self.state.cache.world_contact_normal = None;
-    }
-
     /// Hitbox/suspension preset (same as `info.config`).
     #[must_use]
     pub const fn get_config(&self) -> &CarBodyConfig {
@@ -256,8 +242,57 @@ impl Car {
         self.state.controls = new_controls;
     }
 
+    /// Quantized throttle and steer for the current controls.
+    ///
+    /// The quantizers are pure functions of the raw axes. Reuse the stored
+    /// bytes while an axis keeps its value.
+    pub(super) fn quantized_axes(&mut self) -> (f32, f32) {
+        let (throttle, steer) = (self.state.controls.throttle, self.state.controls.steer);
+        let cache = &mut self.quantized_controls;
+
+        if cache.throttle_key != throttle {
+            cache.throttle_key = throttle;
+            cache.throttle = quantize_axis_input(throttle);
+        }
+
+        if cache.steer_key != steer {
+            cache.steer_key = steer;
+            cache.steer = quantize_axis_input(steer);
+        }
+
+        (cache.throttle, cache.steer)
+    }
+
+    /// Quantized pitch, yaw, and roll for the current controls.
+    pub(super) fn quantized_pyr(&mut self) -> Vec3A {
+        let pyr = self.state.controls.pyr();
+        let cache = &mut self.quantized_controls;
+
+        if cache.pyr_key != pyr {
+            cache.pyr_key = pyr;
+            cache.pyr = quantize_axis_inputs(pyr);
+        }
+
+        cache.pyr
+    }
+
     pub(crate) fn set_state(&mut self, rb: &mut RigidBody, state: &CarState) {
         self.state = *state;
+        self.seeded_world_wheels = None;
+
+        // A state set starts a fresh jump timer and block from the supplied
+        // jump flags, as an imported state does.
+        self.state.cache.jump_inactive = if state.is_jumping || state.has_jumped {
+            state.jump_ticks as f32 * TICK_TIME
+        } else {
+            0.0
+        };
+        self.state.cache.jump_blocked = state.has_jumped;
+        self.state.cache.jump_cached_ground = self.state.cache.is_on_ground;
+
+        // A positive imported clock carries a phase even with no flip flag.
+        // Do not start the clock on a zero-time seed with no prior flip.
+        self.flip_clock_started = state.flip_time > 0.0 || state.is_flipping || state.has_flipped;
         self.sync_state_to_body(rb);
     }
 
@@ -265,13 +300,20 @@ impl Car {
         debug_assert_eq!(rb.user_idx, UserInfoType::Car);
         debug_assert_eq!(rb.world_array_idx, self.rigid_body_idx);
 
+        // Report the uu value that maps back to the stored BT value, as the
+        // per-tick update does. This keeps an imported state stable.
+        let pos_bt = uu_to_bt_round_trip_vec(self.state.phys.pos);
+        let vel_bt = uu_to_bt_round_trip_vec(self.state.phys.vel);
+        self.state.phys.pos = pos_bt * BT_TO_UU;
+        self.state.phys.vel = vel_bt * BT_TO_UU;
+
         rb.set_world_trans(Affine3A {
             matrix3: self.state.phys.rot_mat,
-            translation: self.state.phys.pos * UU_TO_BT,
+            translation: pos_bt,
         });
         rb.interp_world_trans = *rb.get_world_trans();
 
-        rb.lin_vel = self.state.phys.vel * UU_TO_BT;
+        rb.lin_vel = vel_bt;
         rb.ang_vel = self.state.phys.ang_vel;
         rb.clear_accum_vels();
         rb.update_inertia_tensor();
@@ -281,94 +323,97 @@ impl Car {
 
     /////////////////////////////
 
-    fn update_air_torque(
+    // The tick-scratch force sum is a separate output. Grouping it with the
+    // other per-tick inputs would add another temporary type for one caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update_air_torque(
         &mut self,
         rb: &mut RigidBody,
         mutator_config: &MutatorConfig,
-        num_wheels_in_contact: usize,
+        rotation: &mut TickRotation,
         quant_throttle: f32,
-        prev_is_flipping: bool,
-        prev_flip_time: f32,
+        phase: &FlipPhase,
+        linear_force: &mut Vec3A,
     ) {
-        use car_consts::{air_control, flip};
+        use car_consts::flip;
 
-        let (forward_dir, right_dir, up_dir) = ue3::quat_axes(rb.get_world_rot());
+        let num_wheels_in_contact = self.state.num_wheels_in_contact();
         let allow_dodge = num_wheels_in_contact < 3;
         let allow_air = num_wheels_in_contact == 0;
 
-        if self.state.is_flipping && allow_dodge && self.state.flip_rel_torque != Vec3A::ZERO {
-            let rel_dodge_torque = self.state.flip_rel_torque;
+        // A three-wheel body stops air control and air throttle while the
+        // previous tick reported a world contact.
+        let air_blocked =
+            self.config.three_wheels() && self.state.cache.world_contact_normal.is_some();
 
-            let mut pitch_scale = 1.0;
-            if rel_dodge_torque.y != 0.0
-                && self.state.controls.pitch != 0.0
-                && rel_dodge_torque.y.signum() == self.state.controls.pitch.signum()
-                && prev_flip_time >= flip::PITCH_CANCEL_GATE_MIN_TIME
-            {
-                pitch_scale = 1.0
-                    - quantize_axis_input(-self.state.controls.pitch)
-                        .abs()
-                        .min(1.0);
-            }
+        // The three-wheel body uses a position-seeded angular acceleration
+        // while it is airborne and boosting with no world contact.
+        let lead_torque = if self.config.three_wheels()
+            && allow_air
+            && self.state.is_boosting
+            && self.state.cache.world_contact_normal.is_none()
+        {
+            three_wheel_air_torque(rb.get_world_pos(), rotation.axes()).unwrap_or(Vec3A::ZERO)
+        } else {
+            Vec3A::ZERO
+        };
 
-            // Round each torque component to whole units before the pitch-cancel scale.
-            let mut dodge_torque = round_ties_even_vec3a(Vec3A::new(
-                rel_dodge_torque.x * flip::TORQUE.x,
-                rel_dodge_torque.y * flip::TORQUE.y,
-                0.0,
-            ));
-            dodge_torque.y *= pitch_scale;
-            dodge_torque *= TICK_TIME;
+        let flip_world_torque =
+            if self.state.is_flipping && allow_dodge && self.state.flip_rel_torque != Vec3A::ZERO {
+                let rel_dodge_torque = self.state.flip_rel_torque;
 
-            let world_torque = Vec3A::new(
-                (dodge_torque.y * right_dir.x + dodge_torque.x * forward_dir.x)
-                    + dodge_torque.z * up_dir.x,
-                (dodge_torque.y * right_dir.y + dodge_torque.x * forward_dir.y)
-                    + dodge_torque.z * up_dir.y,
-                (dodge_torque.y * right_dir.z + dodge_torque.x * forward_dir.z)
-                    + dodge_torque.z * up_dir.z,
-            );
-            rb.add_impulse(Impulse::Angular(world_torque), false, true);
-        }
+                let mut pitch_scale = 1.0;
 
-        let do_air_control = allow_air;
-        if do_air_control {
-            let inputs = quantize_axis_inputs(self.state.controls.pyr());
+                if rel_dodge_torque.y != 0.0
+                    && self.state.controls.pitch != 0.0
+                    && rel_dodge_torque.y.signum() == self.state.controls.pitch.signum()
+                    && phase.prev_flip_time >= flip::PITCH_CANCEL_GATE_MIN_TIME
+                {
+                    pitch_scale = 1.0
+                        - quantize_axis_input(-self.state.controls.pitch)
+                            .abs()
+                            .min(1.0);
+                }
 
-            let mut pitch_torque_scale = 1.0;
-            if inputs != Vec3A::ZERO
-                && (prev_is_flipping
-                    || self.state.is_flipping
-                    || prev_flip_time < flip::PITCHLOCK_EXTRA_TIME)
-            {
-                pitch_torque_scale = 0.0;
-            }
+                // Round each torque component to whole units before the pitch-cancel scale.
+                let mut dodge_torque = round_ties_even_vec3a(Vec3A::new(
+                    rel_dodge_torque.x * flip::TORQUE.x,
+                    rel_dodge_torque.y * flip::TORQUE.y,
+                    0.0,
+                ));
+                dodge_torque.y *= pitch_scale;
 
-            let dirs = Mat3A::from_cols(
-                -right_dir,   // pitch
-                up_dir,       // yaw
-                -forward_dir, // roll
-            );
-
-            let scaled_inputs = inputs * Vec3A::new(pitch_torque_scale, 1.0, 1.0);
-            let torque = if inputs != Vec3A::ZERO {
-                dirs * (scaled_inputs * air_control::TORQUE)
+                let axes = rotation.axes();
+                Some(
+                    (dodge_torque.y * axes.right + dodge_torque.x * axes.forward)
+                        + dodge_torque.z * axes.up,
+                )
             } else {
-                Vec3A::ZERO
+                None
             };
 
-            let retain = (Vec3A::ONE - scaled_inputs.abs()).with_z(1.0);
-            let damping = dirs
-                * (dirs.transpose_mul_vec3a(self.state.phys.ang_vel)
-                    * air_control::DAMPING
-                    * retain);
+        if allow_air && !air_blocked {
+            let inputs = self.quantized_pyr();
 
-            let rb_torque = (torque - damping) * air_control::TORQUE_APPLY_SCALE * TICK_TIME;
+            let pitch_locked = phase.prev_is_flipping
+                || self.state.is_flipping
+                || ((self.state.has_flipped || self.flip_clock_started)
+                    && phase.prev_flip_time < flip::PITCHLOCK_EXTRA_TIME);
+            let pitch_torque_scale = if pitch_locked { 0.0 } else { 1.0 };
 
-            rb.add_impulse(Impulse::Angular(rb_torque), false, true);
-        }
+            let axes = rotation.axes();
+            // Add the seeded and flip torques to the same inertia round trip
+            // as the air control torque. One conversion keeps the low bits.
+            air_control::apply(
+                rb,
+                axes,
+                self.state.phys.ang_vel,
+                inputs,
+                pitch_torque_scale,
+                lead_torque,
+                flip_world_torque.unwrap_or(Vec3A::ZERO),
+            );
 
-        if allow_air {
             let throttle_scale = if self.state.is_boosting {
                 1.0
             } else {
@@ -376,39 +421,40 @@ impl Car {
             };
 
             if throttle_scale != 0.0 {
-                // Target force grouping: ((forward * (accel * mass)) * input)
-                // * UU_TO_BT, then the official force path applies
-                // (force * inv_mass) * dt.
+                // Scale the force by the input before converting units.
                 let mass = mutator_config.car_mass;
-                let inv_mass = 1.0 / mass;
-                let force = ((forward_dir * (car_consts::drive::THROTTLE_AIR_ACCEL * mass))
+                let force = ((axes.forward * (car_consts::drive::THROTTLE_AIR_ACCEL * mass))
                     * throttle_scale)
                     * UU_TO_BT;
-                rb.add_impulse(Impulse::Linear((force * inv_mass) * TICK_TIME), false, true);
+                *linear_force += force;
             }
+        } else if let Some(flip_torque) = flip_world_torque {
+            air_control::apply_world_torque(rb, flip_torque);
         }
     }
 
-    fn update_jump(
+    pub(super) fn update_jump(
         &mut self,
         rb: &mut RigidBody,
-        mutator_config: &MutatorConfig,
+        config: &CarTickConfig<'_>,
+        rotation: &mut TickRotation,
         jump_pressed: bool,
-    ) {
+    ) -> Vec3A {
         use car_consts::jump;
 
-        // The target uses the tick-start quantized body quaternion for the
-        // jump up axis.
-        let (_, _, up_dir) = ue3::quat_axes(rb.get_world_rot());
-        let mass = mutator_config.car_mass;
-        let inv_mass = 1.0 / mass;
-
         // Check jump activation
-        if !self.state.has_jumped && self.state.cache.is_on_ground && jump_pressed {
+        if !self.state.has_jumped
+            && !self.state.cache.jump_blocked
+            && self.state.cache.is_on_ground
+            && jump_pressed
+        {
             self.state.is_jumping = true;
             self.state.has_jumped = true;
             self.state.jump_ticks = 0;
             self.state.jump_hold_broken = false;
+            self.state.cache.jump_elapsed = 0.0;
+            self.state.cache.jump_inactive = 0.0;
+            self.state.cache.jump_blocked = true;
         }
 
         self.state.jump_ticks += 1;
@@ -430,33 +476,39 @@ impl Car {
             }
         }
 
-        // Apply forces (only if still jumping)
-        if self.state.is_jumping {
-            if self.state.jump_ticks == 1 {
-                // First tick of jumping: apply the target immediate impulse
-                // grouping: ((jump_speed * mass) * up) * UU_TO_BT * inv_mass.
-                let jump_impulse =
-                    (up_dir * (mutator_config.jump_immediate_force * mass)) * UU_TO_BT;
-                rb.add_impulse(Impulse::Linear(jump_impulse * inv_mass), false, false);
-                // Clamp speed after the impulse, as after a dodge impulse.
-                rb.limit_vels(car_consts::MAX_SPEED * UU_TO_BT, car_consts::MAX_ANG_SPEED);
+        if !self.state.is_jumping {
+            return Vec3A::ZERO;
+        }
+
+        let axes = rotation.axes();
+        let mass = config.mutators.car_mass;
+
+        if self.state.jump_ticks == 1 {
+            if self.config.three_wheels() {
+                apply_jump_torque(rb, self.state.cache.tick_start_basis, axes);
             }
 
-            // Target force grouping: ((jump_accel * mass) * up) * UU_TO_BT,
-            // then the official force path applies (force * inv_mass) * dt.
-            let jump_force = (up_dir * (mutator_config.jump_accel * mass)) * UU_TO_BT;
+            // Convert the mass-scaled impulse after applying the up axis.
+            let jump_impulse = (axes.up * (config.mutators.jump_immediate_force * mass)) * UU_TO_BT;
             rb.add_impulse(
-                Impulse::Linear((jump_force * inv_mass) * TICK_TIME),
+                Impulse::Linear(jump_impulse * config.inv_mass),
                 false,
-                true,
+                false,
             );
+            // Clamp speed after the impulse, as after a dodge impulse.
+            rb.limit_vels(car_consts::MAX_SPEED * UU_TO_BT, car_consts::MAX_ANG_SPEED);
         }
+
+        // Return the sustained force in Bullet units. The caller adds it to the
+        // other pre-tick forces so the total uses one rounding step.
+        (axes.up * (config.mutators.jump_accel * mass)) * UU_TO_BT
     }
 
-    fn update_double_jump_or_flip(
+    pub(super) fn update_double_jump_or_flip(
         &mut self,
         rb: &mut RigidBody,
-        mutator_config: &MutatorConfig,
+        config: &CarTickConfig<'_>,
+        rotation: &mut TickRotation,
         jump_pressed: bool,
         forward_speed_uu: f32,
         was_is_jumping: bool,
@@ -483,22 +535,24 @@ impl Car {
             const PYR_SCALE: Vec3A = Vec3A::new(-1.0, 1.0, 1.0);
             let dodge_input = quantize_axis_inputs(self.state.controls.pyr() * PYR_SCALE);
             let input_magnitude = dodge_input.x.abs() + dodge_input.y.abs() + dodge_input.z.abs();
-            let is_flip_input = input_magnitude >= self.config.dodge_deadzone;
+            let is_flip_input = input_magnitude >= self.config.dodge_deadzone();
 
             let can_use = !self.state.is_auto_flipping
                 && !self.state.has_double_jumped
                 && !self.state.has_flipped
                 || if is_flip_input {
-                    mutator_config.unlimited_flips
+                    config.mutators.unlimited_flips
                 } else {
-                    mutator_config.unlimited_double_jumps
+                    config.mutators.unlimited_double_jumps
                 };
 
             if can_use {
                 self.state.has_jumped = true;
+                self.state.cache.jump_blocked = true;
 
                 if is_flip_input {
                     self.state.flip_time = 0.0;
+                    self.flip_clock_started = true;
                     self.state.has_flipped = true;
                     self.state.is_flipping = true;
 
@@ -517,9 +571,11 @@ impl Car {
                         dodge_dir,
                     );
 
-                    if deadzone_dodge_dir.length_squared() > f32::EPSILON * f32::EPSILON {
-                        self.state.flip_rel_torque = Vec3A::new(-dodge_dir.y, dodge_dir.x, 0.0);
+                    // Store the flip direction before the zero-length check. A
+                    // zero dodge still writes the signed zero components.
+                    self.state.flip_rel_torque = Vec3A::new(-dodge_dir.y, dodge_dir.x, 0.0);
 
+                    if deadzone_dodge_dir.length_squared() > f32::EPSILON * f32::EPSILON {
                         let should_dodge_backwards = if forward_speed_uu.abs() < 100. {
                             deadzone_dodge_dir.x.is_sign_negative()
                         } else {
@@ -534,13 +590,10 @@ impl Car {
 
                         let forward_speed_ratio = forward_speed_uu.abs() / car_consts::MAX_SPEED;
 
-                        // Target dodge grouping. The initial velocity is
-                        // mass-scaled, the backward X scale is rounded before
-                        // the speed ratio, and the official impulse path
-                        // divides by the same mass.
-                        let mass = mutator_config.car_mass;
-                        let inv_mass = 1.0 / mass;
-                        let dodge_imp = car_consts::flip::INITIAL_VEL_SCALE * mass;
+                        // Round the mass-scaled backward impulse before
+                        // applying the speed ratio.
+                        let dodge_imp =
+                            car_consts::flip::INITIAL_VEL_SCALE * config.mutators.car_mass;
                         let dodge_imp_x = if should_dodge_backwards {
                             round_ties_even(dodge_imp * car_consts::flip::BACKWARD_IMPULSE_SCALE_X)
                         } else {
@@ -558,22 +611,29 @@ impl Car {
                             * forward_speed_ratio)
                             + 1.0;
 
-                        let (forward, _, _) = ue3::quat_axes(rb.get_world_rot());
-                        let forward_dir_2d = ue3::dodge_direction(forward);
+                        let forward_dir_2d = ue3::dodge_direction(rotation.axes().forward);
                         let right_dir_2d = Vec3A::new(-forward_dir_2d.y, forward_dir_2d.x, 0.0);
                         let final_delta_vel = initial_dodge_vel.x * forward_dir_2d
                             + initial_dodge_vel.y * right_dir_2d;
 
                         let impulse_bt = final_delta_vel * UU_TO_BT;
-                        rb.add_impulse(Impulse::Linear(impulse_bt * inv_mass), false, false);
+                        rb.add_impulse(Impulse::Linear(impulse_bt * config.inv_mass), false, false);
                         rb.limit_vels(car_consts::MAX_SPEED * UU_TO_BT, car_consts::MAX_ANG_SPEED);
                     }
                 } else {
-                    let (_, _, up_dir) = ue3::quat_axes(rb.get_world_rot());
-                    let mass = mutator_config.car_mass;
+                    let axes = rotation.axes();
+                    if self.config.three_wheels() {
+                        apply_jump_torque(rb, self.state.cache.tick_start_basis, axes);
+                    }
+
+                    let mass = config.mutators.car_mass;
                     let jump_impulse =
-                        (up_dir * (mutator_config.jump_immediate_force * mass)) * UU_TO_BT;
-                    rb.add_impulse(Impulse::Linear(jump_impulse * (1.0 / mass)), false, false);
+                        (axes.up * (config.mutators.jump_immediate_force * mass)) * UU_TO_BT;
+                    rb.add_impulse(
+                        Impulse::Linear(jump_impulse * config.inv_mass),
+                        false,
+                        false,
+                    );
                     // Clamp speed after the impulse, as after a dodge impulse.
                     rb.limit_vels(car_consts::MAX_SPEED * UU_TO_BT, car_consts::MAX_ANG_SPEED);
                     self.state.has_double_jumped = true;
@@ -600,7 +660,7 @@ impl Car {
         false
     }
 
-    fn update_auto_roll(
+    pub(super) fn update_auto_roll(
         &self,
         rb: &mut RigidBody,
         num_wheels_in_contact: usize,
@@ -626,20 +686,31 @@ impl Car {
 
         let ground_down_dir = -ground_up_dir;
 
-        let forward_dir = self.state.get_forward_dir();
-        let right_dir = self.state.get_right_dir();
+        // The auto-roll axes come from the quantized quaternion, not from the
+        // quantized basis columns. The two forms differ in the low bits.
+        let (forward_dir, right_dir, _) = ue3::quat_axes(rb.get_world_rot());
 
         let cross_right_dir = ground_up_dir.cross(forward_dir);
         let cross_forward_dir = ground_down_dir.cross(cross_right_dir);
 
-        let right_torque_factor = 1.0 - right_dir.dot(cross_right_dir).clamp(0.0, 1.0);
-        let forward_torque_factor = 1.0 - forward_dir.dot(cross_forward_dir).clamp(0.0, 1.0);
+        let right_dot = right_dir.dot(cross_right_dir).clamp(0.0, 1.0);
+        let forward_dot = forward_dir.dot(cross_forward_dir).clamp(0.0, 1.0);
 
-        let torque_dir_right = forward_dir * -right_dir.dot(ground_up_dir).signum();
-        let torque_dir_forward = right_dir * forward_dir.dot(ground_up_dir).signum();
+        // A zero dot picks the negative axis.
+        let forward_axis = if right_dir.dot(ground_up_dir) >= 0.0 {
+            -forward_dir
+        } else {
+            forward_dir
+        };
+        let right_axis = if forward_dir.dot(ground_up_dir) < 0.0 {
+            -right_dir
+        } else {
+            right_dir
+        };
 
-        let torque_right = torque_dir_right * right_torque_factor;
-        let torque_forward = torque_dir_forward * forward_torque_factor;
+        let right_factor = (1.0 - right_dot) * car_consts::autoroll::TORQUE;
+        let forward_factor = (1.0 - forward_dot) * car_consts::autoroll::TORQUE;
+        let torque = forward_factor * right_axis + right_factor * forward_axis;
 
         rb.add_impulse(
             Impulse::Linear(
@@ -649,35 +720,43 @@ impl Car {
             true,
         );
 
-        rb.add_impulse(
-            Impulse::Angular(
-                (torque_forward + torque_right)
-                    * const { car_consts::autoroll::TORQUE * TICK_TIME },
-            ),
-            false,
-            true,
-        );
+        // The torque passes through an inertia round trip. The final multiply
+        // uses the transposed world matrix, so keep that order.
+        let delta = torque_delta_transposed(
+            self.state.cache.tick_start_basis,
+            rb.inv_inertia_local,
+            torque,
+        ) * TICK_TIME;
+        rb.add_impulse(Impulse::Angular(delta), false, true);
     }
 
-    /// Apply one target boost force.
-    ///
-    /// The target rotates `(1, 0, 0)` by the tick-start quantized body
-    /// quaternion and always uses `boost_accel_ground`.
-    fn apply_boost_force(&self, rb: &mut RigidBody, mutator_config: &MutatorConfig) {
+    /// Add boost force using the same acceleration in the air and on the ground.
+    fn apply_boost_force(
+        boost_dir: Vec3A,
+        mutator_config: &MutatorConfig,
+        linear_force: &mut Vec3A,
+    ) {
         let mass = mutator_config.car_mass;
-        let inv_mass = 1.0 / mass;
-        let boost_dir = ue3::quat_rotate(rb.get_world_rot(), Vec3A::X);
-        let force = (boost_dir * (mutator_config.boost_accel_ground * mass)) * UU_TO_BT;
-        rb.add_impulse(Impulse::Linear((force * inv_mass) * TICK_TIME), false, true);
+        *linear_force += (boost_dir * (mutator_config.boost_accel_ground * mass)) * UU_TO_BT;
     }
 
-    fn update_boost(&mut self, rb: &mut RigidBody, mutator_config: &MutatorConfig) {
+    pub(super) fn update_boost(
+        &mut self,
+        boost_dir: Vec3A,
+        config: &CarTickConfig<'_>,
+        linear_force: &mut Vec3A,
+    ) {
+        let mutator_config = config.mutators;
+
+        // Update the stored fraction before converting to public boost units.
         if self.state.is_boosting {
-            let cost = mutator_config.boost_used_per_second * TICK_TIME;
-            self.state.boost = (self.state.boost - cost).max(0.0);
+            let amount = (self.state.car_boost_amount() - config.boost_cost).max(0.0);
+            self.state.set_car_boost_amount(amount);
+
             let depleted = self.state.boost == 0.0;
             let latch_expired = !self.state.controls.boost
                 && self.state.boosting_time >= car_consts::boost::MIN_TIME;
+
             if depleted || latch_expired {
                 self.state.is_boosting = false;
                 self.state.boosting_time = 0.0;
@@ -686,19 +765,22 @@ impl Car {
                 if mutator_config.recharge_boost_enabled
                     && self.state.time_since_boosted >= mutator_config.recharge_boost_delay
                 {
-                    self.state.boost += mutator_config.recharge_boost_per_second * TICK_TIME;
+                    let amount = self.state.car_boost_amount() + config.boost_recharge;
+                    self.state.set_car_boost_amount(amount);
                 }
             } else {
                 self.state.is_boosting = true;
                 self.state.boosting_time += TICK_TIME;
                 self.state.time_since_boosted = 0.0;
-                self.apply_boost_force(rb, mutator_config);
+
+                Self::apply_boost_force(boost_dir, mutator_config, linear_force);
             }
         } else if self.state.controls.boost && self.state.boost > 0.0 {
             self.state.is_boosting = true;
             self.state.boosting_time += TICK_TIME;
             self.state.time_since_boosted = 0.0;
-            self.apply_boost_force(rb, mutator_config);
+
+            Self::apply_boost_force(boost_dir, mutator_config, linear_force);
         } else {
             self.state.is_boosting = false;
             self.state.boosting_time = 0.0;
@@ -707,267 +789,24 @@ impl Car {
             if mutator_config.recharge_boost_enabled
                 && self.state.time_since_boosted >= mutator_config.recharge_boost_delay
             {
-                self.state.boost += mutator_config.recharge_boost_per_second * TICK_TIME;
+                let amount = self.state.car_boost_amount() + config.boost_recharge;
+                self.state.set_car_boost_amount(amount);
             }
         }
 
-        self.state.boost = self
-            .state
-            .boost
-            .clamp(0.0, mutator_config.car_max_boost_amount);
-    }
+        // Recompute the stored fraction only when the tank cap changes it.
+        if self.state.boost < 0.0 || self.state.boost > mutator_config.car_max_boost_amount {
+            let amount = self
+                .state
+                .boost
+                .clamp(0.0, mutator_config.car_max_boost_amount)
+                / 100.0;
+            self.state.set_car_boost_amount(amount);
 
-    /// Apply ongoing-flip vertical damping before wheel updates.
-    /// Keep flip timers unchanged until the per-car update.
-    pub(crate) fn apply_flip_zdamp_prepass(&mut self, collision_world: &mut DiscreteDynamicsWorld) {
-        if self.state.is_demoed || self.state.cache.is_on_ground || !self.state.is_flipping {
-            return;
-        }
-
-        if !(car_consts::flip::Z_DAMP_START..=car_consts::flip::TORQUE_TIME)
-            .contains(&self.state.flip_time)
-        {
-            return;
-        }
-
-        let rb = &mut collision_world.bodies_mut()[self.rigid_body_idx];
-        if rb.lin_vel.z < 0.0 || self.state.flip_time < car_consts::flip::Z_DAMP_END {
-            rb.lin_vel.z *= 1.0 - car_consts::flip::Z_DAMP_120;
-        }
-    }
-
-    pub(crate) fn pre_tick_update(
-        &mut self,
-        collision_world: &mut DiscreteDynamicsWorld,
-        rng: &mut Rng,
-        game_mode: GameMode,
-        mutator_config: &MutatorConfig,
-    ) {
-        debug_assert!(
-            self.bullet_vehicle.get_num_wheels() == 4 || self.bullet_vehicle.get_num_wheels() == 3
-        );
-
-        // One body lookup per tick: wheel impulses only change velocities,
-        // never the body slot, so `rb` stays valid for the whole pre-tick.
-        let rb = &mut collision_world.bodies_mut()[self.rigid_body_idx];
-        if self.state.is_demoed {
-            self.state.demo_respawn_timer = (self.state.demo_respawn_timer - TICK_TIME).max(0.0);
-            if self.state.demo_respawn_timer == 0.0 {
-                self.respawn(rb, rng, game_mode, mutator_config.car_spawn_boost_amount);
+            // Keep the documented tank cap when `max / 100` rounds upward.
+            if self.state.boost > mutator_config.car_max_boost_amount {
+                self.state.boost = mutator_config.car_max_boost_amount;
             }
-
-            rb.set_activation_state(ActivationState::DisableSimulation);
-            rb.collision_flags |= CollisionFlags::NoContactResponse as u8;
-            return;
         }
-
-        rb.force_activate();
-        rb.collision_flags &= !(CollisionFlags::NoContactResponse as u8);
-        self.state.controls = self.state.controls.clamp();
-
-        // Controls do not change until the next tick. The drive, sticky,
-        // auto-roll, and wheel-friction consumers use the same quantized
-        // throttle, so quantize it once.
-        let quant_throttle = quantize_axis_input(self.state.controls.throttle);
-
-        let forward_speed_uu = rb.get_forward_speed() * BT_TO_UU;
-        let jump_pressed = self.state.controls.jump && !self.state.cache.prev_controls.jump;
-        let num_wheels_in_contact = self.state.num_wheels_in_contact();
-
-        // The wheel contacts only change in `bullet_vehicle.update` below, so
-        // the sticky force and auto-roll share one upwards direction.
-        let mut cached_upwards_dir = None;
-        self.update_wheels(
-            rb,
-            forward_speed_uu,
-            quant_throttle,
-            mutator_config,
-            &mut cached_upwards_dir,
-        );
-
-        if self.state.cache.is_on_ground {
-            if self.state.is_flipping {
-                self.state.flip_time = 0.0;
-            }
-
-            self.state.is_flipping = false;
-        }
-
-        let was_is_jumping = self.state.is_jumping;
-        self.update_jump(rb, mutator_config, jump_pressed);
-        self.update_auto_flip(rb, mutator_config, jump_pressed);
-        let prev_is_flipping = self.state.is_flipping;
-        let prev_flip_time = self.state.flip_time;
-        let flip_ended = self.update_double_jump_or_flip(
-            rb,
-            mutator_config,
-            jump_pressed,
-            forward_speed_uu,
-            was_is_jumping,
-        );
-
-        if !self.state.cache.is_on_ground {
-            self.update_air_torque(
-                rb,
-                mutator_config,
-                num_wheels_in_contact,
-                quant_throttle,
-                prev_is_flipping,
-                prev_flip_time,
-            );
-        }
-
-        // Skip auto-roll on the tick a flip ends.
-        // The car still counts as flipping for auto-roll on its last flip tick.
-        // Auto-roll counts last tick's world-contact wheels only.
-        let world_wheels = usize::from(self.state.cache.world_wheels_prev);
-        if quant_throttle != 0.0
-            && !self.state.is_flipping
-            && !flip_ended
-            && world_wheels < 4
-            && (world_wheels > 0 || self.state.cache.world_contact_normal.is_some())
-        {
-            self.update_auto_roll(rb, world_wheels, &mut cached_upwards_dir);
-        }
-
-        self.state.cache.world_contact_normal = None;
-
-        self.update_boost(rb, mutator_config);
-
-        // The target uses the quantized throttle for wheel friction too.
-        // Boost remains its own force (and air boost-to-throttle stays).
-        self.bullet_vehicle.update(
-            collision_world,
-            TICK_TIME,
-            self.state.handbrake_val,
-            quant_throttle,
-            self.info.config.three_wheels,
-        );
-
-        self.update_contact_state(collision_world);
-    }
-
-    /// Refresh per-wheel contact reports and the world-contact gates.
-    ///
-    /// One wheel pass fills `wheels_with_contact`, `is_on_ground`,
-    /// `sticky_gate_prev`, and `world_wheels_prev`.
-    fn update_contact_state(&mut self, world: &DiscreteDynamicsWorld) {
-        let mut num_wheels_in_contact = 0u8;
-        let mut any_world_contact = false;
-        let mut world_contact_count = 0u8;
-        for (wheel, contact) in self
-            .bullet_vehicle
-            .wheels
-            .iter()
-            .zip(&mut self.state.cache.wheels_with_contact)
-        {
-            let hit = wheel.raycast_info.as_ref().map(|info| {
-                if info.is_in_contact_with_world {
-                    any_world_contact = true;
-                    world_contact_count += 1;
-                }
-
-                // Wheel traces run in Bullet units; report uu like `cast_rays`.
-                // Fraction is unitless, so BT lengths divide out.
-                let trace_len = (wheel.hard_point - info.contact_point).length();
-                RaycastHitInfo {
-                    hit_point: info.contact_point * BT_TO_UU,
-                    hit_normal: info.contact_normal,
-                    hit_fraction: trace_len / wheel.real_ray_length,
-                    user_info: world.bodies()[info.ground_body_idx].user_idx,
-                }
-            });
-            *contact = hit;
-            num_wheels_in_contact += u8::from(hit.is_some());
-        }
-        self.state.cache.is_on_ground = num_wheels_in_contact >= 3;
-        self.sticky_gate_prev = any_world_contact;
-        self.state.cache.world_wheels_prev = world_contact_count;
-    }
-
-    pub(crate) fn post_tick_update(&mut self, collision_world: &mut DiscreteDynamicsWorld) {
-        const START_SPEED_SQ: f32 =
-            car_consts::supersonic::START_SPEED * car_consts::supersonic::START_SPEED;
-        const MAINTAIN_MIN_SPEED_SQ: f32 =
-            car_consts::supersonic::MAINTAIN_MIN_SPEED * car_consts::supersonic::MAINTAIN_MIN_SPEED;
-
-        let rb = &collision_world.bodies()[self.rigid_body_idx];
-        if self.state.is_demoed {
-            return;
-        }
-
-        self.state.phys.rot_mat = rb.get_world_trans().matrix3;
-
-        let speed_squared = (rb.lin_vel * BT_TO_UU).length_squared();
-        if self.state.is_supersonic {
-            if speed_squared >= START_SPEED_SQ {
-                // Back above start speed: reset the maintain timer.
-                self.state.supersonic_grace_timer = 0.0;
-            } else if speed_squared < MAINTAIN_MIN_SPEED_SQ {
-                // Dropped below the minimum maintain speed: lose supersonic immediately.
-                self.state.is_supersonic = false;
-                self.state.supersonic_grace_timer = 0.0;
-            } else {
-                // Between maintain min and start speed: keep supersonic for the grace period.
-                self.state.supersonic_grace_timer += TICK_TIME;
-                if self.state.supersonic_grace_timer >= car_consts::supersonic::MAINTAIN_MAX_TIME {
-                    self.state.is_supersonic = false;
-                    self.state.supersonic_grace_timer = 0.0;
-                }
-            }
-        } else if speed_squared >= START_SPEED_SQ {
-            self.state.is_supersonic = true;
-            self.state.supersonic_grace_timer = 0.0;
-        } else {
-            self.state.supersonic_grace_timer = 0.0;
-        }
-
-        // Re-arm the jump when the car lands after an airborne tick.
-        if self.state.has_jumped
-            && !self.state.is_jumping
-            && self.state.cache.is_on_ground
-            && self.state.air_time > 0.0
-        {
-            let mut num_contacts = 0;
-            let all_contacts_extending = self
-                .bullet_vehicle
-                .wheels
-                .iter()
-                .filter_map(|wheel| wheel.raycast_info.as_ref())
-                .all(|info| {
-                    num_contacts += 1;
-                    info.suspension_relative_vel > 1.0
-                });
-            let leaving_ground = num_contacts != 0 && all_contacts_extending;
-            if !leaving_ground {
-                self.state.has_jumped = false;
-            }
-        } else if self.state.has_jumped
-            && !self.state.is_jumping
-            && self.state.cache.is_on_ground
-            && self.state.jump_ticks > car_consts::jump::SETTLED_REARM_TICKS
-        {
-            self.state.has_jumped = false;
-        }
-
-        self.state.bump_cooldown_timer = (self.state.bump_cooldown_timer - TICK_TIME).max(0.0);
-        self.state.cache.prev_controls = self.state.controls;
-    }
-
-    pub(crate) fn finish_physics_tick(&mut self, rb: &mut RigidBody) {
-        debug_assert_eq!(rb.world_array_idx, self.rigid_body_idx);
-
-        if self.state.is_demoed {
-            return;
-        }
-
-        if self.vel_impulse_cache != Vec3A::ZERO {
-            rb.lin_vel += self.vel_impulse_cache;
-            self.vel_impulse_cache = Vec3A::ZERO;
-        }
-
-        self.state.phys.pos = rb.get_world_trans().translation * BT_TO_UU;
-        self.state.phys.vel = rb.lin_vel * BT_TO_UU;
-        self.state.phys.ang_vel = rb.ang_vel;
     }
 }

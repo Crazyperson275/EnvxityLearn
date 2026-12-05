@@ -14,6 +14,7 @@ use crate::{
         linear_math::AffineExt,
     },
     shared::QuadRayInfo,
+    sim::UserInfoType,
 };
 
 #[derive(Clone)]
@@ -76,6 +77,9 @@ impl CollisionWorld {
 
         let invalidate_contacts = properties.invalidate_contacts;
         self.collision_objs[body_idx].update_physical_properties(properties);
+        self.broadphase_pair_cache
+            .note_dynamic_wheel_shape(&self.collision_objs[body_idx]);
+
         if invalidate_contacts {
             self.dispatcher1.clear_persistent_manifolds();
         }
@@ -84,7 +88,13 @@ impl CollisionWorld {
     }
 
     /// Update the proxy AABB for each body in `dynamic_body_idcs`.
+    ///
+    /// This does not write the dispatch raw AABB cache.
     pub fn update_aabbs(&mut self, dynamic_body_idcs: &[usize]) {
+        self.update_aabbs_impl::<false>(dynamic_body_idcs);
+    }
+
+    fn update_aabbs_impl<const SEED_DISPATCH_CACHE: bool>(&mut self, dynamic_body_idcs: &[usize]) {
         const CBT: Vec3A = Vec3A::splat(CONTACT_BREAKING_THRESHOLD);
 
         let Self {
@@ -106,19 +116,21 @@ impl CollisionWorld {
                 "dynamic body index {i} points at a static body"
             );
 
-            let mut aabb = col_obj
+            let raw_aabb = col_obj
                 .get_collision_shape()
                 .get_aabb(col_obj.get_world_trans());
+            if SEED_DISPATCH_CACHE {
+                dispatcher1.set_raw_body_aabb(i, raw_aabb);
+            }
 
-            aabb.min -= CBT;
-            aabb.max += CBT;
-
-            let mut aabb2 = col_obj
+            let interp_aabb = col_obj
                 .get_collision_shape()
                 .get_aabb(&col_obj.interp_world_trans);
-            aabb2.min -= CBT;
-            aabb2.max += CBT;
-            aabb += aabb2;
+
+            // The same padding applies to both bounds. Expand the union once.
+            let mut aabb = raw_aabb.combine(&interp_aabb);
+            aabb.min -= CBT;
+            aabb.max += CBT;
 
             debug_assert!(
                 (aabb.max - aabb.min).length_squared() < 1e12,
@@ -133,6 +145,11 @@ impl CollisionWorld {
                 dispatcher1,
             );
         }
+
+        let dynamic_handles = dynamic_body_idcs
+            .iter()
+            .map(|&index| collision_objs[index].get_broadphase_handle());
+        broadphase_pair_cache.reconcile_plane_pairs(dynamic_handles, dispatcher1);
     }
 
     pub fn perform_discrete_collision_detection<T: ContactAddedCallback>(
@@ -140,18 +157,30 @@ impl CollisionWorld {
         contact_added_callback: &mut T,
         dynamic_body_idcs: &[usize],
     ) {
-        self.update_aabbs(dynamic_body_idcs);
+        self.dispatcher1
+            .begin_dispatch_bounds(self.collision_objs.len());
+        self.update_aabbs_impl::<true>(dynamic_body_idcs);
+
+        // The discrete world already keeps the dynamic bodies in a list.
+        // A single ball body selects the static contact order. Do not scan
+        // every static body to find that out.
+        let ball_only_ball_idx = match dynamic_body_idcs {
+            [body_idx] if self.collision_objs[*body_idx].user_idx == UserInfoType::Ball => {
+                Some(*body_idx)
+            }
+            _ => None,
+        };
 
         self.dispatcher1.dispatch_all_collision_pairs(
             &self.collision_objs,
             &mut self.broadphase_pair_cache,
+            ball_only_ball_idx,
             contact_added_callback,
         );
     }
 
     pub(crate) fn quad_ray_test<T: QuadRayResultCallback>(
-        ray_from: &[Vec3A; 4],
-        ray_to: &[Vec3A; 4],
+        rays: &QuadRayInfo<'_>,
         co: &RigidBody,
         obj_idx: usize,
         result_callback: &mut T,
@@ -160,66 +189,77 @@ impl CollisionWorld {
         // body translation, so move world rays into mesh-local space.
         // Other shapes use the same inverse-transform path.
         if co.collision_flags & CollisionFlags::IdentityTransform != 0 {
-            Self::quad_ray_test_local(ray_from, ray_to, co, obj_idx, result_callback);
+            Self::quad_ray_test_local(*rays, co, obj_idx, result_callback);
             return;
         }
 
         // Fast path for translation-only bodies: local = world - translation.
         // Bit-identical to the transpose path for identity rotation.
         let co_trans = co.get_world_trans();
-        let (ray_from_local, ray_to_local) =
-            if co.collision_flags & CollisionFlags::NoAngularMotion != 0 {
-                let t = co_trans.translation;
-                (
-                    [
-                        ray_from[0] - t,
-                        ray_from[1] - t,
-                        ray_from[2] - t,
-                        ray_from[3] - t,
-                    ],
-                    [ray_to[0] - t, ray_to[1] - t, ray_to[2] - t, ray_to[3] - t],
-                )
-            } else {
-                let world_to_co = co_trans.transpose();
-                (
-                    [
-                        world_to_co.transform_point3a(ray_from[0]),
-                        world_to_co.transform_point3a(ray_from[1]),
-                        world_to_co.transform_point3a(ray_from[2]),
-                        world_to_co.transform_point3a(ray_from[3]),
-                    ],
-                    [
-                        world_to_co.transform_point3a(ray_to[0]),
-                        world_to_co.transform_point3a(ray_to[1]),
-                        world_to_co.transform_point3a(ray_to[2]),
-                        world_to_co.transform_point3a(ray_to[3]),
-                    ],
-                )
-            };
+        let ray_from = rays.ray_sources;
+        let ray_to = rays.ray_targets;
+        let translation_only = co.collision_flags & CollisionFlags::NoAngularMotion != 0;
+        let (ray_from_local, ray_to_local) = if translation_only {
+            let t = co_trans.translation;
+            (
+                [
+                    ray_from[0] - t,
+                    ray_from[1] - t,
+                    ray_from[2] - t,
+                    ray_from[3] - t,
+                ],
+                [ray_to[0] - t, ray_to[1] - t, ray_to[2] - t, ray_to[3] - t],
+            )
+        } else {
+            let world_to_co = co_trans.transpose();
+            (
+                [
+                    world_to_co.transform_point3a(ray_from[0]),
+                    world_to_co.transform_point3a(ray_from[1]),
+                    world_to_co.transform_point3a(ray_from[2]),
+                    world_to_co.transform_point3a(ray_from[3]),
+                ],
+                [
+                    world_to_co.transform_point3a(ray_to[0]),
+                    world_to_co.transform_point3a(ray_to[1]),
+                    world_to_co.transform_point3a(ray_to[2]),
+                    world_to_co.transform_point3a(ray_to[3]),
+                ],
+            )
+        };
 
-        Self::quad_ray_test_local(&ray_from_local, &ray_to_local, co, obj_idx, result_callback);
+        let local_rays = if translation_only && co_trans.translation.is_finite() {
+            // Subtracting the same offset from each endpoint preserves its
+            // order on each axis. Translate the existing union instead.
+            QuadRayInfo {
+                ray_sources: &ray_from_local,
+                ray_targets: &ray_to_local,
+                aabb: rays.aabb - co_trans.translation,
+                lambda_max: rays.lambda_max,
+            }
+        } else {
+            QuadRayInfo::new(&ray_from_local, &ray_to_local)
+        };
+        Self::quad_ray_test_local(local_rays, co, obj_idx, result_callback);
     }
 
     fn quad_ray_test_local<T: QuadRayResultCallback>(
-        ray_from_local: &[Vec3A; 4],
-        ray_to_local: &[Vec3A; 4],
+        mut rays: QuadRayInfo<'_>,
         co: &RigidBody,
         obj_idx: usize,
         result_callback: &mut T,
     ) {
         let mut rcb = BridgeTriQuadRayCallback {
-            from: ray_from_local,
-            to: ray_to_local,
+            from: rays.ray_sources,
+            to: rays.ray_targets,
             hit_fraction: result_callback.get_base().closest_hit_fraction,
             collision_obj: co,
             collision_obj_idx: obj_idx,
             result_callback,
         };
 
-        let mut ray_info = QuadRayInfo::new(ray_from_local, ray_to_local);
-        ray_info.lambda_max = rcb.hit_fraction;
-
+        rays.lambda_max = rcb.hit_fraction;
         co.get_collision_shape()
-            .perform_quad_raycast(&mut rcb, &mut ray_info);
+            .perform_quad_raycast(&mut rcb, &mut rays);
     }
 }

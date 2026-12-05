@@ -1,6 +1,9 @@
 #pragma once
 #include "Framework.h"
+#include <atomic>
 #include <exception>
+#include <functional>
+#include <memory>
 #include <mutex>
 
 #include "thread_pool.h"
@@ -45,17 +48,21 @@ namespace RLGC {
 
 		void StartBatchedJobs(std::function<void(int)> func, int num, bool async) {
 
-			// A few ranges per thread instead of one: on hybrid CPUs (fast + slow cores,
-			// like Intel P/E) equal per-thread ranges stall every batch on the slowest
-			// worker, while finer ranges let fast workers drain the queue and even out.
-			// One range per index was also tried and was slower (queue contention).
-			constexpr int RANGES_PER_THREAD = 4;
-			int numJobs = RS_MIN(num, GetNumThreads() * RANGES_PER_THREAD);
+			// One job per thread, each claiming the next index from a shared counter until
+			// none are left. Balances hybrid CPUs (fast + slow cores, like Intel P/E) per
+			// index, without the per-range enqueues and the dp pool's mutex-locked steal
+			// loop that idle workers spun in while fixed ranges were still queued
+			struct Batch {
+				std::function<void(int)> func;
+				std::atomic<int> next = 0;
+			};
+			auto batch = std::make_shared<Batch>();
+			batch->func = std::move(func);
+			int numJobs = RS_MIN(num, GetNumThreads());
 			for (int job = 0; job < numJobs; job++) {
-				int start = num * job / numJobs, end = num * (job + 1) / numJobs;
-				StartJobAsync([func, start, end] {
-					for (int i = start; i < end; i++)
-						func(i);
+				StartJobAsync([batch, num] {
+					for (int i; (i = batch->next.fetch_add(1, std::memory_order_relaxed)) < num;)
+						batch->func(i);
 				});
 			}
 

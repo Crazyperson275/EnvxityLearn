@@ -34,7 +34,7 @@ from .kl import KLController, KLControllerConfig
 from .metrics import Report, Wandb
 from .opponents import PFSPConfig, PastOpponentManager, StaticPolicy
 from .ppo import GRAPH_CAPTURE_LOCK, PPO, GraphedActor, PPOConfig, PhaseTimer, makeActorFor, policyProbs
-from .rewardschedule import RewardScheduler
+from .rewardschedule import RewardAutoTuner, RewardScheduler
 from .distill import (TRANSFER_PULL_FREE_WEIGHT, TeacherPull, loadTeacher, makeObsAdapter,
                       runDistillation, transferPullWeightAt)
 from .versions import PolicyVersions, SkillTrackerConfig
@@ -235,6 +235,11 @@ class LearnerConfig:
     # names are a startup error. Empty = weights stay whatever makeEnv set
     rewardSchedules: dict = field(default_factory=dict)
 
+    # Auto-tuned reward weights {rewardName: (budget, minWeight, maxWeight)}, see
+    # RewardAutoTuner. Starts from the makeEnv weight, saved in the checkpoint.
+    # Needs addRewardsToMetrics
+    rewardAutoTune: dict = field(default_factory=dict)
+
     # Adapts ppo.entropyScale each iteration to track a scheduled entropy target
     entropyController: EntropyControllerConfig = field(default_factory=EntropyControllerConfig)
 
@@ -433,6 +438,11 @@ class Learner:
             vizRewards=cfg.renderMode or cfg.vizRewards)
         self.rewardScheduler = RewardScheduler(cfg.rewardSchedules, self.envSet) if cfg.rewardSchedules else None
         self.backups = Backups(makeEnv, envs[0], self.envSet.rewardNames)
+        self.rewardTuner = None
+        if cfg.rewardAutoTune and not cfg.renderMode:
+            assert cfg.addRewardsToMetrics, "cfg.rewardAutoTune needs cfg.addRewardsToMetrics"
+            self.rewardTuner = RewardAutoTuner(cfg.rewardAutoTune, self.envSet,
+                                               [weight for _, weight in envs[0].rewards], cfg.rewardSchedules)
 
         print("\tMaking PPO learner...")
         self.ppo = PPO(
@@ -636,6 +646,7 @@ class Learner:
         tm = dict.fromkeys(("Reset", "Obs Copy", "Main Infer", "Opp Infer", "Second Half",
                             "Callbacks", "Bookkeeping", "Opp Refresh"), 0.0)
         completed = numSteps = 0
+        tuneSums = 0
 
         while completed < cfg.ppo.timestepsPerIteration:
             if stopEvent is not None and stopEvent.is_set():
@@ -739,6 +750,8 @@ class Learner:
                 self.stepCallback(envSet, report)
             if cfg.addRewardsToMetrics and self.collectRng.integers(cfg.rewardSampleRandInterval) == 0:
                 self.addRewardMetrics(report)
+            if self.rewardTuner:  # Every step and game: dashes are far too rare to sample
+                tuneSums = tuneSums + np.asarray(self.rewardTuner.sample(envSet.getLastRewards()))
             t6 = time.perf_counter()
             tm["Callbacks"] += t6 - t5
 
@@ -769,6 +782,8 @@ class Learner:
         report["Env Step Time"] = tm["Reset"] + tm["Second Half"]
         for name, val in tm.items():
             report["Timing/Collect " + name] = val
+        if self.rewardTuner:
+            self.rewardTuner.record(report, tuneSums, numSteps)
         return numSteps * int(self.trainMask.sum())
 
     # _keep() for the observations, rounded to fp16 on the way if collectHalf
@@ -1136,6 +1151,8 @@ class Learner:
                 self.opponents.refreshDue = True
             else:
                 self.opponents.refresh(report)
+        if self.rewardTuner:
+            self.rewardTuner.onIteration(report)
         # Entropy first: the LR controller reads its target for the growth gate
         if self.entropyController:
             self.entropyController.onIteration(report, self.totalTimesteps)
@@ -1252,7 +1269,9 @@ class Learner:
             elif self.lastSavedTimesteps != self.totalTimesteps:
                 self.save()
             print("Backing up...")
-            weights = self.rewardScheduler.last if self.rewardScheduler else {}
+            weights = dict(self.rewardScheduler.last) if self.rewardScheduler else {}
+            if self.rewardTuner:
+                weights.update(self.rewardTuner.indexWeights())
             folder = self.backups.write(cfg, cfg.checkpointFolder, cfg.backupFolder,
                                         self.totalTimesteps, weights, auto)
             print(f' > Backed up to "{os.path.abspath(folder)}"')
@@ -1667,6 +1686,8 @@ class Learner:
             self.versions.save()
         if self.entropyController:
             stats["entropyController"] = self.entropyController.state()
+        if self.rewardTuner:
+            stats["rewardTuner"] = self.rewardTuner.state()
         if self.klController:
             stats["klController"] = self.klController.state()
         if self.earlyStop:
@@ -1813,6 +1834,8 @@ class Learner:
                 vars(self.returnStat).update(stats["returnStat"])
             if self.versions:
                 self.versions.loadSkillState(stats)
+            if self.rewardTuner and "rewardTuner" in stats:
+                self.rewardTuner.loadState(stats["rewardTuner"])
             if self.entropyController and "entropyController" in stats:
                 self.entropyController.loadState(stats["entropyController"])
             if self.klController and "klController" in stats:

@@ -18,7 +18,7 @@
 #include <atomic>
 #include <mutex>
 
-static constexpr int X_CACHE_VERSION = 8;
+static constexpr int X_CACHE_VERSION = 9;
 
 struct XScn {
 	Vec pos, vel, fwd, target;

@@ -13,13 +13,14 @@
 # 6. PPO.learn() smoke step on synthetic experience
 import copy
 import os
+import tempfile
 import sys
 
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from learn.muon import MuonAdamW, zeropowerNS  # noqa: E402
-from learn.ppo import PPO, PPOConfig  # noqa: E402
+from learn.ppo import PPO, PPOConfig, loadPPO  # noqa: E402
 
 DEV = torch.device("cuda")
 OBS, ACTIONS = 167, 90
@@ -125,6 +126,29 @@ def routingChecks():
     fakeGrads(ppo, 1)
     stepAll(ppo)
     check(all(torch.isfinite(p).all() for m in ppo.models.values() for p in m.parameters()), "attention: step is finite")
+
+    cfg.sharedHead.layerSizes = [1024]
+    ppo = PPO(query + token * 5, ACTIONS, cfg, DEV, query, token)
+    enc = ppo.models["sharedHead"][0]
+    muonIds = {id(p) for p in groupsOf(ppo.optims["sharedHead"])[True]}
+    check(id(enc.queryEmbed[0].weight) not in muonIds and id(enc.tokenEmbed[0].weight) not in muonIds
+          and id(ppo.models["sharedHead"][1].weight) in muonIds, "shared attention: embeds on Adam, shared layer on Muon")
+    check(all(id(b.keyValue.weight) in muonIds and b.keyValue.weight._muonSplit == 2 for b in enc.blocks),
+          "shared attention: fused K|V split in 2")
+    check(id(ppo.models["policy"][0].weight) in muonIds | {id(p) for p in groupsOf(ppo.optims["policy"])[True]},
+          "shared attention: first policy layer on Muon")
+    obs = torch.randn(8, query + token * 5, device=DEV)
+    with torch.autocast("cuda", enabled=ppo.useFP16):
+        h = ppo.head(obs)
+        loss = ppo.models["policy"](h).float().pow(2).mean() + ppo.models["critic"](h).float().pow(2).mean()
+    ppo.scaler.scale(loss).backward()
+    check(all(p.grad is not None for p in ppo.models["sharedHead"].parameters()), "shared attention: gradients reach the encoder")
+    with tempfile.TemporaryDirectory() as folder:
+        torch.save(ppo.state(), os.path.join(folder, "models.pt"))
+        loaded = loadPPO(folder, DEV, ACTIONS, query, token)
+    masks = torch.ones(8, ACTIONS, dtype=torch.bool, device=DEV)
+    with torch.no_grad():
+        check(torch.allclose(loaded.policyProbs(obs, masks), ppo.policyProbs(obs, masks)), "shared attention: save -> loadPPO")
 
 
 def updateSizeChecks():

@@ -22,7 +22,7 @@ def makeEnv(idx):
         #(sim.ZeroSumReward(sim.TouchBallReward(), 1, 1), 3),
         #(sim.ZeroSumReward(sim.StrongTouchReward(), 1, 1), 50),
         #(sim.ZeroSumReward(sim.AirTouchReward(), 1, 1), 60),
-        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 0, 1), 0.15),
+        (sim.ZeroSumReward(sim.PossessionReward(stepInterval=2), 0, 1), 0.25),
         #(sim.ZeroSumReward(sim.AerialDistanceReward(0, 125, minSeparation=0.0), 1, 1), 1),
 
         #Movement
@@ -42,13 +42,14 @@ def makeEnv(idx):
         (sim.GoalReward(), 250),
     ]
 
-    env.terminals = [sim.NoTouchCondition(10), sim.GoalScoreCondition(), sim.TimeoutCondition(300)]
-    env.obsBuilder = sim.EnvixityOBSPadded(maxPlayers=3)
+    env.terminals = [sim.NoTouchCondition(10), sim.GoalScoreCondition()]
+    # attention=True: query + tokens for cfg.ppo.attention; ballPred adds 5 predicted ball tokens (0.25-2s)
+    env.obsBuilder = sim.EnvixityOBSPadded(maxPlayers=3, ballPred=True, attention=True)
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([
-        (sim.KickoffMutator(), 0.5),
-        (sim.RandomMutator(True, True, False), 0.3),
-        (sim.RandomMutator(True, True, True), 0.2)
+        (sim.KickoffMutator(), 0.3),
+        (sim.RandomMutator(True, True, False), 0.4),
+        (sim.RandomMutator(True, True, True), 0.3)
 
     ])
     return env
@@ -85,7 +86,7 @@ def main():
     cfg.actionDelay = cfg.tickSkip - 1
     cfg.randomSeed = -1
 
-    ts_itr = 2_000_000
+    ts_itr = 1_00_000
 
     cfg.ppo.timestepsPerIteration = ts_itr
     cfg.ppo.batchSize = ts_itr
@@ -101,7 +102,8 @@ def main():
     # wandb run name. Change it (e.g. "rlmind-run-2") to start a new wandb run with clean
     # graphs; the model carries on from its checkpoint. Restarts with the same name
     # keep logging to the same run
-    cfg.metricsRunName = "cata1.2 1s"
+    cfg.metricsRunName = "cata3 1s attn"
+    # The attention model can't resume the flat run's checkpoints, so it gets its own folder
 
     # Press 'B' while training to back up the model, all settings, the rewards and this
     # file to cfg.backupFolder. tsPerBackup > 0 also does it every that many steps,
@@ -126,7 +128,15 @@ def main():
     # Last run averaged |adv| = 0.23, this centers it to ~0.8 and mean-centers each batch
     cfg.ppo.normalizeAdvantages = True
 
-    cfg.ppo.sharedHead.layerSizes = [2048, 1024, 1024]  # Must leave blank if attention
+    # Attention encoder (learn/ppo.py AttentionEncoder): the self query attends to the ball,
+    # ball prediction and car tokens; policy/critic layers below run on its output
+    cfg.ppo.attention = True
+    cfg.ppo.attentionSize = 128
+    cfg.ppo.attentionHeads = 4
+    cfg.ppo.attentionBlocks = 2
+    # [] = policy and critic each get their own encoder; e.g. [1024] = one encoder into a
+    # shared layer feeding both. Changing it needs a fresh checkpoint folder
+    cfg.ppo.sharedHead.layerSizes = [1024, 1024, 1024]
     cfg.ppo.policy.layerSizes = [1024, 1024]
     cfg.ppo.critic.layerSizes = [1024, 1024]
 
@@ -142,7 +152,7 @@ def main():
     # variance matched Adam (0.54) with lower, steadier KL/clip fraction than Adam
     # (clip fraction <= 1% vs Adam's ~20% early)
     for modelCfg in (cfg.ppo.sharedHead, cfg.ppo.policy, cfg.ppo.critic):
-        modelCfg.optim = "muon"
+        modelCfg.optim = "adamw"
     cfg.ppo.muonLRScale = 1.0
     cfg.ppo.muonMomentum = 0.95
     cfg.ppo.muonWeightDecay = 0  # Matches the Adam baseline (no decay)
@@ -165,7 +175,7 @@ def main():
     # its best period by minDelta (plus zScore standard errors) for patienceSteps. Each new best is copied to checkpoints/best.
     # A stopped run stops again on resume: raise patienceSteps or set resetOnStart
     cfg.earlyStop.enabled = True
-    cfg.earlyStop.patienceSteps = 5_000_000_000
+    cfg.earlyStop.patienceSteps = 10_000_000_000
     cfg.earlyStop.minDelta = 10.0
 
     # Health-aware LR controller: holds the real update size (Post-Update KL, measured
@@ -187,7 +197,9 @@ def main():
     # too (this 1v1 model teaching the 2v2 student): the teacher watches a projected
     # obs - itself + the opponent nearest the ball - so its 1s habits become the
     # baseline that PPO then shapes into real 2s play. Ignored when resuming a checkpoint
-    cfg.transferFrom = r"out/build/x64-RelWithDebInfo/other models/1s 18.5b"
+    # This flat envixityobspadded:1 model (maxPlayers=3) watches the attention env through
+    # distill's makeEnvixityAttnGather (same maxPlayers only)
+    #cfg.transferFrom = r"out/build/x64-RelWithDebInfo/other models/1s 18.5b"
     cfg.transferDistillSteps = 20_000_000          # total env steps of distillation
     cfg.transferDistillPhaseSteps = 500_000       # steps per phase (budget/this = phase count)
     cfg.transferDistillEpochs = 2
@@ -281,6 +293,15 @@ def main():
         #"PossessionReward": (0.75, 0.25, 5_000_000_000),  # keep a floor of it"
     }
 
+
+    # Auto-tuned weights: {name: (budget, minWeight, maxWeight)}. The weight moves so the
+    # reward pays about `budget` per player step: up while the bot rarely does it, down
+    # as it does it more (so it can't farm it). Starts at the makeEnv weight. Watch
+    # "Reward Weight/..." and "Reward Tune/... Rate" in wandb
+    cfg.rewardAutoTune = {
+       #"ChainDashReward": (0.01, 0.001, 300),
+       #"WavedashReward": (0.004, 0, 300)
+    }
 
     cfg.renderTimeScale = 1.5
     cfg.sendMetrics = True  # wandb

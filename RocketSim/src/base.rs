@@ -11,12 +11,15 @@ use log::{info, warn};
 use rustc_hash::FxHashMap;
 
 use crate::{
-    bullet::collision::shapes::bvh_triangle_mesh_shape::BvhTriangleMeshShape,
+    bullet::collision::shapes::bvh_triangle_mesh_shape::{
+        BvhTriangleMeshShape, WorldTrianglePlane,
+    },
     logging,
     sim::{
         GameMode,
         collision_mesh_file::{
             COLLISION_MESH_BASE_PATH, COLLISION_MESH_FILE_EXTENSION, CollisionMeshFile,
+            CollisionMeshLocalFrame,
         },
     },
 };
@@ -40,12 +43,74 @@ pub(crate) static ARENA_COLLISION_MESH_FILES: RwLock<
     Option<FxHashMap<GameMode, Vec<CollisionMeshFile>>>,
 > = RwLock::new(None);
 
-/// Returns `true` after a successful [`init`]/[`init_from_default`]/[`init_from_mem`] call.
+/// Returns `true` after a successful [`init`]/[`init_from_default`]/[`init_from_mem`]/
+/// [`init_from_mem_with_local_frames`] call.
+///
+/// The flag is set only after the collision mesh stores are published. A `true`
+/// result therefore makes the published meshes visible to readers. Use this
+/// function as the readiness gate for mesh-backed operations.
 ///
 /// Use this function to guard one-time setup in a binary that can start
 /// initialization from more than one entry point.
 pub fn is_initialized() -> bool {
     HAS_INITIALIZED_LOCK.get().is_some()
+}
+
+/// Returns the game modes whose collision meshes are available.
+///
+/// The result is in [`GameMode`] declaration order. [`GameMode::TheVoid`] is
+/// always included because it needs no arena meshes. The aliases
+/// [`GameMode::Heatseeker`] and [`GameMode::Snowday`] are included when the
+/// Soccar meshes are loaded.
+///
+/// This function reports mesh-backed modes only after initialization completes
+/// and [`is_initialized`] returns `true`. Meshes are not a ready result while
+/// another thread is still publishing them. Before initialization completes,
+/// the result is `[GameMode::TheVoid]`. This function never reports a mode
+/// whose meshes are not loaded.
+///
+/// # Example
+///
+/// ```no_run
+/// use rocketsim::{GameMode, loaded_mesh_modes};
+///
+/// let modes = loaded_mesh_modes();
+/// assert!(modes.contains(&GameMode::TheVoid));
+/// ```
+#[must_use]
+pub fn loaded_mesh_modes() -> Vec<GameMode> {
+    const ALL_MODES: [GameMode; 6] = [
+        GameMode::Soccar,
+        GameMode::Hoops,
+        GameMode::Heatseeker,
+        GameMode::Snowday,
+        GameMode::Dropshot,
+        GameMode::TheVoid,
+    ];
+
+    // Read the readiness gate first. The gate is set after both mesh maps are
+    // published, so a `true` result makes the map contents visible here. A
+    // concurrent initializer can publish the maps before it sets the gate, and
+    // this function then reports only `TheVoid` until initialization finishes.
+    if !is_initialized() {
+        return vec![GameMode::TheVoid];
+    }
+
+    // A panic in `init` can poison the lock. The published data is still valid
+    // because publication is one atomic write of both maps.
+    let collision_mesh_files = ARENA_COLLISION_MESH_FILES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(loaded) = collision_mesh_files.as_ref() else {
+        return vec![GameMode::TheVoid];
+    };
+
+    ALL_MODES
+        .into_iter()
+        .filter(|&game_mode| {
+            game_mode == GameMode::TheVoid || loaded.contains_key(&canonical_mesh_mode(game_mode))
+        })
+        .collect()
 }
 
 /// Returns a copy of the loaded `.cmf` files for a game mode.
@@ -55,17 +120,59 @@ pub fn is_initialized() -> bool {
 ///
 /// # Panics
 ///
-/// Panics if RocketSim was not initialized with [`init`] first.
+/// Panics if RocketSim was not initialized with [`init`] first, or if the
+/// mode's meshes are not loaded. Use
+/// [`try_get_arena_collision_mesh_files`] to report these cases as errors.
 pub fn get_arena_collision_mesh_files(game_mode: GameMode) -> Vec<CollisionMeshFile> {
-    let collision_mesh_files = ARENA_COLLISION_MESH_FILES.read().unwrap();
-    let meshes_mode = match game_mode {
-        GameMode::Hoops => game_mode,
-        GameMode::Dropshot => game_mode,
-        GameMode::TheVoid => return Vec::new(),
-        _ => GameMode::Soccar,
-    };
+    try_get_arena_collision_mesh_files(game_mode).unwrap_or_else(|error| panic!("{error}"))
+}
 
-    collision_mesh_files.as_ref().unwrap()[&meshes_mode].clone()
+/// Returns a copy of the loaded `.cmf` files for a game mode, if available.
+///
+/// `Heatseeker`, `Snowday`, and `Soccar` all share the Soccar meshes.
+/// `TheVoid` needs no meshes, so this returns an empty [`Vec`] without a
+/// successful initialization.
+///
+/// Mesh data is available only after initialization completes and
+/// [`is_initialized`] returns `true`. A thread that publishes meshes before it
+/// sets the readiness gate is not visible as ready.
+///
+/// # Errors
+///
+/// Return [`ErrorKind::NotFound`] when RocketSim is not initialized, when
+/// initialization is still in progress, or when the mode's mesh set is not
+/// loaded.
+pub fn try_get_arena_collision_mesh_files(game_mode: GameMode) -> IoResult<Vec<CollisionMeshFile>> {
+    if game_mode == GameMode::TheVoid {
+        return Ok(Vec::new());
+    }
+
+    // Read the readiness gate first. See `loaded_mesh_modes`.
+    if !is_initialized() {
+        return Err(IoError::new(
+            ErrorKind::NotFound,
+            "RocketSim collision meshes are not initialized - call init(..) first",
+        ));
+    }
+
+    let mesh_mode = canonical_mesh_mode(game_mode);
+    let collision_mesh_files = ARENA_COLLISION_MESH_FILES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(loaded) = collision_mesh_files.as_ref() else {
+        return Err(IoError::new(
+            ErrorKind::NotFound,
+            "RocketSim collision meshes are not initialized - call init(..) first",
+        ));
+    };
+    let meshes = loaded.get(&mesh_mode).ok_or_else(|| {
+        IoError::new(
+            ErrorKind::NotFound,
+            format!("no {} collision meshes are loaded", mesh_mode.name()),
+        )
+    })?;
+
+    Ok(meshes.clone())
 }
 
 /// Initializes RocketSim from the default `./collision_meshes/` folder.
@@ -183,7 +290,9 @@ fn init_from_path(collision_meshes_folder: &Path, silent: bool) -> IoResult<()> 
 /// `TheVoid` does not load meshes.
 ///
 /// Modes with no entry remain unloaded. Creating an [`crate::Arena`] for an
-/// unloaded mode will panic. Initialization publishes no meshes on failure,
+/// unloaded mode with [`crate::Arena::new`] will panic. Use
+/// [`crate::Arena::try_new_with_config`] or [`loaded_mesh_modes`] to handle
+/// this case without a panic. Initialization publishes no meshes on failure,
 /// so callers can correct the input and retry.
 ///
 /// # Errors
@@ -198,6 +307,73 @@ where
     I: IntoIterator<Item = (GameMode, V)>,
     V: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
+{
+    init_from_mem_with_local_frames(
+        byte_mesh_file_map,
+        std::iter::empty::<((GameMode, u32), CollisionMeshLocalFrame)>(),
+        silent,
+    )
+}
+
+/// Returns the canonical mesh mode for a game mode.
+///
+/// `Heatseeker` and `Snowday` use the `Soccar` mesh set. Other modes keep
+/// their own set.
+pub(crate) fn canonical_mesh_mode(game_mode: GameMode) -> GameMode {
+    match game_mode {
+        GameMode::Heatseeker | GameMode::Snowday => GameMode::Soccar,
+        mode => mode,
+    }
+}
+
+/// Returns true when a component-local frame changes the stored triangle shape.
+///
+/// A pure translation keeps the geometry. A replaced or reordered vertex table
+/// needs the stored triangle planes for the box-mesh normal gate. The test is
+/// exact: even a low-bit change selects the stored plane.
+fn local_frame_needs_stored_triangle_planes(
+    frame: &CollisionMeshLocalFrame,
+    world: &[Vec3A],
+) -> bool {
+    frame.vertices.len() != world.len()
+        || frame
+            .vertices
+            .iter()
+            .zip(world)
+            .any(|(local, world)| *local + frame.translation != *world)
+}
+
+/// Initializes RocketSim from `.cmf` bytes and exact component-local frames.
+///
+/// This function behaves like [`init_from_mem`], but it lets you supply exact
+/// local coordinates for selected components. A supplied frame replaces any
+/// built-in frame for that component.
+///
+/// Frame keys are `(game_mode, mesh_hash)`. Use the canonical mesh mode:
+/// `Heatseeker` and `Snowday` map to `Soccar`. The frame must supply one
+/// vertex per mesh vertex, in mesh order. The world vertices and the mesh
+/// hash do not change. The frame only overrides the local mesh and the
+/// component translation.
+///
+/// # Errors
+///
+/// Returns an I/O error on truncated data. Returns `InvalidInput` for a
+/// duplicate mesh mode or a duplicate frame key. Returns `InvalidData` for
+/// incomplete meshes, a frame with the wrong vertex count, a frame with a
+/// non-finite value, or a frame that matches no supplied mesh component.
+/// The function publishes no meshes on failure.
+///
+/// See [`init`] for the once-only semantics and the `silent` flag.
+pub fn init_from_mem_with_local_frames<I, V, B, F>(
+    byte_mesh_file_map: I,
+    local_frames: F,
+    silent: bool,
+) -> IoResult<()>
+where
+    I: IntoIterator<Item = (GameMode, V)>,
+    V: IntoIterator<Item = B>,
+    B: AsRef<[u8]>,
+    F: IntoIterator<Item = ((GameMode, u32), CollisionMeshLocalFrame)>,
 {
     if !silent {
         let _ = logging::try_init();
@@ -214,6 +390,21 @@ where
         return Ok(());
     }
 
+    let mut local_frames_by_key: FxHashMap<(GameMode, u32), CollisionMeshLocalFrame> =
+        FxHashMap::default();
+    for ((game_mode, hash), frame) in local_frames {
+        let key = (canonical_mesh_mode(game_mode), hash);
+        if local_frames_by_key.insert(key, frame).is_some() {
+            return Err(IoError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "local frame for {} mesh {hash:#010x} was supplied more than once",
+                    key.0.name()
+                ),
+            ));
+        }
+    }
+
     info!("Initializing RocketSim, originally by ZealanL and ported to Rust by VirxEC...");
 
     let start_time = Instant::now();
@@ -223,11 +414,10 @@ where
     let mut arena_collision_mesh_files = FxHashMap::default();
 
     for (game_mode, byte_mesh_files) in byte_mesh_file_map {
-        let game_mode = match game_mode {
-            GameMode::Heatseeker | GameMode::Snowday => GameMode::Soccar,
-            GameMode::TheVoid => continue,
-            mode => mode,
-        };
+        if game_mode == GameMode::TheVoid {
+            continue;
+        }
+        let game_mode = canonical_mesh_mode(game_mode);
         if arena_collision_mesh_files.contains_key(&game_mode) {
             return Err(IoError::new(
                 ErrorKind::InvalidInput,
@@ -240,7 +430,7 @@ where
         let mut target_hashes = game_mode.get_hashes();
 
         for (i, entry) in byte_mesh_files.into_iter().enumerate() {
-            let mesh_file = CollisionMeshFile::read_from_bytes(entry.as_ref())?;
+            let mut mesh_file = CollisionMeshFile::read_from_bytes(entry.as_ref())?;
             let hash = mesh_file.get_hash();
             let Some(hash_count) = target_hashes.get_mut(&hash) else {
                 warn!(
@@ -251,6 +441,10 @@ where
                 );
                 continue;
             };
+
+            if let Some(frame) = local_frames_by_key.remove(&(game_mode, hash)) {
+                mesh_file.set_local_frame(frame)?;
+            }
 
             if *hash_count > 0 {
                 return Err(IoError::new(
@@ -297,15 +491,40 @@ where
         arena_collision_mesh_files.insert(game_mode, mesh_files);
     }
 
+    if !local_frames_by_key.is_empty() {
+        let mut unused: Vec<_> = local_frames_by_key
+            .keys()
+            .map(|(mode, hash)| format!("{} {hash:#010x}", mode.name()))
+            .collect();
+        unused.sort_unstable();
+        return Err(IoError::new(
+            ErrorKind::InvalidData,
+            format!(
+                "local frame data has components that are not in the mesh set: {}",
+                unused.join(", ")
+            ),
+        ));
+    }
+
     let mut arena_collision_shapes = FxHashMap::default();
     for (&game_mode, mesh_files) in &arena_collision_mesh_files {
         let meshes = mesh_files
             .iter()
-            .map(|mesh_file| ArenaCollisionMesh {
-                shape: Arc::new(BvhTriangleMeshShape::new(
-                    mesh_file.make_bullet_mesh_local(),
-                )),
-                translation: mesh_file.component_translation(),
+            .map(|mesh_file| {
+                let world_triangle_planes = mesh_file
+                    .local_frame()
+                    .filter(|frame| {
+                        local_frame_needs_stored_triangle_planes(frame, mesh_file.get_vertices())
+                    })
+                    .map(|_| WorldTrianglePlane::from_mesh(&mesh_file.make_bullet_mesh()));
+
+                ArenaCollisionMesh {
+                    shape: Arc::new(BvhTriangleMeshShape::new(
+                        mesh_file.make_bullet_mesh_local(),
+                        world_triangle_planes,
+                    )),
+                    translation: mesh_file.component_translation(),
+                }
             })
             .collect();
         arena_collision_shapes.insert(game_mode, meshes);

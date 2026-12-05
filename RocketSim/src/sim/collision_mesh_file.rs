@@ -1,6 +1,8 @@
 use std::{
-    io::{Cursor, Result as IoResult},
+    io::{Cursor, Error as IoError, ErrorKind, Result as IoResult},
+    mem::size_of,
     num::Wrapping,
+    sync::Arc,
 };
 
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -9,17 +11,30 @@ use log::info;
 
 use crate::bullet::collision::shapes::triangle_mesh::TriangleMesh;
 
+mod goal_frames;
+
 /// Default folder searched by [`crate::init_from_default`] (`./collision_meshes/`).
 pub const COLLISION_MESH_BASE_PATH: &str = "./collision_meshes/";
 /// Mesh file extension (`.cmf`) scanned by [`crate::init`].
 pub const COLLISION_MESH_FILE_EXTENSION: &str = "cmf";
 
-/// Recovered north/south goal component translation in Bullet units.
-/// Target runtime proves GJK input transB is (0, +102.4, 0) for north-goal
-/// triangles and symmetric (0, -102.4, 0) south. 102.4 BT equals the
-/// 5120 UU back-wall plane (BT_TO_UU is 50). Only goal components use a
-/// non-zero translation. All other components stay at identity.
+/// Fallback goal translation in Bullet units, equal to 5120 uu.
+/// Known goal meshes use their exact local frames instead.
 pub const GOAL_COMPONENT_TRANSLATION_BT: f32 = 102.4;
+
+/// Exact component-local mesh data supplied to
+/// [`crate::init_from_mem_with_local_frames`].
+///
+/// `vertices` must be in the same order as the mesh vertices. `translation`
+/// must be used with these vertices. World vertices and the mesh hash do not
+/// change.
+#[derive(Debug, Clone)]
+pub struct CollisionMeshLocalFrame {
+    /// Rigid-body translation that must be used with these vertices.
+    pub translation: Vec3A,
+    /// Component-local vertices in mesh vertex order.
+    pub vertices: Vec<Vec3A>,
+}
 
 trait FromCursor {
     fn from_cursor(bytes: &mut Cursor<&[u8]>) -> IoResult<Self>
@@ -40,14 +55,14 @@ impl FromCursor for Vec3A {
 /// One parsed `.cmf` arena component (triangles + vertices in Bullet units).
 ///
 /// Obtain via [`crate::get_arena_collision_mesh_files`] after [`crate::init`].
-/// `get_vertices`/`get_indices` stay in world coordinates;
-/// `component_translation`/`make_bullet_mesh_local` expose the goal-component
-/// fixup used internally at init.
+/// The world vertices and triangle indices stay as stored in the file.
+/// Physics can use a component-local frame instead.
 #[derive(Debug, Clone)]
 pub struct CollisionMeshFile {
     indices: Vec<usize>,
     vertices: Vec<Vec3A>,
     hash: u32,
+    local_frame: Option<Arc<CollisionMeshLocalFrame>>,
 }
 
 impl CollisionMeshFile {
@@ -85,46 +100,85 @@ impl CollisionMeshFile {
     /// Parses the `.cmf` binary format (`u32 tri_count, u32 vert_count`,
     /// then packed triangles and `f32 xyz` vertices, little-endian).
     ///
+    /// This function validates the counts, triangle indices, and vertex values
+    /// before it calculates the mesh hash or reads the built-in local frames.
+    /// A malformed file returns an error and publishes no state.
+    ///
     /// # Errors
     ///
-    /// Returns an I/O error on truncated data.
-    /// Panics on empty or oversized (>1M) counts.
-    /// Panics on out-of-range indices.
-    pub fn read_from_bytes(bytes: &[u8]) -> IoResult<Self> {
+    /// Return [`ErrorKind::UnexpectedEof`] when the data is truncated. Return
+    /// [`ErrorKind::InvalidData`] when a count is zero or larger than 1,000,000,
+    /// an index is out of range, or a vertex is not finite.
+    pub fn read_from_bytes(source: &[u8]) -> IoResult<Self> {
         const MAX_VERT_OR_TRI_COUNT: usize = 1_000_000;
 
-        let mut bytes = Cursor::new(bytes);
+        let mut bytes = Cursor::new(source);
         let num_tris = bytes.read_u32::<LittleEndian>()? as usize;
-        let num_indices = num_tris * 3;
         let num_vertices = bytes.read_u32::<LittleEndian>()? as usize;
 
-        assert!(
-            num_tris.min(num_vertices) != 0 && num_tris.max(num_vertices) <= MAX_VERT_OR_TRI_COUNT,
-            "Invalid collision mesh file (bad triangle/vertex count: [{num_tris}/{num_vertices}])"
-        );
+        if num_tris.min(num_vertices) == 0 {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "invalid collision mesh file (zero triangle or vertex count: [{num_tris}/{num_vertices}])"
+                ),
+            ));
+        }
+        if num_tris.max(num_vertices) > MAX_VERT_OR_TRI_COUNT {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "invalid collision mesh file (triangle or vertex count exceeds {MAX_VERT_OR_TRI_COUNT}: [{num_tris}/{num_vertices}])"
+                ),
+            ));
+        }
+
+        let num_indices = num_tris.checked_mul(3).ok_or_else(|| {
+            IoError::new(
+                ErrorKind::InvalidData,
+                "invalid collision mesh file (triangle count overflow)",
+            )
+        })?;
+
+        // Reject truncated data before the large index and vertex buffers are
+        // allocated. The counts above bound this arithmetic.
+        let expected_len =
+            8 + num_indices * size_of::<u32>() + num_vertices * size_of::<[f32; 3]>();
+        if source.len() < expected_len {
+            return Err(IoError::new(
+                ErrorKind::UnexpectedEof,
+                "collision mesh file is truncated",
+            ));
+        }
 
         let mut indices = Vec::with_capacity(num_indices);
         for _ in 0..num_indices {
-            indices.push(bytes.read_u32::<LittleEndian>()? as usize);
+            let index = bytes.read_u32::<LittleEndian>()? as usize;
+            if index >= num_vertices {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "invalid collision mesh file (triangle vertex index {index} is not below {num_vertices})"
+                    ),
+                ));
+            }
+            indices.push(index);
         }
 
         let mut vertices = Vec::with_capacity(num_vertices);
         for _ in 0..num_vertices {
-            vertices.push(Vec3A::from_cursor(&mut bytes)?);
-        }
-
-        #[cfg(debug_assertions)]
-        {
-            // Verify that the triangle data is correct
-            for &vert_idx in &indices {
-                assert!(
-                    vert_idx < num_vertices,
-                    "Invalid collision mesh file (bad triangle vertex index)"
-                );
+            let vertex = Vec3A::from_cursor(&mut bytes)?;
+            if !vertex.is_finite() {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    "invalid collision mesh file (non-finite vertex)",
+                ));
             }
+            vertices.push(vertex);
         }
 
         let hash = Self::calculate_hash(&indices, &vertices);
+        let local_frame = goal_frames::from_cmf(hash, source, &vertices).map(Arc::new);
 
         info!("\tLoaded {num_vertices} verts and {num_tris} tris, hash: {hash:#x}");
 
@@ -132,7 +186,39 @@ impl CollisionMeshFile {
             indices,
             vertices,
             hash,
+            local_frame,
         })
+    }
+
+    /// Attach an exact component-local frame. World vertices stay unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidData` when the vertex count does not match or a value
+    /// is not finite.
+    pub(crate) fn set_local_frame(&mut self, frame: CollisionMeshLocalFrame) -> IoResult<()> {
+        if frame.vertices.len() != self.vertices.len() {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                "local frame vertex count does not match the mesh",
+            ));
+        }
+        if !frame.translation.is_finite() || frame.vertices.iter().any(|v| !v.is_finite()) {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                "local frame has a non-finite value",
+            ));
+        }
+        self.local_frame = Some(Arc::new(frame));
+        Ok(())
+    }
+
+    /// Borrow the exact local frame for this component, if available.
+    ///
+    /// Returns the supplied frame or the built-in frame for a known mesh.
+    /// Returns `None` when local vertices are calculated from world vertices.
+    pub fn local_frame(&self) -> Option<&CollisionMeshLocalFrame> {
+        self.local_frame.as_deref()
     }
 
     /// Triangle mesh in stored (world) coordinates.
@@ -140,13 +226,15 @@ impl CollisionMeshFile {
         TriangleMesh::new(&self.vertices, &self.indices)
     }
 
-    /// Geometric goal-component test. Use the world-vertex AABB center on
-    /// the Y axis. North/south goal halves center at |y| ~ 103.4 BT, past
-    /// the 102.4 BT back-wall plane. All other Soccar components center at
-    /// |y| <= 84.5 BT. Select only by geometry, never by scenario, tick,
-    /// or triangle ID. Start with north/south only because only their
-    /// transforms are proven.
+    /// Rigid-body translation for the local collision mesh, in Bullet units.
+    ///
+    /// Use the exact translation if a frame is available. Otherwise use the
+    /// goal translation for components centered beyond either back wall on Y.
+    /// Other components use zero translation.
     pub fn component_translation(&self) -> Vec3A {
+        if let Some(frame) = &self.local_frame {
+            return frame.translation;
+        }
         let mut min = Vec3A::splat(f32::MAX);
         let mut max = Vec3A::splat(f32::MIN);
         for v in &self.vertices {
@@ -163,12 +251,15 @@ impl CollisionMeshFile {
         }
     }
 
-    /// Build the Bullet triangle mesh in component-local coordinates.
-    /// World vertices and hashes stay unchanged. Local equals world minus
-    /// the component translation. For non-goal components this equals the
-    /// world mesh. The rigid body must carry the translation so world
-    /// geometry stays equal.
+    /// Build the triangle mesh in component-local coordinates.
+    ///
+    /// Use the exact local vertices if a frame is available. Otherwise
+    /// subtract the component translation from the stored world vertices.
+    /// Place the result at [`Self::component_translation`].
     pub fn make_bullet_mesh_local(&self) -> TriangleMesh {
+        if let Some(frame) = &self.local_frame {
+            return TriangleMesh::new(&frame.vertices, &self.indices);
+        }
         let translation = self.component_translation();
         if translation == Vec3A::ZERO {
             return self.make_bullet_mesh();
