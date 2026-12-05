@@ -193,15 +193,20 @@ def offerQuery():
             f"disk_space>={config.DISK_GB} dph<={config.MAX_PRICE} inet_down>=100 verified=true rentable=true")
 
 
+# Game stepping is CPU bound: the model and clock say more than the vCPU count alone
+def cpuText(offer):
+    return f"{offer.get('cpu_ghz') or 0:>4.1f} GHz  {offer.get('cpu_name') or '?'}"
+
+
 def rent():
     offers = vastJson("search", "offers", offerQuery(), "-o", "dph", "--storage", str(config.DISK_GB))[:8]
     if not offers:
         raise SystemExit("No offers match, loosen the limits in vast_config.py")
-    print(f"\n{'#':>2}  {'GPU':<16}{'vCPUs':>6}{'$/hour':>9}{'reliability':>13}  location")
+    print(f"\n{'#':>2}  {'GPU':<16}{'vCPUs':>6}{'$/hour':>9}{'reliability':>13}  {'location':<18}CPU")
     for n, o in enumerate(offers, 1):
         reliability = o.get("reliability2") or o.get("reliability") or 0
         print(f"{n:>2}  {str(o.get('gpu_name')):<16}{o.get('cpu_cores_effective', 0):>6.0f}"
-              f"{o.get('dph_total', 0):>9.3f}{reliability:>13.3f}  {o.get('geolocation', '')}")
+              f"{o.get('dph_total', 0):>9.3f}{reliability:>13.3f}  {str(o.get('geolocation', '')):<18}{cpuText(o)}")
     choice = input("\nRenting starts billing. Number to rent, anything else cancels: ").strip()
     if not (choice.isdigit() and 1 <= int(choice) <= len(offers)):
         raise SystemExit("Nothing rented")
@@ -221,7 +226,7 @@ def adopt():
     print("\nInstances on your account:")
     for n, i in enumerate(others, 1):
         print(f"{n:>2}  {i['id']}  {str(i.get('gpu_name')):<16}{i.get('cpu_cores_effective') or 0:>4.0f} vCPUs"
-              f"{i.get('dph_total') or 0:>8.3f} $/hour  {i.get('actual_status')}")
+              f"{i.get('dph_total') or 0:>8.3f} $/hour  {i.get('actual_status')}  {cpuText(i)}")
     choice = input("Number to train on, Enter to rent a new one: ").strip()
     if not choice:
         return None
