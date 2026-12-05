@@ -7,6 +7,24 @@
 
 // https://github.com/AechPro/rocket-league-gym-sim/blob/main/rlgym_sim/utils/obs_builders/obs_builder.py
 namespace RLGC {
+	// Blocks shared by the builders' layouts
+	inline void AddPrevAction(FList& obs, const Player& player) {
+		for (int i = 0; i < Action::ELEM_AMOUNT; i++)
+			obs += player.prevAction[i];
+	}
+
+	// 1 for an available pad, otherwise a value that approaches 1 as its timer runs out
+	inline void AddBoostPadTimers(FList& obs, const std::vector<bool>& pads, const std::vector<float>& padTimers) {
+		for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
+			obs += pads[i] ? 1.f : 1.f / (1.f + padTimers[i]);
+	}
+
+	// Just which pads are available
+	inline void AddBoostPadFlags(FList& obs, const std::vector<bool>& pads) {
+		for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
+			obs += (float)pads[i];
+	}
+
 	class ObsBuilder {
 	public:
 		virtual void Reset(const GameState& initialState) {}

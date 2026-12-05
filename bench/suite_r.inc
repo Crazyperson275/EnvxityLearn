@@ -61,8 +61,7 @@ static void SuiteR() {
 				ok = ok && got[second] >= capped - 1e-4f;
 			if (!ok) {
 				mis = true;
-				printf("   mismatch (%s first): ref blue %.4f orange %.4f capped %.4f | reward blue %.4f orange %.4f
-",
+				printf("   mismatch (%s first): ref blue %.4f orange %.4f capped %.4f | reward blue %.4f orange %.4f\n",
 					first ? "orange" : "blue", t[0], t[1], capped, got[0], got[1]);
 			}
 			// Informational: the capped sweep missing a touch the uncapped sweep finds (the scan's

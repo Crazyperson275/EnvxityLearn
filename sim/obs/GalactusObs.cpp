@@ -29,11 +29,9 @@ void RLGC::GalactusObs::BuildObsInto(const Player& player, const GameState& stat
 	obs += ball.vel * VEL_COEF;
 	obs += ball.angVel * ANG_VEL_COEF;
 
-	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
-		obs += player.prevAction[i];
+	AddPrevAction(obs, player);
 
-	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
-		obs += pads[i] ? 1.f : 1.f / (1.f + padTimers[i]);
+	AddBoostPadTimers(obs, pads, padTimers);
 
 	// Offset to the nearest active big pad within range (world axes, team-inverted)
 	{
@@ -84,7 +82,7 @@ void RLGC::GalactusObs::BuildObsInto(const Player& player, const GameState& stat
 		if (other)
 			AddPlayerToObs(obs, *other, inv, ball);
 		else
-			for (int i = 0; i < PLAYER_OBS_SIZE; i++)
+			for (int i = 0; i < PLAYER_BLOCK_SIZE; i++)
 				obs += 0.f;
 	};
 	for (int i = 0; i < maxPlayers - 1; i++)

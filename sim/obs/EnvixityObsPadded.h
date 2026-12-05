@@ -21,7 +21,7 @@ namespace RLGC {
 	//   order: [ball][ballpred x5][teammates (maxPlayers-1)][opponents (maxPlayers)], missing
 	//   players are all-zero tokens (the encoder masks those), no shuffle (no positional encoding)
 	//
-	// distill.py's ENVIXITY_* / ATTN_* constants mirror these layouts, keep them in sync
+	// learn/obsadapters.py's ENVIXITY_* / ATTN_* constants mirror these layouts, keep them in sync
 	// Extras (all in the team-relative frame, i.e. inverted for orange):
 	//   ball:   speed, height, ball->own goal and ball->opp goal in unit direction + distance
 	//   player: speed, supersonic, isFlipping, airTime, local dir+dist to ball,
@@ -33,7 +33,7 @@ namespace RLGC {
 		constexpr static int
 			BALL_EXTRAS = 2 + 2 * 4,
 			PLAYER_EXTRAS = 4 + 4 + 1 + 4 + 3, // speed/supersonic/flipping/airTime, ball dir+dist, closing speed, attack goal dir+dist, own goal dir
-			PLAYER_BLOCK = 29 + PLAYER_EXTRAS,
+			PLAYER_BLOCK = PLAYER_BLOCK_SIZE + PLAYER_EXTRAS,
 			SELF_REL = 6,
 			PRED_FEATS = 9; // Flat: pos, vel, car-local pos per sample
 		static constexpr int PRED_SAMPLE_TICKS[] = { 30, 60, 120, 180, 240 }; // Same as GalactusObs

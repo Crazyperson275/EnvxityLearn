@@ -28,11 +28,9 @@ RLGC::FList RLGC::DefaultObs::BuildObs(const Player& player, const GameState& st
 	result += ball.vel * velCoef;
 	result += ball.angVel * angVelCoef;
 
-	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
-		result += player.prevAction[i];
+	AddPrevAction(result, player);
 
-	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
-		result += (float)pads[i];
+	AddBoostPadFlags(result, pads);
 
 	AddPlayerToObs(result, player, inv);
 	FList teammates = {}, opponents = {};

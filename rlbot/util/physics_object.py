@@ -7,9 +7,6 @@ class PhysicsObject:
     def __init__(self, position=None, euler_angles=None, linear_velocity=None, angular_velocity=None):
         self.position: np.ndarray = position if position else np.zeros(3)
 
-        # ones by default to prevent mathematical errors when converting quat to rot matrix on empty physics state
-        self.quaternion: np.ndarray = np.ones(4)
-
         self.linear_velocity: np.ndarray = linear_velocity if linear_velocity else np.zeros(3)
         self.angular_velocity: np.ndarray = angular_velocity if angular_velocity else np.zeros(3)
         self._euler_angles: np.ndarray = euler_angles if euler_angles else np.zeros(3)
@@ -40,30 +37,12 @@ class PhysicsObject:
     def euler_angles(self) -> np.ndarray:
         return self._euler_angles
 
-    def pitch(self):
-        return self._euler_angles[0]
-
-    def yaw(self):
-        return self._euler_angles[1]
-
-    def roll(self):
-        return self._euler_angles[2]
-
     def rotation_mtx(self) -> np.ndarray:
         if not self._has_computed_rot_mtx:
             self._rotation_mtx = self._euler_to_rotation(self._euler_angles)
             self._has_computed_rot_mtx = True
 
         return self._rotation_mtx
-
-    def forward(self) -> np.ndarray:
-        return self.rotation_mtx()[:, 0]
-
-    def left(self) -> np.ndarray:
-        return self.rotation_mtx()[:, 1]
-
-    def up(self) -> np.ndarray:
-        return self.rotation_mtx()[:, 2]
 
     def _vector_to_numpy(self, vector: Vector3):
         return np.asarray([vector.x, vector.y, vector.z])

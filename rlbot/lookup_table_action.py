@@ -41,9 +41,6 @@ class LookupTableAction:
         actions = np.array(actions)
         return actions
 
-    def get_action_space(self):
-        return len(self._lookup_table)
-
     # Sim's GetActionMask, no turtle check
     def get_mask(self, player) -> np.ndarray:
         t = self._lookup_table

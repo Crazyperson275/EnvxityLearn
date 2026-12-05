@@ -10,8 +10,6 @@ from . import common_values
 
 class GameState:
     def __init__(self, game_info: FieldInfoPacket):
-        self.blue_score = 0
-        self.orange_score = 0
         self.players: List[PlayerData] = []
         self._on_ground_ticks = np.zeros(64, dtype=np.int32)
 
@@ -22,7 +20,7 @@ class GameState:
         self.boost_pads: np.ndarray = np.zeros(n, dtype=np.float32)
         self.inverted_boost_pads: np.ndarray = np.zeros(n, dtype=np.float32)
 
-        # NEW: countdown timers (seconds until pad becomes available)
+        # Countdown timers (seconds until pad becomes available)
         self.boost_pad_timers: np.ndarray = np.zeros(n, dtype=np.float32)
         self.inverted_boost_pad_timers: np.ndarray = np.zeros(n, dtype=np.float32)
 
@@ -39,9 +37,6 @@ class GameState:
         return self.inverted_boost_pad_timers if inverted else self.boost_pad_timers
 
     def decode(self, packet: GameTickPacket, ticks_elapsed: int = 1):
-        self.blue_score = packet.teams[0].score
-        self.orange_score = packet.teams[1].score
-
         # --- Boost pads + timers ---
         prev_active = self.boost_pads.copy()
         for i in range(packet.num_boost):
@@ -69,10 +64,7 @@ class GameState:
         # --- Players ---
         self.players = []
         for i in range(packet.num_cars):
-            player = self._decode_player(packet.game_cars[i], i, ticks_elapsed)
-            self.players.append(player)
-            if player.ball_touched:
-                self.last_touch = player.car_id
+            self.players.append(self._decode_player(packet.game_cars[i], i, ticks_elapsed))
 
     def _decode_player(self, player_info: PlayerInfo, index: int, ticks_elapsed: int) -> PlayerData:
         pd = PlayerData()
@@ -89,8 +81,6 @@ class GameState:
         pd.team_num = player_info.team
         pd.is_demoed = player_info.is_demolished
         pd.on_ground = player_info.has_wheel_contact or self._on_ground_ticks[index] <= 6
-        pd.ball_touched = False
-        # Keep your previous semantics, but also capture "jumped" explicitly
         pd.has_flip = not player_info.double_jumped
         pd.has_jump = not player_info.double_jumped
         pd.has_jumped = bool(getattr(player_info, "jumped", False))  # RLBot v4 provides .jumped

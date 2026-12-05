@@ -24,5 +24,3 @@ exit(EXIT_FAILURE); \
 #else
 #define RG_ASSERT(cond) {}
 #endif
-
-#define RG_DIVIDER std::string(40, '=')

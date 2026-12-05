@@ -47,11 +47,9 @@ void RLGC::AttentionObs::BuildObsInto(const Player& player, const GameState& sta
 	auto& pads = state.GetBoostPads(inv);
 	auto& padTimers = state.GetBoostPadTimers(inv);
 
-	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
-		obs += player.prevAction[i];
+	AddPrevAction(obs, player);
 
-	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
-		obs += pads[i] ? 1.f : 1.f / (1.f + padTimers[i]);
+	AddBoostPadTimers(obs, pads, padTimers);
 
 	AddPlayerToObs(obs, player, inv, ball);
 	RG_ASSERT(obs.size() == GetQuerySize());

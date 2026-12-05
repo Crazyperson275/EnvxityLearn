@@ -20,8 +20,6 @@ namespace RLGC {
 		ObsBuilder* obsBuilder;
 		ActionParser* actionParser;
 		StateMutator* stateMutator;
-
-		void* userInfo; // Optional userinfo pointer if you want to track some data per-env
 	};
 	typedef std::function<EnvCreateResult(int index)> EnvCreateFn;
 
@@ -31,7 +29,6 @@ struct EnvSetConfig {
 	int tickSkip;
 	int actionDelay;
 	bool saveRewards;
-	bool shuffleRewardSampling = true;
 	// Ticks of ball prediction per shared tracker (GameState::ballPred + EnvSet::getBallPred)
 	// Fully lazy: nothing is predicted per-step, trackers only update when read
 	// (getBallPred() or a reward calling UpdatePredFromArena itself). 0 disables entirely.
@@ -54,7 +51,7 @@ struct EnvSetConfig {
 		DimList2<float> obs;
 		DimList2<uint8_t> actionMasks;
 		std::vector<float> rewards;
-		std::vector<std::vector<float>> lastRewards; // Only from the first arena
+		std::vector<std::vector<float>> lastRewards; // Per arena, from one random player
 		std::vector<uint8_t> terminals;
 
 		// Per-arena: all obs rows written since the consumer last looked are finite.
@@ -84,7 +81,6 @@ struct EnvSetConfig {
 
 		struct CallbackUserInfo {
 			RLGC::EnvSet* envSet;
-			Arena* arena;
 			int arenaIdx;
 		};
 
@@ -93,12 +89,8 @@ struct EnvSetConfig {
 		std::vector<BallPredTracker*> ballPredTrackers;
 
 		std::vector<CallbackUserInfo*> eventCallbackInfos;
-		std::vector<void*> userInfos;
 
 		EnvSetConfig config;
-
-		int obsSize;
-		int numActions;
 
 		// Identity of the obs layout and action table (see ObsBuilder::GetVersion /
 		// ActionParser::GetTableHash), exposed to Python and saved with models so a
@@ -186,5 +178,21 @@ struct EnvSetConfig {
 			for (auto& arenaRewards : rewards)
 				arenaRewards[rewardIdx].weight = weight;
 		}
+
+	private:
+		// Construction
+		void AddArena(int idx);
+		void CheckArenasMatch();
+		void AllocateBuffers();
+
+		// The stages of StepSecondHalf() for one arena, in the order they run
+		void ApplyActions(int arenaIdx, const IList& actionIndices, std::vector<Action>& actions);
+		void SimulateSecondHalf(int arenaIdx, const std::vector<Action>& actions);
+		uint8_t UpdateTerminal(int arenaIdx);
+		void UpdateRewards(int arenaIdx, uint8_t terminalType);
+		void CaptureRewardViz(int arenaIdx, int rewardIdx, const FList& output);
+		void SaveLastReward(int arenaIdx, int rewardIdx, const FList& output);
+		void UpdateObs(int arenaIdx);
+		void UpdateActionMasks(int arenaIdx);
 	};
 }

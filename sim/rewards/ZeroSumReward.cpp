@@ -1,11 +1,5 @@
 #include "ZeroSumReward.h"
 
-std::vector<float> RLGC::ZeroSumReward::GetAllRewards(const GameState& state, bool final) {
-	std::vector<float> out;
-	GetAllRewardsInto(state, final, out);
-	return out;
-}
-
 void RLGC::ZeroSumReward::GetAllRewardsInto(const GameState& state, bool final, std::vector<float>& out) {
 	auto& rewards = _childRewardsScratch;
 	child->GetAllRewardsInto(state, final, rewards);

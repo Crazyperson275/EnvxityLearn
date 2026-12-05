@@ -1,14 +1,18 @@
 # Sends real render + reward packets to a running RocketSimVis, mimicking
 # Learner.render(). Start RocketSimVis first, then run this for ~10 seconds and
-# screenshot the result. Run with the Python313 exe.
+# screenshot the result. Run with the Python313 exe from the repo root:
+#   python bench/reward_viz_gui.py
 import json
+import os
 import socket
+import sys
 import time
 
 import numpy as np
 
-import sim
-from test_reward_viz import makeEnv
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import sim  # noqa: E402
+from reward_viz_check import makeEnv  # noqa: E402
 
 
 def main():

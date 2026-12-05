@@ -25,8 +25,7 @@ namespace RLGC {
 	// Own layout identity, not AdvancedObs's (see AdvancedObs::GetVersion)
 	virtual std::string GetVersion() override { return "attentionobs:1"; }
 
-	// AddPlayerToObs() adds 29
-	virtual int GetQuerySize() override { return Action::ELEM_AMOUNT + CommonValues::BOOST_LOCATIONS_AMOUNT + 29; }
+	virtual int GetQuerySize() override { return Action::ELEM_AMOUNT + CommonValues::BOOST_LOCATIONS_AMOUNT + PLAYER_BLOCK_SIZE; }
 	virtual int GetTokenSize() override { return TOKEN_TYPE_AMOUNT + 9 * 3 + 5; }
 
 	private:

@@ -17,15 +17,13 @@ namespace RLGC {
 
 		// Team spirit is the fraction of reward shared between teammates
 		// Opponent scale is the scale of punishment for opponent rewards (normally 1, non-1 is no longer zero-sum)
-		ZeroSumReward(Reward* child, float teamSpirit, float opponentScale = 1, bool ownsFunc = true)
+		ZeroSumReward(Reward* child, float teamSpirit, float opponentScale = 1)
 			: RewardWrapper(child), teamSpirit(teamSpirit), opponentScale(opponentScale) {
 
 		}
 
 	protected:
 
-		// Get all rewards for all players
-		virtual std::vector<float> GetAllRewards(const GameState& state, bool final) override;
 		virtual void GetAllRewardsInto(const GameState& state, bool final, std::vector<float>& out) override;
 	};
 }

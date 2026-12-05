@@ -5,6 +5,15 @@ from discrete_policy import DiscreteFF
 from lookup_table_action import LookupTableAction
 
 
+# obs.py only mirrors the flat 1v1 AdvancedObs. Older saves have no envVersions, the size has to do
+def check_supported(save):
+    obs_version = save.get("envVersions", {}).get("obs")
+    if save["obsSize"] != 109 or save.get("attention") or obs_version not in (None, "advancedobs:1"):
+        raise RuntimeError(
+            "model/models.pt can't run in this bot: it needs a flat 1v1 AdvancedObs model (obsSize 109), got "
+            f"obsSize {save['obsSize']}, obs version {obs_version}, attention {bool(save.get('attention'))}")
+
+
 class Agent:
     def __init__(self):
         self.action_parser = LookupTableAction()
@@ -15,6 +24,7 @@ class Agent:
 
         # models.pt from an RLMind checkpoint goes in model/
         save = torch.load(os.path.join(cur_dir, "model", "models.pt"), map_location=device, weights_only=False)
+        check_supported(save)
         configs = save["configs"]
         shared_layer_sizes = configs["sharedHead"]["layerSizes"] if "sharedHead" in configs else []
         policy_layer_sizes = configs["policy"]["layerSizes"]

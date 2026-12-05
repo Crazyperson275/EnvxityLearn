@@ -1,36 +1,22 @@
 import copy
 import math
 import os
-import threading
 from dataclasses import asdict, dataclass, field
 
 import torch
 from torch import nn
 
+# Some of these are only re-exported: the rest of the codebase imports them from here
+from .actors import GRAPH_CAPTURE_LOCK, GraphedActor, makeActorFor, takesHalfObs
+from .gputiming import GPURunAhead, PhaseTimer
+from .models import (AttentionBlock, AttentionEncoder, HalfLayerNorm, ModelConfig, actionDisabledLogit,
+                     actionMinProb, activations, inplaceActivations, makeModel, maskedProbs, policyProbs,
+                     sampleActions)
 from .muon import MuonAdamW, applyMuonConfig, muonParamGroups
 
-actionDisabledLogit = -1e10
-actionMinProb = 1e-11
-
-# Held while a CUDA graph is captured (GraphedActor) and around empty_cache() calls.
-# Captures run on both threads in overlap mode (opponent actors on the collector,
-# skill-match actors on the learner); torch.cuda.graph() itself does a device sync
-# + empty_cache() on entry, and freeing cached memory while another thread is
-# mid-capture is unsafe, so they must never interleave
-GRAPH_CAPTURE_LOCK = threading.RLock()
-
-activations = {"relu": nn.ReLU, "leakyRelu": nn.LeakyReLU, "sigmoid": nn.Sigmoid, "tanh": nn.Tanh, "gelu": nn.GELU}
 # "muon": hidden 2D matrices on Muon, the rest on Adam, see learn/muon.py
 optims = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "adagrad": torch.optim.Adagrad,
           "rmsprop": torch.optim.RMSprop, "muon": MuonAdamW}
-
-
-@dataclass
-class ModelConfig:
-    layerSizes: list = field(default_factory=lambda: [256, 256, 256])
-    activation: str = "relu"
-    optim: str = "adam"
-    layerNorm: bool = True
 
 
 @dataclass
@@ -134,185 +120,19 @@ class PPOConfig:
     # 1, the clip never fires, and training collapsed)
 
 
-# LayerNorm that stays in fp16 under autocast. Autocast runs layer_norm in fp32, so
-# every hidden layer paid fp16 -> fp32 LN -> fp32 activation -> fp16 cast for the
-# next matmul: ~2.5x the memory traffic, which dominated fwd+bwd at width 1024.
-# Statistics still accumulate in fp32 inside the kernel; only gamma/beta are rounded
-# to fp16 (the output gets rounded to fp16 before the next matmul either way).
-# Same parameters/state_dict keys as nn.LayerNorm, fp32 inputs take the stock path
-class HalfLayerNorm(nn.LayerNorm):
-    def forward(self, x):
-        if x.dtype != torch.float16:
-            return super().forward(x)
-        with torch.autocast("cuda", enabled=False):
-            return nn.functional.layer_norm(
-                x, self.normalized_shape, self.weight.half(), self.bias.half(), self.eps)
-
-
-# In-place is safe here: every activation follows a Linear or LayerNorm, and neither
-# needs its own output for backward
-inplaceActivations = {"relu", "leakyRelu"}
-
-
-def makeModel(numInputs, cfg, numOutputs=None):
-    layers = []
-    for size in cfg.layerSizes:
-        layers.append(nn.Linear(numInputs, size))
-        if cfg.layerNorm:
-            layers.append(HalfLayerNorm(size))
-        if cfg.activation in inplaceActivations:
-            layers.append(activations[cfg.activation](inplace=True))
-        else:
-            layers.append(activations[cfg.activation]())
-        numInputs = size
-    if numOutputs:
-        layers.append(nn.Linear(numInputs, numOutputs))
-    return nn.Sequential(*layers)
-
-
-# Ref from https://github.com/Rolv-Arild/EARL-pytorch
-# Cross-attention Is All You Need
-class AttentionBlock(nn.Module):
-    def __init__(self, size, numHeads, activation):
-        super().__init__()
-        self.numHeads = numHeads
-        self.queryNorm, self.tokenNorm, self.ffNorm = HalfLayerNorm(size), HalfLayerNorm(size), HalfLayerNorm(size)
-        self.query = nn.Linear(size, size)
-        self.keyValue = nn.Linear(size, size * 2)
-        self.out = nn.Linear(size, size)
-        self.ff = nn.Sequential(nn.Linear(size, size * 4), activations[activation](), nn.Linear(size * 4, size))
-
-        # Starts as identity
-        for layer in (self.out, self.ff[-1]):
-            nn.init.zeros_(layer.weight)
-            nn.init.zeros_(layer.bias)
-
-    def forward(self, x, tokens, empty):
-        # PyTorch kernels are slower here (SDPA: 1.5x on fwd+bwd), so it's written out
-        q = self.query(self.queryNorm(x)).unflatten(-1, (self.numHeads, -1))
-        k, v = self.keyValue(self.tokenNorm(tokens)).unflatten(-1, (2, self.numHeads, -1)).unbind(2)
-        scores = torch.einsum("bhd,bnhd->bhn", q, k) / math.sqrt(q.shape[-1])
-        weights = scores.masked_fill(empty[:, None], float("-inf")).softmax(-1)
-        x = x + self.out(torch.einsum("bhn,bnhd->bhd", weights, v).flatten(1))
-        return x + self.ff(self.ffNorm(x))
-
-
-class AttentionEncoder(nn.Module):
-    def __init__(self, querySize, tokenSize, size, numHeads, numBlocks, activation):
-        super().__init__()
-        assert numBlocks > 0, "attentionBlocks must be at least 1"
-        assert numHeads > 0 and size % numHeads == 0, "attentionSize must be a multiple of attentionHeads"
-        self.querySize, self.tokenSize = querySize, tokenSize
-        self.queryEmbed = nn.Sequential(nn.Linear(querySize, size), activations[activation](), nn.Linear(size, size))
-        self.tokenEmbed = nn.Sequential(nn.Linear(tokenSize, size), activations[activation](), nn.Linear(size, size))
-        self.blocks = nn.ModuleList(AttentionBlock(size, numHeads, activation) for _ in range(numBlocks))
-        self.norm = HalfLayerNorm(size)
-
-    def forward(self, obs):
-        tokens = obs[:, self.querySize:].unflatten(1, (-1, self.tokenSize))
-        empty = (tokens == 0).all(-1)
-        empty[:, 0] = False  # Ball
-
-        x = self.queryEmbed(obs[:, :self.querySize])
-        tokens = self.tokenEmbed(tokens)
-        for block in self.blocks:
-            x = block(x, tokens, empty)
-        return self.norm(x)
-
-
-def policyProbs(models, obs, masks, temperature):
-    if "sharedHead" in models:
-        obs = models["sharedHead"](obs)
-    return maskedProbs(models["policy"](obs) / temperature, masks)
-
-
-def maskedProbs(logits, masks):
-    probs = torch.softmax(logits + actionDisabledLogit * (~masks), -1)
-    return probs.clamp(actionMinProb, 1)
-
-
-def sampleActions(probs, deterministic):
-    if deterministic:
-        return probs.argmax(1), None
-    actions = torch.multinomial(probs, 1, True)
-    logProbs = probs.log().gather(-1, actions)
-    return actions.flatten(), logProbs.flatten()
-
-
 def paramVec(model):
     return torch.cat([p.detach().flatten() for p in model.parameters()])
 
 
-# Per-phase GPU timing without extra syncs: mark(name) records a CUDA event and
-# books the time since the previous mark under `name`. Durations are only read in
-# collect(), after the caller's own sync, so timing never stalls the pipeline.
-# No-op off CUDA
-#
-# throttle=True (overlapped collect/learn) also bounds how far the host runs ahead
-# of the GPU: each mark first waits for the previous mark's event, so at most one
-# phase is queued beyond the one executing. With an unbounded queue (the host
-# enqueues a whole learn pass in milliseconds) the collector's small high-priority
-# inference replays wait behind the queued learner work regardless of stream
-# priority (measured on a WDDM GPU: ~0.8ms per replay with a bounded queue vs
-# ~90ms unbounded), which stalled collection for the entire learn phase
-class PhaseTimer:
-    def __init__(self, device, throttle=False):
-        self.enabled = device.type == "cuda"
-        self.throttle = throttle and self.enabled
-        self.marks = []
-        if self.enabled:
-            # blocking: a throttled wait sleeps instead of spinning a core the
-            # collector's env thread pool needs
-            self.last = torch.cuda.Event(enable_timing=True, blocking=self.throttle)
-            self.last.record()
-
-    def mark(self, name):
-        if not self.enabled:
-            return
-        if self.throttle:
-            self.last.synchronize()
-        event = torch.cuda.Event(enable_timing=True, blocking=self.throttle)
-        event.record()
-        self.marks.append((name, self.last, event))
-        self.last = event
-
-    def collect(self, report, prefix="Timing/"):
-        if not self.enabled or not self.marks:
-            return
-        self.last.synchronize()
-        totals = {}
-        for name, start, end in self.marks:
-            totals[name] = totals.get(name, 0) + start.elapsed_time(end) / 1000
-        for name, secs in totals.items():
-            report[prefix + name] = secs
-        self.marks = []
-
-
-# Same run-ahead bound as PhaseTimer(throttle=True), for chunk loops without marks
-# (value passes, post-update eval): each tick waits for the previous tick's work
-class GPURunAhead:
-    def __init__(self, enabled):
-        self.enabled = enabled
-        self.prev = None
-
-    def tick(self):
-        if not self.enabled:
-            return
-        if self.prev is not None:
-            self.prev.synchronize()
-        self.prev = torch.cuda.Event(blocking=True)  # Sleeps, see PhaseTimer
-        self.prev.record()
-
-
-# Returns act() for numpy obs/masks, as one CUDA graph on GPU (far less launch overhead
-# per step). Works for anything PPO-shaped: needs .act(obs, masks), .useFP16, .device
-def makeActorFor(policy, numPlayers, obsSize, numActions):
-    if policy.device.type != "cuda":
-        def eagerAct(obs, masks):
-            actions, logProbs = policy.act(torch.from_numpy(obs), torch.from_numpy(masks).bool())
-            return actions.int().numpy(), logProbs.numpy() if logProbs is not None else None
-        return eagerAct
-    return GraphedActor(policy, numPlayers, obsSize, numActions)
+# Per-row entropy scaled to [0, 1] by the log of the action count (maskEntropy: of
+# the available actions only)
+def normalizedEntropy(probs, logProbsAll, masks, maskEntropy):
+    entropy = -(logProbsAll * probs).sum(-1)
+    if maskEntropy:
+        # clamp: a row with <= 1 valid action would divide by
+        # log(1) = 0 (0/0 NaN); real masks sit far above it
+        return entropy / masks.sum(-1).float().clamp(min=2).log()
+    return entropy / math.log(masks.shape[-1])
 
 
 class PPO:
@@ -478,6 +298,22 @@ class PPO:
                 out.append(self.values(part.float()))
             return torch.cat(out).float()
 
+    # One optimizer step on the accumulated scaled grads (learn() and distillation).
+    # Returns each model's pre-clip grad norm
+    def optimizerStep(self):
+        # Unscale before clipping, then step. With fp16 off the scaler is a
+        # no-op pass-through, so this is exactly the old fp32 code path
+        for optim in self.optims.values():
+            self.scaler.unscale_(optim)
+        norms = {name: nn.utils.clip_grad_norm_(model.parameters(), 0.5) for name, model in self.models.items()}
+        for optim in self.optims.values():
+            self.scaler.step(optim)
+            optim.zero_grad()
+        # One update per step cycle keeps GradScaler's per-optimizer
+        # "stepped since last update" bookkeeping happy
+        self.scaler.update()
+        return norms
+
     # exp: dict of device tensors (obs, masks, actions, logProbs, advantages, targetValues)
     def learn(self, exp, report, teacherPull=None, teacherWeight=0):
         cfg = self.cfg
@@ -487,7 +323,7 @@ class PPO:
         sums = {"entropy": 0, "kl": 0, "policyLoss": 0, "criticLoss": 0, "clip": 0, "pull": 0}
         numMinibatches = 0
         gradNorms = {name: [] for name in self.models}
-        pullActive =teacherPull is not None and teacherWeight > 0
+        pullActive = teacherPull is not None and teacherWeight > 0
 
         expSize = len(exp["actions"])
         assert expSize >= cfg.batchSize, "Collected less experience than batchSize"
@@ -523,19 +359,12 @@ class PPO:
                         values = self.models["critic"](headObs).flatten()
                     timer.mark("Learn Forward")
 
-                    probs =torch.softmax(logits.float() + actionDisabledLogit * (~masks), -1).clamp(actionMinProb, 1)
+                    probs = maskedProbs(logits.float(), masks)
                     logProbsAll = probs.log()  # Reused for the gathered log probs and entropy
 
                     logProbs = logProbsAll.gather(-1, exp["actions"][mb].unsqueeze(-1)).flatten()
 
-                    entropy = -(logProbsAll * probs).sum(-1)
-                    if cfg.maskEntropy:
-                        # clamp: a row with <= 1 valid action would divide by
-                        # log(1) = 0 (0/0 NaN); real masks sit far above it
-                        entropy = entropy / masks.sum(-1).float().clamp(min=2).log()
-                    else:
-                        entropy = entropy / math.log(masks.shape[-1])
-                    entropy = entropy.mean()
+                    entropy = normalizedEntropy(probs, logProbsAll, masks, cfg.maskEntropy).mean()
 
                     ratio = torch.exp(logProbs - oldLogProbs)
                     clipped = ratio.clamp(1 - cfg.clipRange, 1 + cfg.clipRange)
@@ -568,19 +397,9 @@ class PPO:
                             sums["pull"] += pullTerm.detach()
                     numMinibatches += 1
 
-                # Unscale before clipping, then step. With fp16 off the scaler is a
-                # no-op pass-through, so this is exactly the old fp32 code path
                 timer.mark("Learn Other")
-                for optim in self.optims.values():
-                    self.scaler.unscale_(optim)
-                for name, model in self.models.items():
-                    gradNorms[name].append(nn.utils.clip_grad_norm_(model.parameters(), 0.5))
-                for optim in self.optims.values():
-                    self.scaler.step(optim)
-                    optim.zero_grad()
-                # One update per step cycle keeps GradScaler's per-optimizer
-                # "stepped since last update" bookkeeping happy
-                self.scaler.update()
+                for name, norm in self.optimizerStep().items():
+                    gradNorms[name].append(norm)
                 timer.mark("Learn Optimizer")
 
         report["Policy Entropy"] = (sums["entropy"] / numMinibatches).item()
@@ -627,16 +446,12 @@ class PPO:
             obs, masks = exp["obs"][mb].float(), exp["masks"][mb]
             with torch.autocast("cuda", enabled=self.useFP16):
                 logits = self.models["policy"](self.head(obs)) / cfg.policyTemperature
-            probs = torch.softmax(logits.float() + actionDisabledLogit * (~masks), -1).clamp(actionMinProb, 1)
+            probs = maskedProbs(logits.float(), masks)
             logProbsAll = probs.log()
             logProbs = logProbsAll.gather(-1, exp["actions"][mb].unsqueeze(-1)).flatten()
             logRatio = logProbs - exp["logProbs"][mb]
             ratio = torch.exp(logRatio)
-            ent =-(logProbsAll * probs).sum(-1)
-            if cfg.maskEntropy:
-                ent = ent / masks.sum(-1).float().clamp(min=2).log()
-            else:
-                ent = ent / math.log(masks.shape[-1])
+            ent = normalizedEntropy(probs, logProbsAll, masks, cfg.maskEntropy)
             klSum += ((ratio - 1) - logRatio).sum()
             clipSum += ((ratio - 1).abs() > cfg.clipRange).float().sum()
             entSum += ent.sum()
@@ -731,7 +546,7 @@ def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersion
     att = state.get("attention")
     savedEnv = state.get("envVersions")
     # A flat EnvixityObsPadded model can play/teach in an EnvixityObsPadded(attention=True)
-    # env: distill's makeEnvixityAttnGather rebuilds its obs from the env's
+    # env: obsadapters' makeEnvixityAttnGather rebuilds its obs from the env's
     flatInAttnEnv = (att is None and obsQuerySize > 0 and envVersions is not None and savedEnv is not None
                      and str(savedEnv.get("obs")) == "envixityobspadded:1"
                      and str(envVersions.get("obs")).startswith("envixityattn:"))
@@ -751,7 +566,7 @@ def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersion
     # trained in. Older saves predate it, so a missing entry downgrades to a warning
     # (the size checks above are all that's left to catch a mismatch for those)
     # AdvancedObs and EnvixityObsPadded saves can play/teach in each other's envs:
-    # distill's obs adapters convert the env obs (the obs version differs, the action table must not)
+    # the obs adapters (obsadapters.py) convert the env obs (the obs version differs, the action table must not)
     def obsKind(v):
         v = str(v)
         return "adv" if v.startswith("advancedobs:") else "env" if v.startswith("envixityobspadded:") else None
@@ -788,86 +603,3 @@ def loadPPO(path, device, numActions, obsQuerySize=0, obsTokenSize=0, envVersion
             model.eval()  # No-op with the current nets (no dropout/running stats), future-proof
     ppo.cfg.policyTemperature = state.get("policyTemperature", 1)
     return ppo
-
-
-# Whether a policy gives the same outputs for observations already rounded to fp16:
-# under fp16 autocast the first Linear rounds them anyway. Not for attention models,
-# whose encoder looks at the raw obs (empty slots are the all-zero ones)
-def takesHalfObs(policy):
-    if not policy.useFP16:
-        return False
-    models = getattr(policy, "models", None)
-    if models is None:
-        return True  # StackedPolicy: flat models only, and it casts to fp16 itself
-    first = models["sharedHead"] if "sharedHead" in models else models["policy"]
-    return isinstance(first[0], nn.Linear)
-
-
-# Weights are read in place, so optimizer steps and loads show up in the graph without recapturing
-class GraphedActor:
-    def __init__(self, ppo, numPlayers, obsSize, numActions):
-        self.ppo = ppo
-        dev = ppo.device
-        # fp16 where the policy rounds to it anyway: half the staging copy and upload
-        obsType = torch.float16 if takesHalfObs(ppo) else torch.float32
-        self.hostObs = torch.zeros(numPlayers, obsSize, dtype=obsType, pin_memory=True)
-        self.hostMasks = torch.zeros(numPlayers, numActions, dtype=torch.uint8, pin_memory=True)
-        self.hostActions = torch.zeros(numPlayers, dtype=torch.int32, pin_memory=True)
-        self.hostLogProbs = torch.zeros(numPlayers, pin_memory=True)
-        self.obs = torch.zeros(numPlayers, obsSize, dtype=obsType, device=dev)
-        self.masks = torch.ones(numPlayers, numActions, dtype=torch.uint8, device=dev)
-
-        # Captured on a PRIVATE stream with the current stream's priority. Graph
-        # kernel nodes keep the priority of the stream they were captured on, not
-        # the one they're replayed on, so the overlap collector's actors need its
-        # high priority at capture time (captured at normal priority, replays waited
-        # out whole learner kernels: ~15-40ms instead of 0.75ms on a WDDM GPU). It
-        # must not be the collector's stream itself: the learner thread enqueues
-        # weight publishes and cross-stream waits onto that stream, and work landing
-        # on a stream mid-capture gets captured instead of run - a learner wait on a
-        # captured event never completes, which froze training at its next sync
-        cur = torch.cuda.current_stream()
-        with GRAPH_CAPTURE_LOCK:
-            # Warm up on the same side stream before capturing, as torch asks
-            stream = torch.cuda.Stream(priority=cur.priority)
-            stream.wait_stream(cur)
-            with torch.cuda.stream(stream):
-                for _ in range(3):
-                    self.run()
-
-            self.graph = torch.cuda.CUDAGraph()
-            # thread_local: captures may run on the collector thread while the
-            # learner thread issues its own kernels (default "global" mode forbids that)
-            with torch.cuda.graph(self.graph, stream=stream, capture_error_mode="thread_local"):
-                self.actions, self.logProbs = self.run()
-            cur.wait_stream(stream)
-
-    def run(self):
-        # fp16 matmuls, softmax still lands in fp32 (autocast promotes it), so the
-        # sampled actions and recorded logProbs stay consistent
-        with torch.autocast("cuda", enabled=self.ppo.useFP16):
-            actions, logProbs = self.ppo.act(self.obs, self.masks.bool())
-        return actions.int(), logProbs
-
-    # launch() queues the upload, replay and download on the current stream without
-    # waiting; fetch() reads the results once the caller has synchronized that
-    # stream. Lets several actors share one sync (LearnerConfig.batchActorSync).
-    # The host buffers are per actor, so launches of different actors don't clash,
-    # but an actor must be fetched before it's launched again
-    def launch(self, obs, masks):
-        self.hostObs.numpy()[:] = obs
-        self.hostMasks.numpy()[:] = masks
-        self.obs.copy_(self.hostObs, non_blocking=True)
-        self.masks.copy_(self.hostMasks, non_blocking=True)
-        self.graph.replay()
-        self.hostActions.copy_(self.actions, non_blocking=True)
-        if self.logProbs is not None:
-            self.hostLogProbs.copy_(self.logProbs, non_blocking=True)
-
-    def fetch(self):
-        return self.hostActions.numpy().copy(), self.hostLogProbs.numpy().copy() if self.logProbs is not None else None
-
-    def __call__(self, obs, masks):
-        self.launch(obs, masks)
-        torch.cuda.current_stream().synchronize()
-        return self.fetch()

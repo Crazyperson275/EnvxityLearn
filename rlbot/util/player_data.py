@@ -6,10 +6,9 @@ class PlayerData(object):
         self.car_id: int = -1
         self.team_num: int = -1
         self.has_jump: bool = False
-        self.has_jumped: bool = False   # NEW: for flip-reset detection
+        self.has_jumped: bool = False   # For flip-reset detection
         self.is_demoed: bool = False
         self.on_ground: bool = False
-        self.ball_touched: bool = False
         self.has_flip: bool = False
         self.boost_amount: float = -1
         self.car_data: PhysicsObject = PhysicsObject()

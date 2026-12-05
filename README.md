@@ -19,13 +19,81 @@ The biggest change is moving from [RocketSim 2.2.1](https://github.com/ZealanL/R
 
 On your own computer RLMind is only built for 64-bit Windows (it can also train on [Modal](#training-on-modal)), so you'll need:
 
-- Python 3.11
+- Python 3.11 or newer
 - VS2022 w/ C++ build tools
 - Rust 1.95+
 - CMake & Ninja
 - An NVIDIA GPU for CUDA training (CPU also works, just a lot slower)
 
-The Python packages are in `requirements.txt`. You'll also need Rocket League's `collision_meshes`, which you can get using [RLArenaCollisionDumper](https://github.com/ZealanL/RLArenaCollisionDumper).
+The Python packages are in `requirements.txt`. Its pins suit Python 3.11/3.12 (`numpy==1.26.4` has no 3.13 builds); 3.13 works with newer numpy and torch. `_sim` only loads in the Python version it was built with, so install the packages into the interpreter CMake finds (it prints `Found Python: ...` while configuring) and run everything with that one. If `python` on your PATH is a different version, use e.g. `py -3.13` instead.
+
+You'll also need Rocket League's `collision_meshes` in a folder of that name at the project root, which you can get using [RLArenaCollisionDumper](https://github.com/ZealanL/RLArenaCollisionDumper).
+
+## Build
+
+```powershell
+.\build.bat
+```
+
+It finds Visual Studio, configures the `x64-RelWithDebInfo` preset on the first run and builds the Rust simulator, the `sim/_sim*.pyd` Python module and `out/build/x64-RelWithDebInfo/RLMind.exe`. Rebuild after any change to the C++ or Rust sources, with training stopped (a running process keeps `_sim` loaded).
+
+## Run
+
+`main.py` is the config file: edit `makeEnv()` (rewards, terminals, obs, actions, mutators) and the `configure*` functions (hyperparameters and features), then train with either:
+
+```powershell
+python main.py
+```
+
+or `RLMind.exe`, a small launcher that runs the same `main.py` with the Python it was built against.
+
+- **Checkpoints** go to `cfg.checkpointFolder` (default `checkpoints`), relative to the working directory: `checkpoints/` with `python main.py` from the project root, `out/build/x64-RelWithDebInfo/checkpoints/` with `RLMind.exe`. The two don't see each other's saves.
+- **Keys**, in the training console: `Q` saves and quits after the current iteration, `B` makes a [backup](#backups).
+- **Render mode:** start [RocketSimVis](RocketSim/rocketsim-vis) (UDP port 9273), set `cfg.renderMode = True` in `main.py` and run it to watch the newest save instead of training.
+- **Metrics** go to wandb (`wandb login` once), or set `cfg.sendMetrics = False`.
+
+## Layout
+
+| Path | What's in it |
+| --- | --- |
+| `main.py` | The training config |
+| `learn/` | The Python learning side: the `Learner` loop, PPO and models, opponents and versions, distillation, exploiters, metrics, backups |
+| `sim/` | The C++ game side, exposed to Python as `sim`: `rewards/`, `obs/`, `actions/`, `terminals/`, `mutators/`, bindings in `bind/`, the RocketSim bridge in `rocketsim/` |
+| `RocketSim/` | RocketSim v3 (Rust) and RocketSimVis |
+| `rlbot/` | [RLBot v4 bot](rlbot/README.md) for playing a checkpoint |
+| `bench/` | Checks and benchmarks |
+| `docs/` | Design notes and past measurements |
+| `modal_app.py`, `modal_config.py` | Training on Modal |
+
+## Adding a reward or obs builder
+
+1. Write the class in a header under `sim/rewards/` (subclass `Reward`, override `GetReward`; `CommonRewards.h` includes the reward headers) or `sim/obs/` (subclass `ObsBuilder`, override `BuildObs`, and give `GetVersion` a `name:version` string; bump it when the layout changes). If it reads `GameState::ballPred`, return the ticks from `GetBallPredTicks()` and call `UpdatePredFromArena()` before reading.
+2. Register it in `sim/bind/Components.cpp` (include the header and bind the class).
+3. Run `build.bat`.
+4. Use it in `makeEnv()` as `sim.YourClass(...)`; rewards are `(reward, weight)` pairs.
+
+`rlbot/` has its own Python copy of `AdvancedObs` and the action table, so mirror changes to those there.
+
+## Checks
+
+There's no test framework. From the project root, with the same Python:
+
+```powershell
+python bench/run_checks.py
+```
+
+runs the Python checks in `bench/` and prints pass/fail (GPU ones are skipped without CUDA; `--consume` adds the slow `consume_equiv.py`). Not included:
+
+| Check | How to run |
+| --- | --- |
+| Rust simulator tests | `cargo test --manifest-path sim/rocketsim/Cargo.toml` |
+| `AerialDistanceReward` unit tests | `bench\build_aerial_test.bat`, then `out\aerial_distance_test.exe` (currently 39/52: expectations predate the reward) |
+| TimeToPos accuracy/speed benchmark | `bench\build_ttp_bench.bat`, then `out\ttp_bench.exe GOAXER` |
+| Golden-master check of the C++ side | `bench/golden_equiv.py --save` / `--compare`, see its header |
+| Reward viz in RocketSimVis | start RocketSimVis, then `python bench/reward_viz_gui.py` |
+| Aerial tests replayed in RocketSimVis | `python bench/aerial_test_viz.py --launch` (after building them) |
+
+Build the two C++ benchmarks from the project root, after `build.bat`.
 
 ## Training on Modal
 

@@ -1,6 +1,7 @@
 #include "EnvixityObsPadded.h"
 #include "../state/StateUtil.h"
 #include "../rocketsim/BallPredTracker.h"
+#include <algorithm>
 
 namespace {
 	// Unit direction (3) + distance (1, scaled) of a local-frame vector
@@ -90,11 +91,9 @@ void RLGC::EnvixityObsPadded::BuildObsInto(const Player& player, const GameState
 	obs += ball.vel * VEL_COEF;
 	obs += ball.angVel * ANG_VEL_COEF;
 
-	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
-		obs += player.prevAction[i];
+	AddPrevAction(obs, player);
 
-	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
-		obs += pads[i] ? 1.f : 1.f / (1.f + padTimers[i]);
+	AddBoostPadTimers(obs, pads, padTimers);
 
 	AddBallExtras(obs, ball);
 
@@ -165,10 +164,8 @@ void RLGC::EnvixityObsPadded::BuildAttentionObs(const Player& player, const Game
 	auto& padTimers = state.GetBoostPadTimers(inv);
 
 	// Query
-	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
-		obs += player.prevAction[i];
-	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++)
-		obs += pads[i] ? 1.f : 1.f / (1.f + padTimers[i]);
+	AddPrevAction(obs, player);
+	AddBoostPadTimers(obs, pads, padTimers);
 	AddPlayerToObs(obs, player, inv, ball);
 	RG_ASSERT(obs.size() == GetQuerySize());
 

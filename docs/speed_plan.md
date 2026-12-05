@@ -1,5 +1,7 @@
 # Training speed plan (2026-11-25)
 
+> Historical: `file:line` references are as of the date below and no longer match the code.
+
 From a performance-engineer pass, reviewed by an RL-engineer pass. P1-P5a and P7 were implemented on
 2026-11-26; the optional `.float()` removal was not. Everything below the next section is the plan as
 written before that, measured at 500k steps per iteration.

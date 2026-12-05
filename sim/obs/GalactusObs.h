@@ -10,7 +10,6 @@ namespace RLGC {
 	// Mirrors GalactusV2/inc/RLGymCPP/ObsBuilders/GalactusOBS.cpp, don't change the layout
 	class GalactusObs : public AdvancedObs {
 	public:
-		static constexpr int PLAYER_OBS_SIZE = 29;
 		static constexpr int PRED_SAMPLE_TICKS[] = { 30, 60, 120, 180, 240 };
 
 		int maxPlayers; // Per team

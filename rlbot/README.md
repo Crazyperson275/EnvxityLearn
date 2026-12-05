@@ -4,7 +4,7 @@ Runs an RLMind checkpoint in RLBotGUI.
 
 ## Step 1: Copy the model
 
-Copy `models.pt` from a checkpoint (`out/build/x64-RelWithDebInfo/checkpoints/<steps>/`) into `model/`:
+Copy `models.pt` from a checkpoint (`checkpoints/<steps>/` with `python main.py`, `out/build/x64-RelWithDebInfo/checkpoints/<steps>/` with `RLMind.exe`) into `model/`:
 
 ```
 rlbot/
@@ -15,7 +15,9 @@ rlbot/
 └── bot.py ...
 ```
 
-The layer sizes are read from `models.pt`, so any RLMind model works. If `models.pt` is missing, the bot won't run.
+Only flat 1v1 `AdvancedObs` models (`obsSize` 109, `sim.AdvancedObs()` in `makeEnv`) work, with any layer sizes: `obs.py` mirrors just that obs. Attention, `EnvixityOBSPadded` and other team-size checkpoints are refused at startup with a message saying why. Older saves that don't record their obs version are accepted if the size is 109. The bot acts every 8 ticks (`TICK_SKIP` in `bot.py`).
+
+If `models.pt` is missing, the bot won't run.
 
 ## Step 2: Configure the bot
 

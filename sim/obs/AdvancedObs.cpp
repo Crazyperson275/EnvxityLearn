@@ -41,17 +41,9 @@ void RLGC::AdvancedObs::BuildObsInto(const Player& player, const GameState& stat
 	obs += ball.vel * VEL_COEF;
 	obs += ball.angVel * ANG_VEL_COEF;
 
-	for (int i = 0; i < player.prevAction.ELEM_AMOUNT; i++)
-		obs += player.prevAction[i];
+	AddPrevAction(obs, player);
 
-	for (int i = 0; i < CommonValues::BOOST_LOCATIONS_AMOUNT; i++) {
-		// A clever trick that blends the boost pads using their timers
-		if (pads[i]) {
-			obs += 1.f; // Pad is already available
-		} else {
-			obs += 1.f / (1.f + padTimers[i]); // Approaches 1 as the pad becomes available
-		}
-	}
+	AddBoostPadTimers(obs, pads, padTimers);
 
 	AddPlayerToObs(obs, player, inv, ball);
 	auto& teammates = teammatesScratch;

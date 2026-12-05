@@ -8,18 +8,6 @@ namespace RocketSim {
 }
 
 namespace RLGC {
-	struct ScoreLine {
-		int teamGoals[2] = { 0,0 };
-
-		int operator[](size_t index) const {
-			return teamGoals[index];
-		}
-
-		int& operator[](size_t index) {
-			return teamGoals[index];
-		}
-	};
-
 	// https://github.com/AechPro/rocket-league-gym-sim/blob/main/rlgym_sim/utils/gamestates/game_state.py
 	struct GameState {
 		
@@ -47,8 +35,6 @@ namespace RLGC {
 
 		// Last tick count when updated
 		uint64_t lastTickCount = 0;
-
-		void* userInfo = NULL;
 
 		GameState() {
 			boostPads = std::vector<bool>(CommonValues::BOOST_LOCATIONS_AMOUNT, true);

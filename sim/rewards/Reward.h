@@ -1,7 +1,12 @@
 #pragma once
 #include "../state/GameState.h"
 #include "../state/Action.h"
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <typeinfo>
 #include <utility>
+#include <vector>
 
 // https://github.com/AechPro/rocket-league-gym-sim/blob/main/rlgym_sim/utils/reward_functions/reward_function.py
 namespace RLGC {
@@ -23,19 +28,7 @@ namespace RLGC {
 			return 0;
 		}
 
-		// Get all rewards for all players
-		virtual std::vector<float> GetAllRewards(const GameState& state, bool isFinal) {
-
-			std::vector<float> rewards = std::vector<float>(state.players.size());
-			for (int i = 0; i < state.players.size(); i++) {
-				rewards[i] = GetReward(state.players[i], state, isFinal);
-			}
-
-			return rewards;
-		}
-
-		// Same rewards written into a reused buffer, so hot paths don't allocate every call
-		// NOTE: Classes that override GetAllRewards() must override this too
+		// Every player's reward, written into a reused buffer so hot paths don't allocate
 		virtual void GetAllRewardsInto(const GameState& state, bool isFinal, std::vector<float>& out) {
 			out.resize(state.players.size());
 			for (int i = 0; i < state.players.size(); i++) {

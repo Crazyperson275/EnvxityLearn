@@ -1,5 +1,7 @@
 # Possession / TimeToPos improvement list — ranked by impact
 
+> Historical: the `tests/` files cited here have since been deleted (see git history), and `file:line` references are as of the date below.
+
 Audit date: 2026-11-07. Report-only audit of `sim/rewards/TimeToPos.h` (`timeToPos`,
 `timeToPos3D`) and `PossessionReward::TimeToBall` (`sim/rewards/CommonRewards.h`):
 accuracy and speed improvements, ranked most → least impactful.

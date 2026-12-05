@@ -1,6 +1,7 @@
 #include "EnvSet.h"
 #include <cmath>
-#include  "rewards/ZeroSumReward.h"
+#include "rewards/ZeroSumReward.h"
+#include <algorithm>
 
 template<bool RLGC::PlayerEventState::* DATA_VAR>
 void IncPlayerCounter(Car* car, void* userInfoPtr) {
@@ -44,6 +45,26 @@ void _BumpCallback(Arena* arena, Car* bumper, Car* victim, bool isDemo, void* us
 
 /////////////////////////////
 
+namespace {
+	// Builds one player's obs into its row of dst, false if it has a NaN/inf
+	bool WriteObsRow(RLGC::ObsBuilder* builder, const RLGC::Player& player, const RLGC::GameState& gs, RLGC::DimList2<float>& dst, int row) {
+		// Reused buffer, so per-step obs building doesn't allocate
+		thread_local RLGC::FList obsScratch;
+		builder->BuildObsInto(player, gs, obsScratch);
+		bool finite = true;
+		for (float v : obsScratch)
+			finite &= std::isfinite(v);
+		dst.Set(row, obsScratch);
+		return finite;
+	}
+
+	void WriteMaskRow(RLGC::ActionParser* parser, const RLGC::Player& player, const RLGC::GameState& gs, RLGC::DimList2<uint8_t>& dst, int row) {
+		thread_local std::vector<uint8_t> maskScratch;
+		parser->GetActionMaskInto(player, gs, maskScratch);
+		dst.Set(row, maskScratch);
+	}
+}
+
 RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 
 	RG_ASSERT(config.tickSkip > 0);
@@ -54,87 +75,88 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 		pool = ownPool.get();
 	}
 
-	std::mutex appendMutex = {};
-	auto fnCreateArenas = [&](int idx) {
-		auto createResult = config.envCreateFn(idx);
-		auto arena = createResult.arena;
+	// In order, so arenas[idx] matches the arenaIdx the event callbacks use
+	for (int i = 0; i < config.numArenas; i++)
+		AddArena(i);
 
-		appendMutex.lock();
-		{
-			arenas.push_back(arena);
+	CheckArenasMatch();
+	AllocateBuffers();
 
-			auto userInfo = new CallbackUserInfo();
-			userInfo->arena = arena;
-			userInfo->arenaIdx = idx;
-			userInfo->envSet = this;
-			eventCallbackInfos.push_back(userInfo);
-			arena->SetCarBumpCallback(_BumpCallback, userInfo);
+	// Reset all arenas initially
+	pool->StartBatchedJobs([this](int i) { ResetArena(i); }, config.numArenas, false);
+}
 
-			if (arena->gameMode != GameMode::HEATSEEKER) {
-				GameEventTracker* tracker = new GameEventTracker({});
-				eventTrackers.push_back(tracker);
+void RLGC::EnvSet::AddArena(int idx) {
+	auto createResult = config.envCreateFn(idx);
+	auto arena = createResult.arena;
+	arenas.push_back(arena);
 
-				tracker->SetShotCallback(_ShotEventCallback, userInfo);
-				tracker->SetGoalCallback(_GoalEventCallback, userInfo);
-				tracker->SetSaveCallback(_SaveEventCallback, userInfo);
-			} else {
-				eventTrackers.push_back(NULL);
-			}
+	auto callbackInfo = new CallbackUserInfo();
+	callbackInfo->arenaIdx = idx;
+	callbackInfo->envSet = this;
+	eventCallbackInfos.push_back(callbackInfo);
+	arena->SetCarBumpCallback(_BumpCallback, callbackInfo);
 
-			// One tracker per arena, as long as the longest horizon anything reads
-			int predTicks = config.ballPredTicks;
-			for (auto& weighted : createResult.rewards)
-				predTicks = RS_MAX(predTicks, weighted.reward->GetBallPredTicks());
-			predTicks = RS_MAX(predTicks, createResult.obsBuilder->GetBallPredTicks());
-			ballPredTrackers.push_back(predTicks > 0 ? new BallPredTracker(arena, predTicks) : NULL);
+	if (arena->gameMode != GameMode::HEATSEEKER) {
+		GameEventTracker* tracker = new GameEventTracker({});
+		eventTrackers.push_back(tracker);
 
-			userInfos.push_back(createResult.userInfo);
+		tracker->SetShotCallback(_ShotEventCallback, callbackInfo);
+		tracker->SetGoalCallback(_GoalEventCallback, callbackInfo);
+		tracker->SetSaveCallback(_SaveEventCallback, callbackInfo);
+	} else {
+		eventTrackers.push_back(NULL);
+	}
 
-			rewards.push_back(createResult.rewards);
-			{
-				// Precompute the zero-sum casts used for reward logging every step
-				auto& zeroSums = zeroSumRewards.emplace_back();
-				zeroSums.reserve(createResult.rewards.size());
-				for (auto& weighted : createResult.rewards)
-					zeroSums.push_back(dynamic_cast<ZeroSumReward*>(weighted.reward));
-			}
-			terminalConditions.push_back(createResult.terminalConditions);
-			obsBuilders.push_back(createResult.obsBuilder);
-			actionParsers.push_back(createResult.actionParser);
-			stateMutators.push_back(createResult.stateMutator);
+	// One tracker per arena, as long as the longest horizon anything reads
+	int predTicks = config.ballPredTicks;
+	for (auto& weighted : createResult.rewards)
+		predTicks = RS_MAX(predTicks, weighted.reward->GetBallPredTicks());
+	predTicks = RS_MAX(predTicks, createResult.obsBuilder->GetBallPredTicks());
+	ballPredTrackers.push_back(predTicks > 0 ? new BallPredTracker(arena, predTicks) : NULL);
+
+	rewards.push_back(createResult.rewards);
+	// Precompute the zero-sum casts used for reward logging every step
+	auto& zeroSums = zeroSumRewards.emplace_back();
+	zeroSums.reserve(createResult.rewards.size());
+	for (auto& weighted : createResult.rewards)
+		zeroSums.push_back(dynamic_cast<ZeroSumReward*>(weighted.reward));
+
+	terminalConditions.push_back(createResult.terminalConditions);
+	obsBuilders.push_back(createResult.obsBuilder);
+	actionParsers.push_back(createResult.actionParser);
+	stateMutators.push_back(createResult.stateMutator);
+}
+
+void RLGC::EnvSet::CheckArenasMatch() {
+	// Reward lists must be index-aligned across arenas (SetRewardWeight and the
+	// reward-logging bindings index every arena with one index); a mismatch is
+	// a makeEnv bug, so fail here instead of reading out of bounds later
+	for (size_t i = 1; i < rewards.size(); i++) {
+		if (rewards[i].size() != rewards[0].size()) {
+			RG_ERR_CLOSE("EnvSet: every game needs the same number of rewards "
+				<< "(game 0 has " << rewards[0].size() << ", game " << i << " has " << rewards[i].size() << ")");
 		}
-		appendMutex.unlock();
-		};
-		// In order, so arenas[idx] matches the arenaIdx the event callbacks use
-		for (int i = 0; i < config.numArenas; i++)
-			fnCreateArenas(i);
+	}
 
-		// Reward lists must be index-aligned across arenas (SetRewardWeight and the
-		// reward-logging bindings index every arena with one index); a mismatch is
-		// a makeEnv bug, so fail here instead of reading out of bounds later
-		for (size_t i = 1; i < rewards.size(); i++) {
-			if (rewards[i].size() != rewards[0].size()) {
-				RG_ERR_CLOSE("EnvSet: every game needs the same number of rewards "
-					<< "(game 0 has " << rewards[0].size() << ", game " << i << " has " << rewards[i].size() << ")");
-			}
+	// Same deal for the obs builder and action parser identity: one version/hash
+	// is saved for the whole EnvSet, so every arena must agree on it
+	obsVersion = obsBuilders[0]->GetVersion();
+	actionTableHash = actionParsers[0]->GetTableHash();
+	for (size_t i = 1; i < arenas.size(); i++) {
+		if (obsBuilders[i]->GetVersion() != obsVersion || actionParsers[i]->GetTableHash() != actionTableHash) {
+			RG_ERR_CLOSE("EnvSet: every game needs the same obs builder and action parser "
+				<< "(game 0 has " << obsVersion << "/hash " << actionTableHash << ", game " << i << " differs)");
 		}
+	}
+}
 
-		// Same deal for the obs builder and action parser identity: one version/hash
-		// is saved for the whole EnvSet, so every arena must agree on it
-		obsVersion = obsBuilders[0]->GetVersion();
-		actionTableHash = actionParsers[0]->GetTableHash();
-		for (size_t i = 1; i < arenas.size(); i++) {
-			if (obsBuilders[i]->GetVersion() != obsVersion || actionParsers[i]->GetTableHash() != actionTableHash) {
-				RG_ERR_CLOSE("EnvSet: every game needs the same obs builder and action parser "
-					<< "(game 0 has " << obsVersion << "/hash " << actionTableHash << ", game " << i << " differs)");
-			}
-		}
+void RLGC::EnvSet::AllocateBuffers() {
+	state.Resize(arenas);
+	stepsSinceReset.assign(arenas.size(), 0);
+	altPlayers.assign(state.numPlayers, 0);
 
-		state.Resize(arenas);
-		stepsSinceReset.assign(arenas.size(), 0);
-		altPlayers.assign(state.numPlayers, 0);
-
-	// Allocate reward viz capture buffers
+	// Reward viz capture buffers
 	if (config.vizRewards) {
 		vizRewardValues.resize(arenas.size());
 		vizRawValues.resize(arenas.size());
@@ -144,27 +166,16 @@ RLGC::EnvSet::EnvSet(const EnvSetConfig& config) : config(config) {
 		}
 	}
 
-	// Determine obs size and action amount, initialize arrays accordingly
-	{
-		stateMutators[0]->ResetArena(arenas[0]);
-		GameState testState = GameState(arenas[0]);
-		testState.userInfo = userInfos[0];
-		testState.ballPred = ballPredTrackers[0];
-		obsBuilders[0]->Reset(testState);
-		if (testState.players.empty())
-			RG_ERR_CLOSE("EnvSet: arena 0 has no players, playersPerTeam must be >= 1");
-		obsSize = obsBuilders[0]->BuildObs(testState.players[0], testState).size();
-		state.obs = DimList2<float>(state.numPlayers, obsSize);
-
-		state.actionMasks = DimList2<uint8_t>(state.numPlayers, actionParsers[0]->GetActionAmount());
-	}
-
-	// Reset all arenas initially
-	pool->StartBatchedJobs(
-		std::bind(&RLGC::EnvSet::ResetArena, this, std::placeholders::_1),
-		config.numArenas, false
-	);
-	
+	// Determine obs size and action amount from a test reset of arena 0
+	stateMutators[0]->ResetArena(arenas[0]);
+	GameState testState = GameState(arenas[0]);
+	testState.ballPred = ballPredTrackers[0];
+	obsBuilders[0]->Reset(testState);
+	if (testState.players.empty())
+		RG_ERR_CLOSE("EnvSet: arena 0 has no players, playersPerTeam must be >= 1");
+	size_t obsSize = obsBuilders[0]->BuildObs(testState.players[0], testState).size();
+	state.obs = DimList2<float>(state.numPlayers, obsSize);
+	state.actionMasks = DimList2<uint8_t>(state.numPlayers, actionParsers[0]->GetActionAmount());
 }
 
 void RLGC::EnvSet::StepFirstHalf(bool async) {
@@ -190,7 +201,6 @@ void RLGC::EnvSet::StepFirstHalf(bool async) {
 			std::swap(prev, gs);
 			gs.lastTickCount = curTickCount;
 			gs.lastTouchCarID = prev.lastTouchCarID;
-			gs.userInfo = prev.userInfo;
 			gs.ballPred = prev.ballPred;
 			if (gs.players.size() < arena->_cars.size()) {
 				// Only on the first step after a reset (prev was emptied then): the
@@ -226,171 +236,157 @@ void RLGC::EnvSet::StepSecondHalf(const IList& actionIndices, bool async) {
 		RG_ERR_CLOSE("stepSecondHalf() called without a stepFirstHalf() before it");
 	firstHalfPending = false;
 
-	auto fnStepArenas = [&](int arenaIdx) {
-
-		Arena* arena = arenas[arenaIdx];
-		auto& gs = state.gameStates[arenaIdx];
-		int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
-			
-		// Parse and set actions
+	auto fnStepArena = [&](int arenaIdx) {
 		// Reused buffer, so per-step action parsing doesn't allocate
 		thread_local std::vector<Action> actionsScratch;
 		auto& actions = actionsScratch;
-		actions.resize(gs.players.size());
-		auto carItr = arena->_cars.begin();
-		for (int i = 0; i < gs.players.size(); i++, carItr++) {
-			auto& player = gs.players[i];
-			Car* car = *carItr;
-			Action action = actionParsers[arenaIdx]->ParseAction(actionIndices[playerStartIdx + i], player, gs);
-			car->controls = (CarControls)action;
-			actions[i] = action;
+		ApplyActions(arenaIdx, actionIndices, actions);
+		SimulateSecondHalf(arenaIdx, actions);
+
+		uint8_t terminalType = UpdateTerminal(arenaIdx);
+		UpdateRewards(arenaIdx, terminalType);
+		UpdateObs(arenaIdx);
+
+		stepsSinceReset[arenaIdx]++;
+		BuildAltObs(arenaIdx);
+
+		UpdateActionMasks(arenaIdx);
+	};
+
+	pool->StartBatchedJobs(fnStepArena, arenas.size(), async);
+}
+
+void RLGC::EnvSet::ApplyActions(int arenaIdx, const IList& actionIndices, std::vector<Action>& actions) {
+	Arena* arena = arenas[arenaIdx];
+	auto& gs = state.gameStates[arenaIdx];
+	int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
+
+	actions.resize(gs.players.size());
+	auto carItr = arena->_cars.begin();
+	for (int i = 0; i < gs.players.size(); i++, carItr++) {
+		auto& player = gs.players[i];
+		Car* car = *carItr;
+		Action action = actionParsers[arenaIdx]->ParseAction(actionIndices[playerStartIdx + i], player, gs);
+		car->controls = (CarControls)action;
+		actions[i] = action;
+	}
+}
+
+// Steps with the new actions we got from observing the last state, then updates the gamestate
+void RLGC::EnvSet::SimulateSecondHalf(int arenaIdx, const std::vector<Action>& actions) {
+	Arena* arena = arenas[arenaIdx];
+	arena->Step(config.tickSkip - config.actionDelay);
+
+	if (eventTrackers[arenaIdx])
+		eventTrackers[arenaIdx]->Update(arena);
+
+	GameState* gsPrev = &state.prevGameStates[arenaIdx];
+	if (gsPrev->IsEmpty())
+		gsPrev = NULL;
+
+	state.gameStates[arenaIdx].UpdateFromArena(arena, actions, gsPrev);
+}
+
+uint8_t RLGC::EnvSet::UpdateTerminal(int arenaIdx) {
+	auto& gs = state.gameStates[arenaIdx];
+
+	// Every condition is called exactly once per step, so no early break.
+	// Normal terminals take priority over truncations, they're better information
+	uint8_t terminalType = TerminalType::NOT_TERMINAL;
+	for (auto cond : terminalConditions[arenaIdx]) {
+		if (cond->IsTerminal(gs)) {
+			uint8_t curTerminalType = cond->IsTruncation() ? TerminalType::TRUNCATED : TerminalType::NORMAL;
+			if (terminalType == TerminalType::NOT_TERMINAL || curTerminalType == TerminalType::NORMAL)
+				terminalType = curTerminalType;
 		}
+	}
 
-		// Step arena with new actions we got from observing the last state
-		// Update the gamestate after
-		{
-			arena->Step(config.tickSkip - config.actionDelay);
+	state.terminals[arenaIdx] = terminalType;
+	return terminalType;
+}
 
-			if (eventTrackers[arenaIdx])
-				eventTrackers[arenaIdx]->Update(arena);
+void RLGC::EnvSet::UpdateRewards(int arenaIdx, uint8_t terminalType) {
+	auto& gs = state.gameStates[arenaIdx];
+	int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
 
-			GameState* gsPrev = &state.prevGameStates[arenaIdx];
-			if (gsPrev->IsEmpty())
-				gsPrev = NULL;
+	for (auto& weighted : rewards[arenaIdx])
+		weighted.reward->PreStep(gs);
 
-			gs.UpdateFromArena(arena, actions, gsPrev);
-		}
+	// Reused buffers, so the per-step reward evaluation doesn't allocate
+	thread_local FList allRewardsScratch;
+	thread_local FList outputScratch;
+	auto& allRewards = allRewardsScratch;
+	auto& output = outputScratch;
+	allRewards.assign(gs.players.size(), 0);
 
-		// Update terminal
-		uint8_t terminalType = TerminalType::NOT_TERMINAL;
-		{
-			for (auto cond : terminalConditions[arenaIdx]) {
-				if (cond->IsTerminal(gs)) {
-					bool isTrunc = cond->IsTruncation();
-					uint8_t curTerminalType = isTrunc ? TerminalType::TRUNCATED : TerminalType::NORMAL;
-					if (terminalType == TerminalType::NOT_TERMINAL) {
-						terminalType = curTerminalType;
-					} else {
-						// We already know this state is terminal
-						// However, if we only know it is a truncated terminal, we should let normal terminals take priority
-						// (Normal terminals are better information than truncations)
-						if (curTerminalType == TerminalType::NORMAL)
-							terminalType = curTerminalType;
-					}
+	for (int rewardIdx = 0; rewardIdx < rewards[arenaIdx].size(); rewardIdx++) {
+		auto& weightedReward = rewards[arenaIdx][rewardIdx];
+		weightedReward.reward->GetAllRewardsInto(gs, terminalType, output);
 
-					// NOTE: We can't break since terminal conditions are guaranteed to be called once per step
-				}
-			}
-			state.terminals[arenaIdx] = terminalType;
-		}
-		
-		// Pre-step rewards
-		{
-			for (auto& weighted : rewards[arenaIdx])
-				weighted.reward->PreStep(gs);
-		}
+		if (config.vizRewards)
+			CaptureRewardViz(arenaIdx, rewardIdx, output);
 
-			// Update rewards
-			{
-				// Reused buffers, so the per-step reward evaluation doesn't allocate
-				thread_local FList allRewardsScratch;
-				thread_local FList outputScratch;
-				auto& allRewards = allRewardsScratch;
-				allRewards.assign(gs.players.size(), 0);
+		for (int i = 0; i < gs.players.size(); i++)
+			allRewards[i] += output[i] * weightedReward.weight;
 
-				for (int rewardIdx = 0; rewardIdx < rewards[arenaIdx].size(); rewardIdx++) {
-					auto& weightedReward = rewards[arenaIdx][rewardIdx];
-					auto& output = outputScratch;
-					weightedReward.reward->GetAllRewardsInto(gs, terminalType, output);
+		if (config.saveRewards)
+			SaveLastReward(arenaIdx, rewardIdx, output);
+	}
 
-					// Capture the values we just computed for the reward visualizer
-					if (config.vizRewards) {
-						float* mixedDst = &vizRewardValues[arenaIdx][rewardIdx * gs.players.size()];
-						float* rawDst = &vizRawValues[arenaIdx][rewardIdx * gs.players.size()];
-						std::copy(output.begin(), output.end(), mixedDst);
+	for (int i = 0; i < gs.players.size(); i++)
+		state.rewards[playerStartIdx + i] = allRewards[i];
+}
 
-						// Also capture the reward's own output before zero-sum mixing,
-						// from the wrapper's logging buffer (no extra evaluation)
-						ZeroSumReward* zeroSum = zeroSumRewards[arenaIdx][rewardIdx];
-						if (zeroSum)
-							std::copy(zeroSum->_lastRewards.begin(), zeroSum->_lastRewards.end(), rawDst);
-						else
-							std::copy(output.begin(), output.end(), rawDst);
-					}
+// Captures the values just computed for the reward visualizer
+void RLGC::EnvSet::CaptureRewardViz(int arenaIdx, int rewardIdx, const FList& output) {
+	size_t offset = rewardIdx * state.gameStates[arenaIdx].players.size();
+	std::copy(output.begin(), output.end(), &vizRewardValues[arenaIdx][offset]);
 
-					for (int i = 0; i < gs.players.size(); i++)
-						allRewards[i] += output[i] * weightedReward.weight;
+	// Also capture the reward's own output before zero-sum mixing,
+	// from the wrapper's logging buffer (no extra evaluation)
+	ZeroSumReward* zeroSum = zeroSumRewards[arenaIdx][rewardIdx];
+	const FList& raw = zeroSum ? zeroSum->_lastRewards : output;
+	std::copy(raw.begin(), raw.end(), &vizRawValues[arenaIdx][offset]);
+}
 
-				// Save the reward
-				if (config.saveRewards) {
-					int playerSampleIndex;
-					if (config.shuffleRewardSampling) {
-						playerSampleIndex = Math::RandInt(0, output.size());
-					} else {
-						// Find player with the lowest id
-						playerSampleIndex = 0;
-						int lowestID = gs.players[0].carId;
-						for (int i = 1; i < gs.players.size(); i++) {
-							auto id = gs.players[i].carId;
-							if (id < lowestID) {
-								lowestID = id;
-								playerSampleIndex = i;
-							}
-						}
-					}
-					// We will only take the reward from a random player
-					float rewardToSave = output[playerSampleIndex];
+void RLGC::EnvSet::SaveLastReward(int arenaIdx, int rewardIdx, const FList& output) {
+	// We will only take the reward from a random player
+	int playerSampleIndex = RocketSim::Math::RandInt(0, output.size());
+	float rewardToSave = output[playerSampleIndex];
 
-					// If zero-sum, use the inner reward
-					ZeroSumReward* zeroSum = zeroSumRewards[arenaIdx][rewardIdx];
-					if (zeroSum)
-						rewardToSave = zeroSum->_lastRewards[playerSampleIndex];
+	// If zero-sum, use the inner reward
+	ZeroSumReward* zeroSum = zeroSumRewards[arenaIdx][rewardIdx];
+	if (zeroSum)
+		rewardToSave = zeroSum->_lastRewards[playerSampleIndex];
 
-					// If needed, initialize last rewards
-					if (state.lastRewards[arenaIdx].empty())
-						state.lastRewards[arenaIdx].resize(rewards[arenaIdx].size());
+	// If needed, initialize last rewards
+	if (state.lastRewards[arenaIdx].empty())
+		state.lastRewards[arenaIdx].resize(rewards[arenaIdx].size());
 
-					state.lastRewards[arenaIdx][rewardIdx] = rewardToSave;
-				}
-			}
+	state.lastRewards[arenaIdx][rewardIdx] = rewardToSave;
+}
 
-				for (int i = 0; i < gs.players.size(); i++)
-					state.rewards[playerStartIdx + i] = allRewards[i];
-			}
+void RLGC::EnvSet::UpdateObs(int arenaIdx) {
+	auto& gs = state.gameStates[arenaIdx];
+	int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
 
-			// Update observations
-			{
-				thread_local FList obsScratch;
-				bool finite = true;
-				for (int i = 0; i < gs.players.size(); i++) {
-					obsBuilders[arenaIdx]->BuildObsInto(gs.players[i], gs, obsScratch);
-					for (float v : obsScratch)
-						finite &= std::isfinite(v);
-					state.obs.Set(playerStartIdx + i, obsScratch);
-				}
-				state.obsFinite[arenaIdx] = finite;
-			}
+	bool finite = true;
+	for (int i = 0; i < gs.players.size(); i++)
+		finite &= WriteObsRow(obsBuilders[arenaIdx], gs.players[i], gs, state.obs, playerStartIdx + i);
+	state.obsFinite[arenaIdx] = finite;
+}
 
-			stepsSinceReset[arenaIdx]++;
-			BuildAltObs(arenaIdx);
+void RLGC::EnvSet::UpdateActionMasks(int arenaIdx) {
+	auto& gs = state.gameStates[arenaIdx];
+	int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
 
-			// Update action masks
-			{
-				thread_local std::vector<uint8_t> maskScratch;
-				for (int i = 0; i < gs.players.size(); i++) {
-					actionParsers[arenaIdx]->GetActionMaskInto(gs.players[i], gs, maskScratch);
-					state.actionMasks.Set(playerStartIdx + i, maskScratch);
-				}
-			}
-		};
-
-	pool->StartBatchedJobs(fnStepArenas, arenas.size(), async);
+	for (int i = 0; i < gs.players.size(); i++)
+		WriteMaskRow(actionParsers[arenaIdx], gs.players[i], gs, state.actionMasks, playerStartIdx + i);
 }
 
 void RLGC::EnvSet::ResetArena(int index) {
 	stateMutators[index]->ResetArena(arenas[index]);
 	GameState newState = GameState(arenas[index]);
-	newState.userInfo = userInfos[index];
 	// The arena's shared ball pred tracker, reachable from gamestates. Not updated here:
 	// prediction is lazy, the next UpdatePredFromArena() call refreshes it (mismatch vs
 	// the reset ball forces a full repred)
@@ -415,20 +411,10 @@ void RLGC::EnvSet::ResetArena(int index) {
 	}
 
 	int playerStartIdx = state.arenaPlayerStartIdx[index];
-	thread_local FList obsScratch;
-	thread_local std::vector<uint8_t> maskScratch;
 	bool finite = true;
 	for (int i = 0; i < newState.players.size(); i++) {
-
-		// Update obs
-		obsBuilders[index]->BuildObsInto(newState.players[i], newState, obsScratch);
-		for (float v : obsScratch)
-			finite &= std::isfinite(v);
-		state.obs.Set(playerStartIdx + i, obsScratch);
-
-		// Update action mask
-		actionParsers[index]->GetActionMaskInto(newState.players[i], newState, maskScratch);
-		state.actionMasks.Set(playerStartIdx + i, maskScratch);
+		finite &= WriteObsRow(obsBuilders[index], newState.players[i], newState, state.obs, playerStartIdx + i);
+		WriteMaskRow(actionParsers[index], newState.players[i], newState, state.actionMasks, playerStartIdx + i);
 	}
 	state.obsFinite[index] = finite;
 
@@ -466,16 +452,10 @@ void RLGC::EnvSet::BuildAltObs(int arenaIdx) {
 
 	auto& gs = state.gameStates[arenaIdx];
 	int playerStartIdx = state.arenaPlayerStartIdx[arenaIdx];
-	thread_local FList obsScratch;
 	bool finite = true;
-	for (int i = 0; i < gs.players.size(); i++) {
-		if (!altPlayers[playerStartIdx + i])
-			continue;
-		altObsBuilder->BuildObsInto(gs.players[i], gs, obsScratch);
-		for (float v : obsScratch)
-			finite &= std::isfinite(v);
-		altObs.Set(playerStartIdx + i, obsScratch);
-	}
+	for (int i = 0; i < gs.players.size(); i++)
+		if (altPlayers[playerStartIdx + i])
+			finite &= WriteObsRow(altObsBuilder, gs.players[i], gs, altObs, playerStartIdx + i);
 	if (!finite)
 		state.obsFinite[arenaIdx] = 0;
 }

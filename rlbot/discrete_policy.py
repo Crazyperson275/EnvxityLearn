@@ -1,5 +1,3 @@
-# In discrete_policy.py
-
 from torch.distributions import Categorical
 import torch.nn as nn
 import torch
@@ -45,9 +43,7 @@ class DiscreteFF(nn.Module):
     def get_output(self, obs):
         t = type(obs)
         if t != torch.Tensor:
-            if t != np.array:
-                obs = np.asarray(obs)
-            obs = torch.as_tensor(obs, dtype=torch.float32, device=self.device)
+            obs = torch.as_tensor(np.asarray(obs), dtype=torch.float32, device=self.device)
         return self.forward(obs)
 
 
@@ -62,13 +58,3 @@ class DiscreteFF(nn.Module):
         action = torch.multinomial(probs, 1, True)
         log_prob = torch.log(probs).gather(-1, action)
         return action.flatten().cpu(), log_prob.flatten().cpu()
-
-    def get_backprop_data(self, obs, acts):
-        acts = acts.long()
-        probs = self.get_output(obs)
-        probs = probs.view(-1, self.n_actions)
-        probs = torch.clamp(probs, min=1e-11, max=1)
-        log_probs = torch.log(probs)
-        action_log_probs = log_probs.gather(-1, acts)
-        entropy = -(log_probs * probs).sum(dim=-1)
-        return action_log_probs.to(self.device), entropy.to(self.device).mean()

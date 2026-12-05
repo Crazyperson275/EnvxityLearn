@@ -73,3 +73,46 @@ class Wandb:
     def finish(self):
         self.run._settings.silent = True
         self.run.finish()
+
+
+# The console rows of one training iteration, see Report.display
+displayRows = [
+    "Average Step Reward",
+    "Policy Entropy",
+    "-Entropy Scale",
+    "-Entropy Target",
+    "Mean KL Divergence",
+    "Post-Update KL",
+    "-KL Smoothed",
+    "-LR Brake",
+    "Teacher Pull Loss",
+    "-Teacher Pull Weight",
+    "SB3 Clip Fraction",
+    "Explained Variance",
+    "GAE Gamma",
+    "Policy LR",
+    "",
+    "Overall Steps/Second",
+    "-Collection Steps/Second",
+    "-Consumption Steps/Second",
+    "",
+    "Total Timesteps",
+    "Total Iterations",
+    "Opponent Versions",
+    "Opponent Win Rate",
+    "Opponent Exploiter Games",
+    "Steps Until Exploiter",
+    "Exploiter/Phase",
+    "-Exploiter/Timesteps",
+    "-Exploiter/Steps Until Timeout",
+    "-Exploiter/Win Rate",
+    "-Exploiter/Decisive Fraction",
+    "-Exploiter/Games",
+    "EarlyStop/Steps Since Best",
+    "-EarlyStop/1v1 Best",
+    "-EarlyStop/1v1 Gain",
+    "-EarlyStop/2v2 Best",
+    "-EarlyStop/2v2 Gain",
+    "-EarlyStop/3v3 Best",
+    "-EarlyStop/3v3 Gain",
+]

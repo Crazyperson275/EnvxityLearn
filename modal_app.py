@@ -300,13 +300,8 @@ def push(force):
     names = [str(local)] + [n for n in EXTRA_FOLDERS if (localCheckpoints() / n).is_dir()]
     print(f"Uploading {', '.join(names)}...")
     with volume.batch_upload(force=True) as batch:
-        print(names)
         for name in names:
-            print(len(names))
             batch.put_directory(localCheckpoints() / name, f"/{remoteCheckpointRoot()}/{name}")
-
-        print("done?")
-    print("huh")
     print(f'Done, Modal run "{config.RUN_NAME}" is at {describe(local)}')
 
 

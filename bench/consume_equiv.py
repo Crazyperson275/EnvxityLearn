@@ -91,6 +91,7 @@ def makeStub(cfg, ppo, teacherPull):
     stub = Learner.__new__(Learner)
     stub.cfg, stub.device, stub.ppo = cfg, ppo.device, ppo
     stub.copyStream = torch.cuda.Stream()
+    stub.exploiter = None
     stub.teacherPull, stub.pullAnchor = teacherPull, 0
     stub.totalTimesteps = 2_000_000_000
     stub.overlapped = False  # Sequential consume (no PhaseTimer throttling)

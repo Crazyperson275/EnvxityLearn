@@ -5,7 +5,6 @@ libtorch SHARED_HEAD.lt / POLICY.lt) and its own decision rate: tick skip 8 with
 action delay of 7, whatever the training env runs at. List the folder holding the two
 .lt files in cfg.externalOpponents; it then joins the PFSP pool like any external.
 """
-import hashlib
 import os
 import warnings
 
@@ -13,7 +12,8 @@ import numpy as np
 import torch
 
 import sim
-from .ppo import ModelConfig, makeModel
+from .models import ModelConfig, makeModel
+from .paths import hashFiles
 
 FILES = ("SHARED_HEAD.lt", "POLICY.lt")
 NAME = "GalactusV2"
@@ -34,12 +34,7 @@ def isGalactusFolder(path):
 
 
 def fileHash(path):
-    digest = hashlib.sha256()
-    for name in FILES:
-        with open(os.path.join(path, name), "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                digest.update(chunk)
-    return digest.hexdigest()
+    return hashFiles(*(os.path.join(path, name) for name in FILES))
 
 
 def loadModels(path, device):

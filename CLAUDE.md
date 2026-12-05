@@ -15,6 +15,7 @@ Python 3.11 per the README (the working interpreter here is `C:\Users\tyler\AppD
 The Rust RocketSim (`RocketSim/`, with the C bridge in `sim/rocketsim/bridge.rs`) is built by cargo into `rsbridge.lib`, which CMake links into the `_sim` nanobind module (`sim/_sim*.pyd`, output straight into `sim/`). `RLMind.exe` is a tiny launcher that embeds Python and runs `main.py`.
 
 ```powershell
+.uild.bat                                        # everything below, from any shell (finds VS, configures on first run)
 cmake --preset x64-RelWithDebInfo                  # configure (Ninja + cl.exe; run from a VS2022 x64 dev shell)
 cmake --build out/build/x64-RelWithDebInfo         # builds rsbridge, _sim, RLMind.exe
 tests\build_sim.bat                                # rebuild only _sim (calls vcvars64 itself; run from repo root)
@@ -25,12 +26,12 @@ tests\build_sim.bat                                # rebuild only _sim (calls vc
 ## Run
 
 ```powershell
-python main.py        # training: edit makeEnv() and the LearnerConfig values in main.py directly
+python main.py        # training: edit makeEnv() and the configure*() functions in main.py directly
 ```
 
 `main.py` is the config file: rewards, terminals, obs builder, action parser, mutators, and all hyperparameters live there. There is no CLI or config file. Checkpoints go to `cfg.checkpointFolder` (`checkpoints/`, gitignored; the paths in `main.py` like `out/build/x64-RelWithDebInfo/...` are relative to the repo root). `cfg.renderMode = True` plays the newest save into RocketSimVis (`RocketSim/rocketsim-vis`, UDP port 9273) instead of training.
 
-Two reward-viz scripts live at the repo root: `test_reward_viz.py` checks that `getRewardViz()` values sum to the aggregated rewards; `test_reward_viz_gui.py` sends render/reward packets to a running RocketSimVis (start it first). Both are headed "run with the Python313 exe".
+Two reward-viz scripts: `bench/reward_viz_check.py` checks that `getRewardViz()` values sum to the aggregated rewards; `bench/reward_viz_gui.py` sends render/reward packets to a running RocketSimVis (start it first). Run both with the Python313 exe from the repo root.
 
 ## TimeToPos benchmark
 
@@ -53,6 +54,9 @@ Last results are in `bench/results/`; `TimeToBall` calls the shared `timeToBallS
 
 There is no pytest/unittest harness and no lint config. The `tests/` folder (standalone Python test scripts, C++ probes, `build_sim.bat`) was deleted from the working tree by the user; it is still in git history (`git show HEAD:tests/<file>`) but treat it as absent unless restored.
 
+- All the Python checks below: `python bench/run_checks.py` (Python313; `--consume` adds the slow consumption check).
+- C++ refactors: `bench/golden_equiv.py --save out/golden_base.npz` with the reference `_sim`, `--compare` after rebuilding (bit-exact obs/rewards/terminals).
+- Known stale: `aerial_distance_test.exe` passes 39/52, its expectations predate the current `AerialDistanceReward`.
 - Rust equivalence tests: `cargo test --manifest-path sim/rocketsim/Cargo.toml`.
 - Estimator accuracy/speed: the TimeToPos benchmark above.
 - `AerialDistanceReward` unit tests (hand-built GameStates, no arena): `bench\build_aerial_test.bat`, then `out\aerial_distance_test.exe`. `bench\aerial_test_viz.py --launch` (Python313) replays them in RocketSimVis with a per-touch log; `--port 9274` when another process holds 9273 (RocketSimVis reads `RSVIS_PORT`).
@@ -67,25 +71,25 @@ There is no pytest/unittest harness and no lint config. The `tests/` folder (sta
 ## Architecture
 
 **C++ side (`sim/`, namespace `RLGC`)** — the GGL-style env framework:
-- `EnvSet` owns many `Arena`s (one per game, stepped in parallel by `util/ThreadPool`) and a batched `GameState` that is shared with Python as zero-copy numpy views (`Bind.cpp`: `View`/`ToArray` helpers, `GetStats` for per-player/per-game metrics). `GAE.cpp` computes advantages/returns in C++.
+- `EnvSet` owns many `Arena`s (one per game, stepped in parallel by `util/ThreadPool`) and a batched `GameState` that is shared with Python as zero-copy numpy views (`bind/Common.h`: `View`/`ToArray` helpers; `bind/StateExport.cpp`: `GetStats` for per-player/per-game metrics). `GAE.cpp` computes advantages/returns in C++.
 - Ball prediction: exactly one `BallPredTracker` per arena, made by `EnvSet` and handed out as `GameState::ballPred`. Rewards and obs builders that read it declare `GetBallPredTicks()` and call `UpdatePredFromArena()` before reading (a no-op when already current); never make a second tracker.
-- `obs/EnvixityObsPadded` has opt-in `ballPred` (5 predicted ball samples, 0.25-2s) and `attention` (query + typed tokens for `ppo.attention`, version `envixityattn:*`) flags. A flat `envixityobspadded:1` model plays/teaches in the attention env through `distill.makeEnvixityAttnGather` (same `maxPlayers` only; `loadPPO` allows that pair). Attention models skip the stacked past-opponent forward (`stackSignature`), so collection slows as the version pool grows.
-- Pluggable per-env components, each in its own dir and bound in `Bind.cpp`: `obs/` (ObsBuilder), `actions/` (ActionParser; `LookupTableAction` is the discrete action set), `rewards/`, `terminals/`, `mutators/` (state setters). **Adding a new component means defining it in its header and registering it in `Bind.cpp`**, then rebuilding `_sim`.
+- `obs/EnvixityObsPadded` has opt-in `ballPred` (5 predicted ball samples, 0.25-2s) and `attention` (query + typed tokens for `ppo.attention`, version `envixityattn:*`) flags. A flat `envixityobspadded:1` model plays/teaches in the attention env through `makeEnvixityAttnGather` (`learn/obsadapters.py`) (same `maxPlayers` only; `loadPPO` allows that pair). Attention models skip the stacked past-opponent forward (`stackSignature`), so collection slows as the version pool grows.
+- Pluggable per-env components, each in its own dir and bound in `bind/Components.cpp` (`Bind.cpp` is only the module entry): `obs/` (ObsBuilder), `actions/` (ActionParser; `LookupTableAction` is the discrete action set), `rewards/`, `terminals/`, `mutators/` (state setters). **Adding a new component means defining it in its header and registering it in `bind/Components.cpp`**, then rebuilding `_sim`.
 - `sim/rocketsim/*.cpp|h` is the C++ wrapper over the Rust sim's C ABI (`bridge.rs`); `rewards/TimeToPos.h` is the analytic time-to-position estimator behind `PossessionReward` (see `docs/possession_timetopos_improvements.md` for its validation history and known limits).
-- `sim/__init__.py` re-exports `_sim` and defines the plain-Python `Env` object that `makeEnv()` returns (rewards as `(reward, weight)` pairs, terminals, obs builder, etc.); `PyEnvSet` in `Bind.cpp` keeps these Python objects alive.
+- `sim/__init__.py` re-exports `_sim` and defines the plain-Python `Env` object that `makeEnv()` returns (rewards as `(reward, weight)` pairs, terminals, obs builder, etc.); `PyEnvSet` in `bind/Common.h` keeps these Python objects alive.
 
 **Python side (`learn/`)**:
-- `learner.py` — `Learner`/`LearnerConfig`: the main loop (collect via `EnvSet` → GAE → PPO update), checkpointing, wandb metrics, optional overlapped collect/learn thread, render mode. `stepCallback` in `main.py` adds custom metrics from `envSet.getStats()`.
-- `ppo.py` — shared-head/policy/critic MLP (or attention) models, CUDA-graph inference, mixed precision. `entropy.py` / `kl.py` are adaptive controllers for entropy scale and KL-targeted LR; `rewardschedule.py` ramps reward weights over steps.
+- `learner.py` — `Learner`: setup and the main loop (collect via `EnvSet` → GAE → PPO update), wandb metrics. Its parts are mixins: `collect.py`, `consume.py` (value pass, GAE, learn), `overlap.py` (overlapped collect/learn thread), `checkpoint.py`, `render.py`. `config.py` holds `LearnerConfig`. `stepCallback` in `main.py` adds custom metrics from `envSet.getStats()`.
+- `ppo.py` — `PPO`/`PPOConfig` and checkpoint loading, mixed precision. `models.py` is the MLP/attention networks, `actors.py` CUDA-graph inference, `stacked.py` the stacked past-opponent forward, `gputiming.py` GPU pacing. `entropy.py` / `kl.py` are adaptive controllers for entropy scale and KL-targeted LR; `rewardschedule.py` ramps reward weights over steps.
 - `muon.py` — `MuonAdamW`, selected per model with `ModelConfig.optim = "muon"` (settings in `PPOConfig.muon*`): one optimizer per model whose Muon groups hold the hidden 2D Linear weights and whose Adam groups hold the input layer, the logit/value heads, biases and LayerNorm (`PPO.muonLayerRoles` decides). The Muon step is RMS-matched to Adam (0.2·sqrt(max dim)), so it runs on policyLR/criticLR × `muonLRScale`. Changing `optim` on resume restarts that model's optimizer state instead of refusing the checkpoint.
 - `backup.py` — `Backups`: the 'B' key / `cfg.tsPerBackup` copy the newest checkpoint (+ versions, exploiters, best), the resolved config and the startup `main.py` and `sim/rewards` into `cfg.backupFolder`.
 - Speed-critical contracts: every env step is one `stepFirstHalf()` then one `stepSecondHalf()` (`EnvSet` throws otherwise); in overlap mode `takeEpisodes` copies on a gather worker (`takeEpisodesAsync`, C++ `sim.gatherRows`), so step buffers are recycled only after the copy and `drainGathers()` runs before a phase switch; past versions with the same architecture act through one stacked forward (`StackedPolicy`, `PastOpponentManager.inferUnits`; `stackSignature` is an allowlist, so a new layer type or activation there falls back to per-version actors). See `docs/speed_plan.md`.
-- `versions.py` / `opponents.py` — saved policy versions, Bradley–Terry Elo skill tracker (all goals kept as head-to-head results per `tsPerVersion` period and refitted jointly by `bradleyterry.py`; history lives in the checkpoint's `stats.json`, and `earlystop.py` compares periods under the latest fit), past-opponent games (orange side plays an old version), PFSP sampling, and external opponents loaded from other runs' `models.pt` (possibly other architectures/team sizes via obs adapters).
+- `versions.py` (+ `skillmatch.py`, `externals.py`) / `opponents.py` — saved policy versions, Bradley–Terry Elo skill tracker (all goals kept as head-to-head results per `tsPerVersion` period and refitted jointly by `bradleyterry.py`; history lives in the checkpoint's `stats.json`, and `earlystop.py` compares periods under the latest fit), past-opponent games (orange side plays an old version), PFSP sampling, and external opponents loaded from other runs' `models.pt` (possibly other architectures/team sizes via obs adapters).
 - `galactus.py` — GalactusV2 as an external opponent (list `GalactusV2/rlbot` in `cfg.externalOpponents`; only the two `.lt` files are read). It acts every 8 ticks with delay 7 whatever the env runs at (needs tickSkip/actionDelay 4/3 or 8/7) from `sim.GalactusObs`, built via `EnvSet.setAltObs()` for just the players it drives. `GalactusV2/` is the bot's own C++ source, not part of this build.
 - `exploiter.py` — AlphaStar-style main exploiter phases (`cfg.exploiter`). Every `everySteps`, `ExploiterPhase` saves the main checkpoint and snapshots the full main state in memory (`ppo.state()` + controllers). It then swaps `Learner.opponents`/`trainMask` so blue trains in every game against a frozen main copy on orange (`ExploiterOpponents`). The live model is the exploiter and starts from the main weights. Main timesteps, schedules and version saves are frozen during the phase. At the end it publishes to `checkpoints/exploiters/<mainTs>/` (loaded into the pool as externals with an `exploiter` flag). On the main side, exploiters play their own slice of the past-opponent games: `pfsp.exploiterFloor` while any is unbeaten, `exploiterCheckShare` once all are beaten. Exploiters are picked by (1-winRate)², with a slow `exploiterEma` from a 50% prior, then restores the main state in place. Switches only run with no collector thread alive (overlap mode stops and respawns it) and call `Learner.resetAllGames()`. A mid-phase quit saves `exploiters/current/` (also written when a phase starts), and a restart resumes from there. `exploiters/phases.jsonl` logs every finished phase, published or not.
-- `distill.py` — transfer learning: a frozen teacher model (path in `cfg.transferFrom`, may be a different team size via `makeObsAdapter`) pre-trains the fresh student by distillation, then an optional KL "teacher pull" term is added during PPO. Ignored when resuming a checkpoint.
+- `distill.py` — transfer learning: a frozen teacher model (path in `cfg.transferFrom`, may be a different team size via `makeObsAdapter` in `obsadapters.py`) pre-trains the fresh student by distillation, then an optional KL "teacher pull" term is added during PPO. Ignored when resuming a checkpoint.
 
-**`rlbot/`** — standalone RLBot v4 bot that loads a checkpoint's `models.pt` (copied into `rlbot/model/`) and mirrors the training obs/action code in Python (`obs.py`, `lookup_table_action.py`). Changes to obs builders or the lookup action table in C++ must be mirrored here.
+**`rlbot/`** — standalone RLBot v4 bot that loads a checkpoint's `models.pt` (copied into `rlbot/model/`) and mirrors the training obs/action code in Python (`obs.py`, `lookup_table_action.py`). It only runs flat `AdvancedObs` 1v1 checkpoints (not main.py's current attention model). Changes to obs builders or the lookup action table in C++ must be mirrored here.
 
 ## Conventions
 

@@ -15,7 +15,7 @@ import os
 import shutil
 import time
 
-projectFolder = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from .paths import projectFolder
 
 EXTRA_FOLDERS = ("policy_versions", "exploiters", "best")
 _AUTO_SUFFIX = "_auto"
