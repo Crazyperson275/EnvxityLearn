@@ -18,7 +18,7 @@ import sim  # noqa: E402
 
 STEPS = 300
 SEED = 1234
-QUERY, TOKEN, PRED_TOKENS = 87, 55, 5
+QUERY, TOKEN = 87, 55
 BALL, BALLPRED, TEAMMATE, OPPONENT = range(4)
 
 
@@ -80,17 +80,17 @@ def main():
 			for envSet in rollout(ppt, sim.EnvixityOBSPadded(3, ballPred=True, attention=True), alt=alt):
 				obs = envSet.obs.copy()
 				if adapter is None:
-					check(envSet.obsVersion == "envixityattn:2", "version envixityattn:2")
+					check(envSet.obsVersion == "envixityattn:3", "version envixityattn:3")
 					check((envSet.obsQuerySize, envSet.obsTokenSize) == (QUERY, TOKEN), "query/token sizes")
-					check(envSet.obsSize == QUERY + 11 * TOKEN, "obsSize == query + 11 tokens")
+					check(envSet.obsSize == QUERY + 7 * TOKEN, "obsSize == query + 7 tokens")
 					adapter = makeObsAdapter(envSet.obsSize, 2 * ppt, 61 + 45 + 5 * 46,
 											 context="check", studentObsVersion=envSet.obsVersion)
 				tokens = tokensOf(obs)
 				types = tokens[:, :, :4]
 				present = types.sum(-1)
 				assert np.all((present == 1) | (np.abs(tokens).sum(-1) == 0)), "a token is neither one-hot nor all-zero"
-				assert np.all(types[:, 0, BALL] == 1) and np.all(types[:, 1:1 + PRED_TOKENS, BALLPRED] == 1), "ball/pred tokens missing"
-				numPresent = present[:, 1 + PRED_TOKENS:].sum(-1)
+				assert np.all(types[:, 0, BALL] == 1) and np.all(types[:, 1, BALLPRED] == 1), "ball/pred tokens missing"
+				numPresent = present[:, 2:].sum(-1)
 				assert np.all(numPresent == 2 * ppt - 1), f"expected {2 * ppt - 1} players, got {numPresent}"
 
 				ref = envSet.altObs.copy()
@@ -99,9 +99,10 @@ def main():
 					assert torch.equal(adapter.projectTorch(torch.from_numpy(obs)), torch.from_numpy(got))
 					err = max(err, np.abs(got - ref).max())
 				else:
-					# GalactusObs ends with 5 x (pos*POS_COEF, vel*VEL_COEF) at the same ticks and inversion
+					# GalactusObs ends with 5 x (pos*POS_COEF, vel*VEL_COEF) at the same ticks and inversion,
+					# the pred token's payload starts with the same 30 floats
 					gal = ref[:, -30:].reshape(len(ref), 5, 6)
-					err = max(err, np.abs(tokens[:, 1:1 + PRED_TOKENS, 4:10] - gal).max())
+					err = max(err, np.abs(tokens[:, 1, 4:34].reshape(len(ref), 5, 6) - gal).max())
 			check(True, "every step: tokens one-hot or padding, ball/pred present, player count right")
 			if altName == "flat":
 				check(err == 0, f"gather(attention obs) == flat :1 obs (max err {err})")
@@ -135,6 +136,22 @@ def main():
 		except RuntimeError:
 			ok = False
 		check(ok == shouldLoad, f"envVersions {saved}: {'loads' if shouldLoad else 'refused'}")
+
+	# collectHalf for attention (learn/actors.py takesHalfObs): fp16-rounded obs must act the same
+	if torch.cuda.is_available():
+		print("Attention policy on fp16-rounded obs")
+		from learn.actors import takesHalfObs
+		from learn.models import policyProbs
+		obs = torch.from_numpy(np.concatenate([e.obs.copy() for e in rollout(3, sim.EnvixityOBSPadded(3, ballPred=True, attention=True), steps=64)])).cuda()
+		cfg = PPOConfig()
+		cfg.attention, cfg.sharedHead.layerSizes = True, [256]
+		cfg.useFP16 = True
+		ppo = PPO(obs.shape[1], envSet.numActions, cfg, torch.device("cuda"), QUERY, TOKEN)
+		check(takesHalfObs(ppo), "takesHalfObs() is True for the attention model")
+		masks = torch.ones(len(obs), envSet.numActions, dtype=torch.bool, device="cuda")
+		with torch.no_grad(), torch.autocast("cuda"):
+			full, half = (policyProbs(ppo.models, o, masks, 1) for o in (obs, obs.half()))
+		check(torch.equal(full, half), f"policy probs on fp32 and fp16 obs are bit-identical ({len(obs)} obs)")
 
 
 if __name__ == "__main__":

@@ -120,6 +120,12 @@ class PPOConfig:
     # 1, the clip never fires, and training collapsed)
 
 
+# Never while the other thread captures a graph, see GRAPH_CAPTURE_LOCK
+def randomOrder(n, device):
+    with GRAPH_CAPTURE_LOCK:
+        return torch.randperm(n, device=device)
+
+
 def paramVec(model):
     return torch.cat([p.detach().flatten() for p in model.parameters()])
 
@@ -330,7 +336,7 @@ class PPO:
         numBatches = expSize // cfg.batchSize
 
         for epoch in range(cfg.epochs):
-            order = torch.randperm(expSize, device=self.device)
+            order = randomOrder(expSize, self.device)
             # The last batch takes the leftover experience
             for batchIdx, batch in enumerate(order[:numBatches * cfg.batchSize].split(cfg.batchSize)):
                 if batchIdx == numBatches - 1:
@@ -438,7 +444,7 @@ class PPO:
         cfg = self.cfg
         expSize = len(exp["actions"])
         n = expSize if cfg.klEvalSamples <= 0 else min(cfg.klEvalSamples, expSize)
-        idx = torch.randperm(expSize, device=self.device)[:n]
+        idx = randomOrder(expSize, self.device)[:n]
         klSum = clipSum = entSum = 0
         runAhead = GPURunAhead(self.throttleGPU)
         for mb in idx.split(cfg.miniBatchSize):

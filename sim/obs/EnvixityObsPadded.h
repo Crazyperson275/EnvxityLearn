@@ -16,9 +16,10 @@ namespace RLGC {
 	//   query: [prevAction][boost pads][self block (AddPlayerToObs)]
 	//   token: [type one-hot (BALL, BALLPRED, TEAMMATE, OPPONENT)][payload, PLAYER_BLOCK][self-relative local pos, vel]
 	//     ball:     payload = ball pos/vel/angVel + ball extras, zero padded
-	//     ballpred: payload = pos, vel, tick / last tick, zero padded (only with ballPred)
+	//     ballpred: payload = every sample's pos, vel (5 x 6), then every sample's car-local pos (5 x 3);
+	//               self-relative = the first sample (one token, only with ballPred)
 	//     player:   payload = AddPlayerToObs block
-	//   order: [ball][ballpred x5][teammates (maxPlayers-1)][opponents (maxPlayers)], missing
+	//   order: [ball][ballpred][teammates (maxPlayers-1)][opponents (maxPlayers)], missing
 	//   players are all-zero tokens (the encoder masks those), no shuffle (no positional encoding)
 	//
 	// learn/obsadapters.py's ENVIXITY_* / ATTN_* constants mirror these layouts, keep them in sync
@@ -38,6 +39,7 @@ namespace RLGC {
 			PRED_FEATS = 9; // Flat: pos, vel, car-local pos per sample
 		static constexpr int PRED_SAMPLE_TICKS[] = { 30, 60, 120, 180, 240 }; // Same as GalactusObs
 		constexpr static int PRED_SAMPLES = 5;
+		static_assert(PRED_SAMPLES * 9 == PLAYER_BLOCK, "the ballpred token's payload is 5 x (pos, vel, car-local pos)");
 
 		int maxPlayers;
 		bool shuffleSlots, ballPred, attention;
@@ -46,7 +48,8 @@ namespace RLGC {
 			: maxPlayers(maxPlayers), shuffleSlots(shuffleSlots), ballPred(ballPred), attention(attention) {}
 
 		virtual std::string GetVersion() override {
-			return std::string(attention ? "envixityattn:" : "envixityobspadded:") + (ballPred ? "2" : "1");
+			// envixityattn:2 was ballPred as 5 tokens
+			return attention ? (ballPred ? "envixityattn:3" : "envixityattn:1") : (ballPred ? "envixityobspadded:2" : "envixityobspadded:1");
 		}
 
 		virtual int GetBallPredTicks() override { return ballPred ? PRED_SAMPLE_TICKS[PRED_SAMPLES - 1] + 1 : 0; }

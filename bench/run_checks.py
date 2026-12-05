@@ -27,7 +27,10 @@ CHECKS = [
     ("bradley_terry_check.py", False, []),
     ("pfsp_check.py", False, []),
     ("versions_load_check.py", False, []),
+    ("vast_check.py", False, []),
+    ("graph_race_check.py", True, []),
     ("muon_check.py", True, []),
+    ("stacked_check.py", True, []),
     ("exploiter_smoke.py", True, []),
 ]
 

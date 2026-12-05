@@ -64,6 +64,7 @@ or `RLMind.exe`, a small launcher that runs the same `main.py` with the Python i
 | `bench/` | Checks and benchmarks |
 | `docs/` | Design notes and past measurements |
 | `modal_app.py`, `modal_config.py` | Training on Modal |
+| `vast_app.py`, `vast_config.py` | Training on Vast.ai |
 
 ## Adding a reward or obs builder
 
@@ -134,6 +135,45 @@ Don't train the same run in both places at once: they share one wandb run, and o
 **Customizing:** `modal_config.py` has the GPU, CPU cores, memory, run name and per-Modal overrides of `main.py` settings (e.g. `numGames`).
 
 **Keeping it up to date:** nothing to do. Every `train` uploads your current code, installs `requirements.txt`, and rebuilds the simulator if the C++/Rust changed. The two exceptions: new untracked folders that `main.py` reads go in `UPLOAD_FOLDERS`, and a new top-level Python file or package needs a line in the image in `modal_app.py`.
+
+## Training on Vast.ai
+
+`vast_app.py` trains the same `main.py` on a machine rented at [vast.ai](https://cloud.vast.ai/). It rents, uploads your code and newest checkpoint, builds the simulator and starts training.
+
+One-time setup: make an account, verify your email, add credit, and create an API key on the Keys page. Then:
+
+```powershell
+py -3.13 -m pip install vastai
+```
+
+```powershell
+vastai set api-key YOUR_KEY
+```
+
+For wandb charts, set `WANDB_API_KEY` in the terminal you train from (it is copied to the rented machine):
+
+```powershell
+$env:WANDB_API_KEY = "YOUR_WANDB_KEY"
+```
+
+Then, each time (save and quit local training with `Q` first):
+
+```powershell
+py -3.13 vast_app.py train
+```
+
+It lists the cheapest matching machines and rents the one you pick. `Ctrl+C` saves, downloads the checkpoints and offers to destroy the instance. Closing the terminal leaves it training **and billing**; run `train` again to resume watching.
+
+**Picking on the website:** you can rent at cloud.vast.ai instead, with one of Vast's own Ubuntu images (such as `IMAGE` in `vast_config.py`; plain `ubuntu` may never get SSH) in SSH mode, at least 60 GB of disk and a host whose max CUDA is 13.0 or newer. Leave its label empty and run `train`: it lists your unlabelled instances and asks which one to use.
+
+| Command | What it does |
+| --- | --- |
+| `stop` | Same as `Ctrl+C`, from another terminal |
+| `status` | The instance, whether it's training, and the newest checkpoint |
+| `pull` | Downloads the instance's checkpoints |
+| `destroy` | Downloads them, then deletes the instance (`--force` skips the download) |
+
+While `train` is watching it copies the newest checkpoint here every 30 minutes. If training ends and nothing is watching, the instance stops itself after 10 minutes; storage still bills until you destroy it. The GPU (`GPU_NAME`, an RTX 5090 by default), other machine limits, price cap and per-Vast overrides of `main.py` settings are in `vast_config.py`. Don't train the same run in two places at once.
 
 ## Backups
 

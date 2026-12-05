@@ -26,20 +26,20 @@ ENVIXITY_HEADER_SIZE = ADV_HEADER_SIZE + ENVIXITY_BALL_EXTRAS
 
 # EnvixityObsPadded(attention=True) layout: query = prev action (8) + boost pads (34)
 # + self block (45), then tokens of [type one-hot (4)][payload (45)][self-relative (6)]:
-# ball, 5 ball pred (":2" only), (maxPlayers-1) teammates, maxPlayers opponents, unshuffled.
+# ball, ball pred (":3": 1 token, the old ":2": 5), (maxPlayers-1) teammates, maxPlayers opponents, unshuffled.
 # Keep in sync with EnvixityObsPadded::GetQuerySize/GetTokenSize/TokenType
 ENVIXITY_ATTN_PREFIX = "envixityattn:"
 ATTN_QUERY = 8 + 34 + ENVIXITY_PLAYER_BLOCK
 ATTN_TYPES = 4  # BALL, BALLPRED, TEAMMATE, OPPONENT
 ATTN_TOKEN = ATTN_TYPES + ENVIXITY_PLAYER_BLOCK + 6
-ATTN_PRED_TOKENS = 5
+ATTN_PRED_TOKENS = {"1": 0, "2": 5, "3": 1}  # By envixityattn version
 
 
 # Gathers an envixityobspadded:1 model's flat obs out of an attention env's obs: every
 # flat field is in it (the ball token holds the header and ball extras, a player
 # token's type one-hot doubles as the present flag). Same maxPlayers only
 def makeEnvixityAttnGather(studentObsSize, teacherObsSize, studentObsVersion, context="Distillation"):
-	numPred = ATTN_PRED_TOKENS if not studentObsVersion.endswith(":1") else 0
+	numPred = ATTN_PRED_TOKENS[studentObsVersion.rpartition(":")[2]]
 	numTokens, rem = divmod(studentObsSize - ATTN_QUERY, ATTN_TOKEN)
 	numPlayerTokens = numTokens - 1 - numPred
 	if rem or numPlayerTokens <= 0 or numPlayerTokens % 2 == 0:

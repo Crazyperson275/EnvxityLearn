@@ -48,7 +48,7 @@ def makeEnv(idx):
     ]
 
     env.terminals = [sim.NoTouchCondition(10), sim.GoalScoreCondition()]
-    # attention=True: query + tokens for cfg.ppo.attention; ballPred adds 5 predicted ball tokens (0.25-2s)
+    # attention=True: query + tokens for cfg.ppo.attention; ballPred adds one token with 5 predicted ball samples (0.25-2s)
     env.obsBuilder = sim.EnvixityOBSPadded(maxPlayers=3, ballPred=True, attention=True)
     env.actionParser = sim.LookupTableAction()
     env.mutator = sim.CombinedMutator([

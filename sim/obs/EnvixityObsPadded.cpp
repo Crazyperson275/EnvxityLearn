@@ -179,16 +179,21 @@ void RLGC::EnvixityObsPadded::BuildAttentionObs(const Player& player, const Game
 	EndToken(obs, start, ball, self);
 
 	if (ballPred) {
+		// All samples in one token (fewer tokens = a cheaper encoder): each sample's pos and
+		// vel, then each sample's position in the car's frame; the self-relative slot is the first sample's
 		BallPredTracker* pred = GetPred(state);
-		for (int tick : PRED_SAMPLE_TICKS) {
-			PhysState p = InvertPhys(pred->GetBallStateForTick(tick), inv);
-			start = obs.size();
-			AddOneHot(obs, BALLPRED);
+		PhysState samples[PRED_SAMPLES];
+		for (int i = 0; i < PRED_SAMPLES; i++)
+			samples[i] = InvertPhys(pred->GetBallStateForTick(PRED_SAMPLE_TICKS[i]), inv);
+		start = obs.size();
+		AddOneHot(obs, BALLPRED);
+		for (auto& p : samples) {
 			obs += p.pos * POS_COEF;
 			obs += p.vel * VEL_COEF;
-			obs += (float)tick / PRED_SAMPLE_TICKS[PRED_SAMPLES - 1]; // Tokens are unordered, the time says which sample
-			EndToken(obs, start, p, self);
 		}
+		for (auto& p : samples)
+			obs += self.rotMat.Dot(p.pos - self.pos) * POS_COEF;
+		EndToken(obs, start, samples[0], self);
 	}
 
 	// Player tokens, teammates then opponents, padded with all-zero tokens
@@ -212,5 +217,5 @@ void RLGC::EnvixityObsPadded::BuildAttentionObs(const Player& player, const Game
 		obs.insert(obs.end(), (size_t)(maxCount - count) * tokenSize, 0.f);
 	}
 
-	RG_ASSERT(obs.size() == GetQuerySize() + (1 + (ballPred ? PRED_SAMPLES : 0) + 2 * maxPlayers - 1) * tokenSize);
+	RG_ASSERT(obs.size() == GetQuerySize() + (1 + (ballPred ? 1 : 0) + 2 * maxPlayers - 1) * tokenSize);
 }

@@ -5,7 +5,7 @@ import numpy as np
 
 from .actors import StaticPolicy, makeActorFor
 from .galactus import GalactusActor, GalactusController
-from .stacked import StackedPolicy, stackSignature
+from .stacked import makeStackedPolicy, stackSignature
 
 
 # One actor call per pass of collect(): a single group's actor, or one stacked actor
@@ -339,7 +339,7 @@ class PastOpponentManager:
         policies = [self.staticPolicy(version) for _, version, _ in entries]
         playerIdx = np.concatenate([np.pad(idx, (0, perMember - len(idx)), mode="edge") for _, _, idx in entries])
         rows = np.concatenate([np.arange(len(idx)) + i * perMember for i, (_, _, idx) in enumerate(entries)])
-        actor = makeActorFor(StackedPolicy(policies, perMember), len(playerIdx),
+        actor = makeActorFor(makeStackedPolicy(policies, perMember), len(playerIdx),
                              self.envSet.obsSize, self.envSet.numActions)
         members = tuple((version["id"], policy, slice(i * perMember, i * perMember + len(idx)))
                         for i, ((_, version, idx), policy) in enumerate(zip(entries, policies)))

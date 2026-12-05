@@ -272,8 +272,8 @@ class Learner(CollectMixin, ConsumeMixin, OverlapMixin, CheckpointMixin, RenderM
         # memory and runs ~10x slower - this is most of the memory at large batches
         self.obsHalf = self.pinExp and self.ppo.useFP16
         # collect() then rounds each step's obs to fp16 once, up front, and both the
-        # actors and the stored steps use that. Attention models need the raw obs
-        self.collectHalf = self.obsHalf and not cfg.ppo.attention
+        # actors and the stored steps use that (attention too, see takesHalfObs)
+        self.collectHalf = self.obsHalf
         self.allPlayers = np.arange(numPlayers, dtype=np.int64)
         self.oneStep = np.array([0, numPlayers], np.int64)
         self.overlapped = False

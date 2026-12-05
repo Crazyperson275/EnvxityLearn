@@ -95,8 +95,8 @@ class AttentionEncoder(nn.Module):
 
     def forward(self, obs):
         tokens = obs[:, self.querySize:].unflatten(1, (-1, self.tokenSize))
-        empty = (tokens == 0).all(-1)
-        empty[:, 0] = False  # Ball
+        # Token 0 (the ball) is never masked. Not an in-place write, so vmap can batch it
+        empty = (tokens == 0).all(-1) & (torch.arange(tokens.shape[1], device=obs.device) > 0)
 
         x = self.queryEmbed(obs[:, :self.querySize])
         tokens = self.tokenEmbed(tokens)

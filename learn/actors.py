@@ -4,13 +4,16 @@ import threading
 import torch
 from torch import nn
 
-from .models import policyProbs, sampleActions
+from .models import AttentionEncoder, policyProbs, sampleActions
 
-# Held while a CUDA graph is captured (GraphedActor) and around empty_cache() calls.
+# Held while a CUDA graph is captured (GraphedActor), around empty_cache() calls, and
+# around everything that draws from torch's CUDA generator (graph replays, randomOrder).
 # Captures run on both threads in overlap mode (opponent actors on the collector,
 # skill-match actors on the learner); torch.cuda.graph() itself does a device sync
 # + empty_cache() on entry, and freeing cached memory while another thread is
-# mid-capture is unsafe, so they must never interleave
+# mid-capture is unsafe, so they must never interleave. A capture also flags the shared
+# generator as capturing, and on torch 2.11 any other thread's draw then raises
+# "Offset increment outside graph capture encountered unexpectedly"
 GRAPH_CAPTURE_LOCK = threading.RLock()
 
 
@@ -45,16 +48,17 @@ def makeActorFor(policy, numPlayers, obsSize, numActions):
 
 
 # Whether a policy gives the same outputs for observations already rounded to fp16:
-# under fp16 autocast the first Linear rounds them anyway. Not for attention models,
-# whose encoder looks at the raw obs (empty slots are the all-zero ones)
+# under fp16 autocast the first Linear rounds them anyway. Attention encoders also
+# test the raw obs for all-zero (empty) tokens, which rounding can't change: every
+# present token of AttentionObs / EnvixityOBSPadded(attention=True) has a 1.0 type flag
 def takesHalfObs(policy):
     if not policy.useFP16:
         return False
     models = getattr(policy, "models", None)
     if models is None:
-        return True  # StackedPolicy: flat models only, and it casts to fp16 itself
+        return True  # (Vmap)StackedPolicy: flat models cast to fp16 themselves, attention takes it (below)
     first = models["sharedHead"] if "sharedHead" in models else models["policy"]
-    return isinstance(first[0], nn.Linear)
+    return isinstance(first[0], (nn.Linear, AttentionEncoder))
 
 
 # Weights are read in place, so optimizer steps and loads show up in the graph without recapturing
@@ -113,7 +117,8 @@ class GraphedActor:
         self.hostMasks.numpy()[:] = masks
         self.obs.copy_(self.hostObs, non_blocking=True)
         self.masks.copy_(self.hostMasks, non_blocking=True)
-        self.graph.replay()
+        with GRAPH_CAPTURE_LOCK:  # Sampling draws from the shared CUDA generator
+            self.graph.replay()
         self.hostActions.copy_(self.actions, non_blocking=True)
         if self.logProbs is not None:
             self.hostLogProbs.copy_(self.logProbs, non_blocking=True)
